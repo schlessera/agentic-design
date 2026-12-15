@@ -13,6 +13,7 @@ import {Devices} from '../scripts/network-auth.ts'
 import {encodeRequest,request} from '../scripts/network-build-protocol.ts'
 import {BuildServer} from '../scripts/network-build-server.ts'
 import {pack} from '../scripts/network-bundle.ts'
+import {useTestEnvironment} from './fixture.ts'
 
 const binary = resolve('target/debug/design')
 const skip = process.env.DESIGN_CONTAINER_TESTS !== '1'
@@ -68,9 +69,7 @@ function gatewayFixture(t:TestContext) {
   const root = join(home,'network','build-jobs')
   const devices = new Devices(home)
   const {device} = devices.pair(devices.invite('worker','build',false,false,true),'worker')
-  const prev = process.env
-  process.env = {...prev,DESIGN_BIN:binary,DESIGN_HOME:home,PATH:cwd+':'+prev.PATH,DOCKER_HOST:'unix:///missing.sock'}
-  t.after(()=>{process.env=prev})
+  useTestEnvironment(t,{DESIGN_BIN:binary,DESIGN_HOME:home,PATH:cwd+':'+process.env.PATH,DOCKER_HOST:'unix:///missing.sock'})
   const start = () => new BuildServer(home,devices)
   return {cwd,src,attempt,device,root,start}
 }

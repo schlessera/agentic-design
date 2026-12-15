@@ -3,11 +3,25 @@ import { execFile, execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import type { TestContext } from 'node:test'
 import { promisify } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const binary = resolve('target/debug/design')
 const run = promisify(execFile)
+
+// On Node 24.23+ child processes can inherit the original environment if
+// process.env is replaced. Override individual variables and restore each one.
+export function useTestEnvironment(t: TestContext, overrides: Record<string,string>) {
+  for (const [key,value] of Object.entries(overrides)) {
+    const previous = process.env[key]
+    process.env[key] = value
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+  }
+}
 
 export function pilot() {
   const checkout = mkdtempSync(join(tmpdir(), 'design-repo-'))

@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { DesignClient } from '../sdk/client.ts'
 import { Origin, type Work } from '../scripts/network-origin.ts'
 import { Core } from '../scripts/network-transport.ts'
-import { pilot } from './fixture.ts'
+import { pilot, useTestEnvironment } from './fixture.ts'
 
 const share = {id:'w-'+'1'.repeat(32)+'-'+'2'.repeat(32),taskId:'3'.repeat(32),allowApply:false}
 const unshared = '4'.repeat(32)
@@ -110,9 +110,9 @@ test('only visible views of this task create preview routes, even after a restar
 test('worker relays Studio captures, references, state reviews and downloads from the local service',
   {timeout:60_000},async t => {
   const p = pilot()
-  const previous = process.env
-  process.env = {...p.env}
-  t.after(() => { process.env = previous; p.cleanup() })
+  const { DESIGN_HOME, DESIGN_BIN, DESIGN_STORYBOOK_ADAPTER } = p.env
+  useTestEnvironment(t,{ DESIGN_HOME, DESIGN_BIN, DESIGN_STORYBOOK_ADAPTER })
+  t.after(() => p.cleanup())
   const {id:taskId} = await p.call('task.bind',{checkout:p.checkout,trusted:true})
   const revision = await p.ready(taskId)
   const local = {...share,taskId}
