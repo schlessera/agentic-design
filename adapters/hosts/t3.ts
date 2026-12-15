@@ -2,6 +2,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { pathToFileURL } from "node:url";
 import metadata from "../../package.json" with { type: "json" };
+import { failure, record } from "../../scripts/network-logs.ts";
+import { hostProcess } from "./telemetry.ts";
 import { BindingError, call, checkTask, connect, deliveryKey, marker, message } from "./inbox.ts";
 import type { Destination, Task } from "./inbox.ts";
 
@@ -48,13 +50,31 @@ export type DesignTask = Omit<Task, "host"> & {
   events?: { text: string; status: string }[];
 };
 
-export async function outsideAgent(client: Client): Promise<Tools> {
+const methods = new Set(["tools/list", "t3_environment_read", "t3_project_list", "t3_project_read",
+  "t3_thread_list", "t3_thread_read", "t3_thread_send"]);
+const argumentNames = ["environmentId", "projectId", "threadId", "cursor", "beforePosition", "limit", "maxCharsPerItem",
+  "clientRequestId", "mode", "message"];
+
+export async function outsideAgent(client: Client, taskId?: string): Promise<Tools> {
+  async function observe<T>(name: string, input: object, request: () => Promise<T>) {
+    const started = performance.now();
+    const context = { source: "mcp", host: "t3", taskId, phase: "outbound",
+      op: methods.has(name) ? name : "unknown", args: argumentNames.filter(key => Object.hasOwn(input, key)) };
+    try {
+      const result = await request();
+      record("mcp.request", { ...context, durationMs: performance.now() - started, outcome: "ok" });
+      return result;
+    } catch (error) {
+      record("mcp.request", { ...context, durationMs: performance.now() - started, outcome: "error", reason: failure(error) });
+      throw error;
+    }
+  }
   // A generic CLI send can race a new question and answer it. The MCP queue
   // operation instead explicitly requests a new turn, even for an idle thread.
   let cursor: string | undefined;
   let supported = false;
   do {
-    const page = await client.listTools({ cursor });
+    const page = await observe("tools/list", cursor ? { cursor } : {}, () => client.listTools({ cursor }));
     const send = page.tools.find(tool => tool.name === "t3_thread_send");
     const fields = send?.inputSchema.properties;
     if (fields?.clientRequestId && JSON.stringify(fields.mode ?? {}).includes('"queue"')) {
@@ -64,20 +84,21 @@ export async function outsideAgent(client: Client): Promise<Tools> {
     cursor = page.nextCursor;
   } while (cursor);
   if (!supported) throw new Error("T3 outside-agent connection needs explicit queue and clientRequestId");
-  return async <T>(name: string, input: object, signal?: AbortSignal): Promise<T> => {
+  return <T>(name: string, input: object, signal?: AbortSignal): Promise<T> => observe(name, input, async () => {
     const result = await client.callTool({ name, arguments: { ...input } }, undefined, { signal });
     if (result.isError) throw new Error(`T3 rejected ${name}. Check the binding and host permissions.`);
     if (result.structuredContent) return result.structuredContent as T;
     const block = Array.isArray(result.content) ? result.content[0] : undefined;
     if (block?.type !== "text") throw new Error(`Missing response from ${name}`);
     return JSON.parse(block.text);
-  };
+  });
 }
 
 export function t3Destination(task: Task, environmentId: string, projectId: string, tools: Tools): Destination {
   const threadId = task.sessionId;
   const target = { environmentId, threadId };
   let queued: string | undefined;
+  let provider: string | undefined;
 
   async function inspect(key?: string) {
     const project = await tools<{ id: string; workspaceRoot: string }>("t3_project_read", { environmentId, projectId });
@@ -94,6 +115,7 @@ export function t3Destination(task: Task, environmentId: string, projectId: stri
         throw new BindingError("Expected a writable Codex or Claude thread in the selected T3 project");
       }
       checkTask(task, "t3", thread.threadId, thread.worktreePath ?? project.workspaceRoot);
+      provider = thread.providerInstanceId;
       waiting ||= waitingForInput(thread);
       let matched = false;
       for (const item of page.items) {
@@ -112,12 +134,17 @@ export function t3Destination(task: Task, environmentId: string, projectId: stri
   }
 
   return {
+    get provider() { return provider; },
     async check() { await inspect(); },
-    async deliver(event, canSend) {
+    async deliver(event, canSend, progress) {
       const key = deliveryKey(task, event);
       const { received, waiting } = await inspect(key);
       if (received) return true;
-      if (waiting || queued === key || (canSend && !await canSend())) return false;
+      if (waiting) {
+        progress?.("waiting");
+        return false;
+      }
+      if (queued === key || (canSend && !await canSend())) return false;
       const result = await tools<{ threadId: string; delivery: string }>("t3_thread_send", {
         ...target, clientRequestId: key, mode: "queue", message: message(task, event),
       });
@@ -125,6 +152,7 @@ export function t3Destination(task: Task, environmentId: string, projectId: stri
         throw new Error("Unexpected T3 queue response. Check the original thread.");
       }
       queued = key;
+      progress?.("queued");
       return false;
     },
   };
@@ -162,15 +190,19 @@ export async function listenT3(
 ) {
   const client = new Client({ name: "agentic-design", version: metadata.version });
   const ac = new AbortController();
+  const finish = hostProcess("t3", task.id, command, args);
   const stop = () => ac.abort();
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
-  client.onclose = stop;
+  client.onclose = () => {
+    if (!ac.signal.aborted) finish("error", "disconnected");
+    stop();
+  };
   try {
     // The proxy may have to finish an interactive OAuth sign-in before it
     // forwards the first MCP response. Ctrl+C still cancels it immediately.
     await client.connect(new StdioClientTransport({ command, args }), { timeout: 180_000, signal: ac.signal });
-    const tools = await outsideAgent(client);
+    const tools = await outsideAgent(client, task.id);
     const { environmentId, projectId, sessionId, marker, mode } = await select(tools, ac.signal);
     if (ac.signal.aborted) return;
     const attach = task.host === "cli";
@@ -199,9 +231,13 @@ export async function listenT3(
     } finally {
       await inbox.close();
     }
+  } catch (error) {
+    finish(ac.signal.aborted ? "cancelled" : "error", failure(error));
+    throw error;
   } finally {
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
+    finish("ok");
     await client.close();
   }
 }

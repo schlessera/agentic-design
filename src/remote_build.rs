@@ -1,6 +1,7 @@
 //! One server-local process per preview. The gateway chooses the directory
 //! and attempt ID, and keeps stdin open for the lifetime of the request.
 use crate::container;
+use crate::logs::process::ProcessLog;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -92,12 +93,12 @@ pub fn run(args: &[String]) -> Result<()> {
     // The gateway can distinguish a failed preflight from a runner that
     // exited with a possibly live container, even after an abrupt signal.
     fs::File::create_new(STOP_PENDING)?;
-    let mut child = cmd
-        .process_group(0)
+    cmd.process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    let (mut child, log) = ProcessLog::new(&cmd, "preview")
+        .spawn(&mut cmd)
         .inspect_err(|_| {
             let _ = fs::remove_file(STOP_PENDING);
         })
@@ -109,13 +110,26 @@ pub fn run(args: &[String]) -> Result<()> {
         unsafe {
             libc::killpg(child.id() as i32, libc::SIGKILL);
         }
-        let _ = child.wait();
+        let reason = if lease.is_finished() {
+            "cancelled"
+        } else if start.elapsed() >= TIMEOUT {
+            "timeout"
+        } else {
+            "wait"
+        };
+        log.finish(child.wait().ok(), Some(reason));
+    } else if let Ok((status, _)) = &completed {
+        log.finish(Some(*status), None);
     }
     if !completed.as_ref().is_ok_and(|(status, _)| status.success()) {
         stop(attempt).context("Server preview cleanup pending")?;
     }
     fs::remove_file(STOP_PENDING)?;
     let (status, bytes) = completed?;
+    let mut result = serde_json::from_slice::<Value>(&bytes);
+    if let Ok(result) = &mut result {
+        crate::logs::process::adapter_commands(result, "container", None);
+    }
     if !status.success() {
         ensure!(
             status.code() != Some(125),
@@ -125,7 +139,7 @@ pub fn run(args: &[String]) -> Result<()> {
             "Server preview build failed ({status}). Check the project dependencies and explorer settings."
         );
     }
-    let result: Value = serde_json::from_slice(&bytes).context("Invalid server preview output")?;
+    let result = result.context("Invalid server preview output")?;
     ensure!(result["path"].is_string(), "Missing server preview path");
     container::publish(&folder)?;
     println!("{result}");

@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { call } from "./inbox.ts";
 import { Activity } from "./pi-activity.ts";
 import type { Task } from "./inbox.ts";
+import { failure } from "../../scripts/network-logs.ts";
+import { hostProcess } from "./telemetry.ts";
 
 type PairedTask = Task & { events: Array<{ status: string }>; hasAssignedWork?: boolean };
 
@@ -64,17 +66,20 @@ async function supervise(args: string[]) {
   // A workspace session keeps its transcript in the task's private folder,
   // apart from the sessions Pi lists for this checkout.
   const sessions = workspace ? process.env.DESIGN_PI_SESSION_DIR : undefined;
-  const child = spawn("pi", [
+  const piArgs = [
     "--mode", "rpc", "--extension", extension,
     ...(workspace ? sessions ? ["--session-dir", sessions] : ["--no-session"] : []),
     ...(workspace ? modelArgument(process.env.DESIGN_PI_MODEL) : []),
     ...(task ? ["--session", task.sessionId] : []),
-  ], {
+  ];
+  const finish = hostProcess("pi", workspace ? value : task?.id, "pi", piArgs);
+  const child = spawn("pi", piArgs, {
     cwd: task?.checkout ?? process.cwd(),
     env: { ...process.env, DESIGN_PI_MANAGED: action },
     stdio: ["pipe", "pipe", "inherit"],
   });
   const exit = once(child, "exit");
+  child.once("error", error => finish("error", failure(error)));
   let stopping = false;
   function stop() {
     if (stopping) return;
@@ -88,9 +93,11 @@ async function supervise(args: string[]) {
   process.once("SIGTERM", stop);
   child.stdin.on("error", stop);
   let fault: string | undefined;
+  let reason: string | undefined;
   let connected = false;
   let sessionId: string;
   const timer = setTimeout(() => {
+    reason = "timeout";
     fault = "Timed out checking the Pi session and connecting its extension";
     stop();
   }, 45_000);
@@ -120,7 +127,10 @@ async function supervise(args: string[]) {
       if (activity.event(row)) changed();
       if (workspace && row.type === "extension_error") throw new Error(row.error || "Pi extension failed");
       if (workspace && row.type === "message_end" && row.message?.role === "assistant" &&
-        row.message.stopReason === "error") throw new Error(row.message.errorMessage || "Pi could not complete its turn");
+        row.message.stopReason === "error") {
+        reason = "provider";
+        throw new Error(row.message.errorMessage || "Pi could not complete its turn");
+      }
       if (row.type === "extension_ui_request") {
         if (row.method === "notify") {
           if (workspace && row.notifyType === "error") {
@@ -169,8 +179,10 @@ async function supervise(args: string[]) {
   request("get_state");
   try {
     const [status] = await exit;
+    const unexpected = !stopping && (workspace || !connected || status !== 0);
+    finish(fault || unexpected ? "error" : "ok", reason ?? (fault ? "rpc" : unexpected ? "exit" : undefined), status);
     if (fault) throw new Error(fault);
-    if (!stopping && (workspace || !connected || status !== 0)) throw new Error("Pi RPC stopped unexpectedly");
+    if (unexpected) throw new Error("Pi RPC stopped unexpectedly");
   } finally {
     clearTimeout(timer);
     clearTimeout(pending);

@@ -6,8 +6,9 @@ import { pipeline } from 'node:stream/promises'
 import { Devices, type Device, type Profile } from './network-auth.ts'
 import { agentCall, agentTools } from './network-agent.ts'
 import { BuildServer } from './network-build-server.ts'
+import { failure, record } from './network-logs.ts'
 import { Relay } from './network-relay.ts'
-import { Core, HttpError, json, limit, post, rpc } from './network-transport.ts'
+import { Core, HttpError, json, limit, post, requestId, rpc } from './network-transport.ts'
 import type { Fleet } from './network-update.ts'
 import type { serverOptions } from './network-options.ts'
 
@@ -22,7 +23,7 @@ const workerPreview = /^https:\/\/([a-f0-9]{32})\.worker\.invalid()(\/.*)$/
 const virtual = 'https://*.preview.invalid'
 const downloadPath = /^\/downloads\/([a-f0-9]{32})\/([A-Za-z0-9_-]+\.[A-Za-z0-9]+)$/
 const operations = new Set([
-  'updates.status','updates.start',
+  'updates.status','updates.start','studio.activity',
   'workspace.info','task.list','task.get','task.bind','task.changes','task.refresh','task.candidates','task.resume',
   'project.defaults','project.discover','project.create','project.adapt','project.counterpart',
   'host.status','host.piModels','host.launchPi','host.stopPi','feedback.submit','comparison.set','direction.lock','direction.unlock',
@@ -31,6 +32,29 @@ const operations = new Set([
   'patch.prepare','patch.inspect','patch.verify','patch.apply','patch.undo','artifact.export',
   'feature.inspect','feature.borrow','reconciliation.propose','reconciliation.inspect','reconciliation.accept',
 ])
+
+// Neither the URL (which can carry preview grants) nor a caller-supplied
+// operation name belongs in a log. Capture only known routes and opaque IDs.
+const routes = new Set(['pair','call','studio','asset','heartbeat','upgrade','versions','build','build/check',
+  'worker/poll','worker/result','worker/remove','worker/drain','worker/leave'])
+const quiet = new Set(['network.asset','network.heartbeat','network.worker.poll','network.worker.result',
+  'network.worker.drain','network.worker.leave','network.build.check','workspace.info','task.get','task.list',
+  'task.candidates','host.status','updates.status','studio.activity'])
+type Trace = {
+  op:string, requestId?:string, deviceId?:string, role?:string, taskId?:string, revisionId?:string,
+  eventId?:string, reason?:string,
+}
+function operation(trace:Trace,op:string,input:Record<string,unknown>,correlation?:string) {
+  if (!operations.has(op) && !agentTools.has(op)) return
+  trace.op = op
+  trace.requestId = correlation ?? random()
+  if (typeof input.taskId === 'string' && /^(?:w-[a-f0-9]{32}-)?[a-f0-9]{32}$/.test(input.taskId))
+    trace.taskId = input.taskId
+  for (const key of ['revisionId','eventId'] as const) {
+    const id = input[key]
+    if (typeof id === 'string' && /^[a-f0-9]{32}$/.test(id)) trace[key] = id
+  }
+}
 
 // Browser and CLI device credentials never appear in a preview. Each revision
 // gets an unguessable origin tied to one device, invalidated on revocation.
@@ -107,9 +131,15 @@ function adapt(result:any, op:string, preview:string|undefined, origin:string,
   return JSON.stringify(result,clean)
 }
 
-function authorize(devices:Devices, token:string, ...roles:string[]) {
+function identify(trace:Trace,device:Device) {
+  trace.deviceId = device.id
+  trace.role = device.role
+}
+
+function authorize(trace:Trace, devices:Devices, token:string, ...roles:string[]) {
   let device:Device
   try { device = devices.check(token) } catch { throw unauthorized() }
+  identify(trace,device)
   if (!roles.includes(device.role)) throw denied()
   return device
 }
@@ -144,8 +174,10 @@ async function studio(path:string, previews:string|undefined, res:ServerResponse
 }
 
 type Central = {core:Core, devices:Devices, fleet:Fleet}
-export async function listen(settings:Settings, backend:Central|Profile) {
+export async function listen(settings:Settings, backend:Central|Profile, since = performance.now()) {
   const local = 'token' in backend
+  const source = local ? 'client' : 'server'
+  const lifecycle = {source,requestId:requestId(process.env.DESIGN_REQUEST_ID),outcome:'ok'}
   const assets = new Assets()
   const builds = local ? undefined : new BuildServer(backend.core.home,backend.devices)
   await builds?.recover()
@@ -161,7 +193,7 @@ export async function listen(settings:Settings, backend:Central|Profile) {
   const bearer = random()
   const bridge = async (input:Asset) => post(backend as Profile,'/network/asset',input)
 
-  async function handle(req:IncomingMessage,res:ServerResponse) {
+  async function handle(req:IncomingMessage,res:ServerResponse,trace:Trace) {
     // Idle outbound worker polls carry no writes. The waiting caller and
     // dispatched work hold the restart barrier instead of the poll itself.
     if (!local && req.url !== '/network/worker/poll') await backend.fleet.gateway.enter(res)
@@ -169,6 +201,12 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     const raw = req.url ?? ''
     const path = raw.split('?')[0]
     const host = req.headers.host
+    const api = /^\/api\/([a-zA-Z.]+)$/.exec(path)?.[1]
+    const route = path.startsWith('/network/') ? path.slice(9) : ''
+    if (host !== authority || req.method === 'GET') {
+      trace.op = host === authority && (path === '/' || path === '/index.html') ? 'network.studio' : 'network.asset'
+    } else if (routes.has(route)) trace.op = 'network.' + route.replace('/','.')
+    else if (api && (operations.has(api) || api === 'workspace.pair')) trace.op = api
     res.setHeader('cache-control','no-store')
     res.setHeader('referrer-policy','no-referrer')
     res.setHeader('x-content-type-options','nosniff')
@@ -188,16 +226,18 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     if (req.method !== 'POST' || (req.headers.origin !== undefined && req.headers.origin !== origin)
         || req.headers['content-type']?.split(';')[0] !== contentType) throw denied()
     const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1] ?? ''
-    if (!local && (raw === '/network/build/check' || raw === '/network/build'))
-      return builds!.handle(authorize(backend.devices,token,'worker'),req,res)
+    if (!local && (raw === '/network/build/check' || raw === '/network/build')) {
+      trace.requestId = requestId(req.headers['x-design-request-id']) ?? random()
+      return builds!.handle(authorize(trace,backend.devices,token,'worker'),req,res,trace)
+    }
     const workerRoute = /^\/network\/worker\/(poll|result|remove|drain|leave)$/.exec(path)
     if (!local && workerRoute) {
-      const device = authorize(backend.devices,token,'worker')
+      const device = authorize(trace,backend.devices,token,'worker')
       if (!device.share) throw denied()
       const abort = new AbortController()
       res.once('close',()=>abort.abort())
       const data = await json(req,workerRoute[1] === 'result' ? limit : 32 * 1024)
-      const current = authorize(backend.devices,token,'worker')
+      const current = authorize(trace,backend.devices,token,'worker')
       const result = await relay!.worker(current,workerRoute[1],data,abort.signal)
       res.setHeader('content-type','application/json')
       return res.end(JSON.stringify(result))
@@ -206,7 +246,6 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400,'Expected an object')
     res.setHeader('content-type','application/json')
     const send = (data:unknown) => res.end(JSON.stringify(data))
-    const api = /^\/api\/([a-zA-Z.]+)$/.exec(path)?.[1]
     if (api === 'workspace.pair') {
       if (!previews) throw denied()
       if (local) {
@@ -214,21 +253,29 @@ export async function listen(settings:Settings, backend:Central|Profile) {
         code = ''
         return send({token:bearer,temporary:true})
       }
-      return send(backend.devices.pair(body.code,'browser'))
+      const pair = backend.devices.pair(body.code,'browser')
+      identify(trace,pair.device)
+      return send(pair)
     }
     if (local) {
       if (token !== bearer) throw unauthorized()
       if (!api || !operations.has(api)) throw denied()
-      const result = await rpc(backend,'/network/studio',{op:api,input:body})
+      identify(trace,backend.device)
+      operation(trace,api,body)
+      const result = await rpc({...backend,requestId:trace.requestId},'/network/studio',{op:api,input:body})
       return res.end(adapt(result,api,previews,origin))
     }
     const {devices,core,fleet} = backend
-    if (path === '/network/pair' && ['client','worker'].includes(body.role)) return send(devices.pair(body.code,body.role))
+    if (path === '/network/pair' && ['client','worker'].includes(body.role)) {
+      const pair = devices.pair(body.code,body.role)
+      identify(trace,pair.device)
+      return send(pair)
+    }
     if (path === '/network/versions' || path === '/network/upgrade' || path === '/network/heartbeat') {
-      const device = authorize(devices,token,...(path === '/network/versions' ? ['client','worker'] : ['worker']))
+      const device = authorize(trace,devices,token,...(path === '/network/versions' ? ['client','worker'] : ['worker']))
       return send(await fleet.remote(device,path,body))
     }
-    const device = authorize(devices,token,api ? 'browser' : 'client')
+    const device = authorize(trace,devices,token,api ? 'browser' : 'client')
     if (path === '/network/asset') {
       // Only a paired local bridge may use this route. Keep preview content off the control origin.
       res.setHeader('content-security-policy',"sandbox; default-src 'none'")
@@ -237,6 +284,7 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     const op = api ?? body.op
     const input = api ? body : body.input
     if (typeof op !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) throw denied()
+    operation(trace,op,input,api ? undefined : requestId(req.headers['x-design-request-id']))
     const agent = path === '/network/call'
     if (agent) {
       if (!agentTools.has(op)) throw new Error('Operation unavailable to remote agents')
@@ -246,11 +294,17 @@ export async function listen(settings:Settings, backend:Central|Profile) {
       if (op === 'reference.add' && input.path !== undefined) throw denied()
       if (op === 'artifact.export' && !['png','pdf','html'].includes(input.format)) throw denied()
     }
-    const shared = typeof input.taskId === 'string' && input.taskId.startsWith('w-') ? input.taskId : undefined
+    // Activity describes the Studio session here, even while reviewing a worker task.
+    const shared = op !== 'studio.activity' && typeof input.taskId === 'string' && input.taskId.startsWith('w-') ? input.taskId : undefined
     // A cached task.get can complete without reaching the worker's agentCall.
     if (shared && agent) agentTools.get(op)!.inputSchema.parse(input)
-    const result = shared ? await relay!.call(shared,{kind:agent?'agent':'studio',op,input},device.id)
-      : agent ? await agentCall(op,input,core.call.bind(core)) : await core.call(op,input)
+    const call = (op:string,input:object,privateCall?:boolean) => core.call(op,input,privateCall,trace.requestId)
+    const result = shared ? await relay!.call(shared,{kind:agent?'agent':'studio',op,input,traceId:trace.requestId},device.id)
+      : agent ? await agentCall(op,input,call) : await call(op,input)
+    if (typeof result?.id === 'string' && /^[a-f0-9]{32}$/.test(result.id)) {
+      if (['task.bind','project.create','project.adapt'].includes(op)) trace.taskId = result.id
+      if (op === 'feedback.submit') trace.eventId = result.id
+    }
     const bridgeCall = path === '/network/studio'
     const encode = (value:any,share?:string) =>
       adapt(value,op,bridgeCall ? virtual : previews,bridgeCall ? '' : origin,{assets,device,port:core.port},share)
@@ -261,8 +315,36 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     return res.end(encode(result,shared))
   }
 
+  // Retain every latency without repeating the full request metadata on
+  // high-frequency reads. Only members of the fixed quiet set enter this map.
+  const timings = new Map<string,{samplesUs:number[],sampleTimesUs:number[]}>()
+  function flushTimings() {
+    for (const [op,batch] of timings) record('network.timings',{source,op,...batch})
+    timings.clear()
+  }
   const server = createServer((req,res) => {
-    handle(req,res).catch(error => {
+    const started = performance.now()
+    const trace:Trace = {op:'network.unknown'}
+    res.once('close',() => {
+      const finished = performance.now()
+      const durationMs = finished-started
+      const status = res.statusCode
+      // Worker polls intentionally wait for work. Flag these only at the connector deadline.
+      const slow = durationMs >= (trace.op === 'network.worker.poll' ? 6500 : 1000)
+      const outcome = !res.writableFinished ? 'cancelled' : status === 401 || status === 403 ? 'denied'
+        : status >= 400 || trace.reason ? 'error' : slow ? 'slow' : 'ok'
+      if (outcome === 'ok' && quiet.has(trace.op)) {
+        const batch = timings.get(trace.op) ?? {samplesUs:[],sampleTimesUs:[]}
+        batch.samplesUs.push(Math.round(durationMs*1000))
+        batch.sampleTimesUs.push(Math.round((performance.timeOrigin+finished)*1000))
+        timings.set(trace.op,batch)
+        if (batch.samplesUs.length === 64) flushTimings()
+        return
+      }
+      record('network.request',{source,...trace,status,durationMs,outcome})
+    })
+    handle(req,res,trace).catch(error => {
+      trace.reason = failure(error)
       if (res.headersSent) return res.destroy()
       res.writeHead(error instanceof HttpError ? error.status : 409,{'content-type':'application/json'})
       res.end(JSON.stringify({error:error.message}))
@@ -280,7 +362,21 @@ export async function listen(settings:Settings, backend:Central|Profile) {
       resolve()
     })
   })
-  const cleanup = setInterval(() => assets.expire(), 60_000).unref()
-  server.once('close',() => {clearInterval(cleanup); relay?.close()})
-  return {server,origin,close(){builds?.shutdown(); server.close()},url:origin + '/?studio=1' + (local ? '#pair=' + code : '')}
+  const cleanup = setInterval(() => { assets.expire(); flushTimings() }, 60_000).unref()
+  const ready = performance.now()
+  let stopping:number|undefined
+  record('network.started',{...lifecycle,durationMs:ready-since})
+  server.once('close',() => {
+    clearInterval(cleanup)
+    flushTimings()
+    relay?.close()
+    const closed = performance.now()
+    record('network.stopped',{...lifecycle,uptimeMs:closed-ready,durationMs:stopping && closed-stopping})
+  })
+  const close = () => {
+    stopping ??= performance.now()
+    builds?.shutdown()
+    server.close()
+  }
+  return {server,origin,close,url:origin + '/?studio=1' + (local ? '#pair=' + code : '')}
 }

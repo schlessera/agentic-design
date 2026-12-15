@@ -6,6 +6,7 @@ import {
 import { execFileSync } from 'node:child_process'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { LocalShare } from './network-origin.ts'
+import { runSync } from './network-transport.ts'
 
 export type Role = 'browser' | 'client' | 'worker'
 export type Device = { id: string; name: string; role: Role; admin?: true; share?: true; builds?: true; createdAt: number; expiresAt: number }
@@ -329,7 +330,8 @@ export function configureBuilds(home:string,name:string,args:string[]) {
   const profile = loadProfile(home,name)
   if (!profile.device.builds || profile.device.role !== 'worker' || profile.device.expiresAt <= Date.now())
     throw new Error('Pair with an active worker invitation created with --builds')
-  const root = execFileSync('git',['--no-optional-locks','-C',checkout,'rev-parse','--show-toplevel'],{encoding:'utf8'}).trimEnd()
+  const gitArgs = ['--no-optional-locks','-C',checkout,'rev-parse','--show-toplevel']
+  const root = runSync('git','rev-parse',gitArgs.length,() => execFileSync('git',gitArgs,{encoding:'utf8'})).trimEnd()
   if (root !== checkout) throw new Error('Select the Git checkout root')
   const target = {checkout,location:'server',profile:name,server:profile.origin}
   if (existing) {

@@ -1,5 +1,6 @@
 //! Capture on-disk files, including uncommitted changes, without using the
 //! original index as a staging area. A build gets its own disposable copy.
+use crate::logs::process::LoggedCommand;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -16,7 +17,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .args(["--no-optional-locks", "-C"])
         .arg(root)
         .args(args)
-        .output()?;
+        .logged_output(args[0])?;
     ensure!(
         output.status.success(),
         "git {} failed: {}",
@@ -277,7 +278,7 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
             .env("GIT_WORK_TREE", tree)
             .env_remove("GIT_INDEX_FILE")
             .args(args)
-            .output()?;
+            .logged_output(args[0])?;
         ensure!(
             out.status.success(),
             "Cannot compute patch: {}",

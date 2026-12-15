@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { promisify } from "node:util";
+import { failure, record } from "../../scripts/network-logs.ts";
 
 export type Task = {
   id: string;
@@ -121,24 +122,37 @@ export function message(task: Task, event: Notice) {
 }
 
 export interface Destination {
+  readonly provider?: string;
   check(): Promise<void>;
   // Return true only if this exact message appears in the bound conversation.
   // A queued or accepted transport response is insufficient.
-  deliver(event: Notice, canSend?: () => Promise<boolean>): Promise<boolean>;
+  deliver(event: Notice, canSend?: () => Promise<boolean>, progress?: (phase: "waiting" | "queued") => void): Promise<boolean>;
 }
 
 export async function connect(task: Task, destination: Destination, rpc: Call = call, ifDisconnected = false) {
-  await destination.check();
   const { id: taskId, sessionId, marker, host } = task;
+  const context = { source: "host", host, taskId, get provider() { return destination.provider; } };
   const attach = (recover: boolean, resumeClaimId?: string) => rpc<{ connectionId: string; claimId: string }>(
     "host.connect", { taskId, sessionId, marker, host, ifDisconnected: recover, resumeClaimId },
   );
-  let lease = await attach(ifDisconnected);
+  const started = performance.now();
+  let lease: Awaited<ReturnType<typeof attach>>;
+  try {
+    await destination.check();
+    lease = await attach(ifDisconnected);
+  } catch (error) {
+    record("host.connection", { ...context, phase: "connect", outcome: "error", durationMs: performance.now() - started,
+      reason: error instanceof BindingError ? "binding" : failure(error) });
+    throw error;
+  }
+  record("host.connection", { ...context, phase: "connect", outcome: "ok", durationMs: performance.now() - started });
   const binding = { taskId, connectionId: lease.connectionId };
   let closed = false;
   let polling = false;
   let timer: NodeJS.Timeout | undefined;
   let unreadableSince: number | undefined;
+  let pending: { id: string; start: number; phase?: string } | undefined;
+  let failureReason: string | undefined;
 
   // A listener that keeps polling a deleted or inaccessible T3 thread
   // would otherwise renew its lease forever and block reassignment.
@@ -152,6 +166,7 @@ export async function connect(task: Task, destination: Destination, rpc: Call = 
   function stopPolling() {
     closed = true;
     clearInterval(timer);
+    record("host.connection", { ...context, phase: "disconnect", uptimeMs: performance.now() - started });
   }
 
   async function close() {
@@ -165,15 +180,31 @@ export async function connect(task: Task, destination: Destination, rpc: Call = 
   async function poll() {
     if (closed || polling) return;
     polling = true;
+    const pollStarted = performance.now();
     let inspecting = false;
+    let delivery: { taskId: string; eventId: string } | undefined;
     function verified() {
       inspecting = false;
       unreadableSince = undefined;
     }
     try {
       const { event } = await next();
-      if (closed || !event) return;
+      if (closed || !event) {
+        failureReason = undefined;
+        pending = undefined;
+        return;
+      }
       if (!event.id || typeof event.text !== "string") throw new Error("Invalid design event");
+      delivery = { taskId: event.taskId ?? taskId, eventId: event.id };
+      if (pending?.id !== event.id) pending = { id: event.id, start: performance.now() };
+      const currentDelivery = pending;
+      // One transition per phase even when the thread waits for hours for input.
+      const progress = (phase: "waiting" | "queued" | "received") => {
+        if (phase === currentDelivery.phase) return;
+        currentDelivery.phase = phase;
+        record("host.delivery", { ...context, ...delivery, phase, kind: event.kind,
+          durationMs: performance.now() - currentDelivery.start });
+      };
       // Reading host history or a capture may outlast this session or lease.
       // Check the original connection again immediately before dispatch.
       inspecting = true;
@@ -182,20 +213,30 @@ export async function connect(task: Task, destination: Destination, rpc: Call = 
         if (closed) return false;
         const { event: current } = await next();
         return !closed && current?.id === event.id && current.taskId === event.taskId && current.claimId === event.claimId;
-      });
+      }, progress);
       verified(); // A pending host question also proves we could read the thread.
       if (received && !closed) {
         await rpc("host.received", { ...binding, eventTaskId: event.taskId, eventId: event.id });
+        progress("received");
+        pending = undefined;
       }
+      failureReason = undefined;
     } catch (error) {
       if (closed) return;
+      const diagnostic = error instanceof Error ? error.message : String(error);
+      const reason = error instanceof BindingError ? "binding" : diagnostic.includes("Inactive host connection") ? "inactive" :
+        diagnostic.includes("Service restarted") ? "restarted" : failure(error);
+      if (failureReason !== reason) {
+        record(delivery ? "host.delivery" : "host.connection", { ...context, ...delivery, phase: delivery ? "dispatch" : "poll",
+          outcome: "error", reason, durationMs: performance.now() - (pending?.start ?? pollStarted) });
+        failureReason = reason;
+      }
       if (error instanceof BindingError || (inspecting && verificationExpired())) {
         await close();
         throw error;
       }
-      const diagnostic = error instanceof Error ? error.message : String(error);
-      if (diagnostic.includes("Inactive host connection")) stopPolling();
-      if (!diagnostic.includes("Service restarted")) throw error;
+      if (reason === "inactive") stopPolling();
+      if (reason !== "restarted") throw error;
       // The service was replaced, but the original host listener is still
       // running. Do not reconnect a superseded or intentionally closed host.
       try {
@@ -215,6 +256,7 @@ export async function connect(task: Task, destination: Destination, rpc: Call = 
         throw error;
       }
       binding.connectionId = lease.connectionId;
+      record("host.connection", { ...context, phase: "reconnect", outcome: "ok", durationMs: performance.now() - pollStarted });
       if (closed) await rpc("host.disconnect", binding);
     } finally {
       polling = false;

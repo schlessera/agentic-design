@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
@@ -6,6 +7,41 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js'
 import { pilot } from './fixture.ts'
+
+test('MCP request logs correlate CLI calls and capture schema failures without private arguments', async t => {
+  const p = pilot()
+  t.after(() => p.cleanup())
+  const client = new Client({name:'mcpCanary-client', version:'1'})
+  await client.connect(new StdioClientTransport({
+    command:p.env.DESIGN_BIN, args:['mcp'], env:{DESIGN_HOME:p.env.DESIGN_HOME},
+  }))
+  const call = (name:string, args:object) => client.callTool({name, arguments:{...args}})
+  try {
+    await Promise.all([
+      call('design_task_list', {}),
+      call('design_feedback_submit', {taskId:'a'.repeat(32), requestId:'mcpCanary-id', text:'mcpCanary text'}),
+      call('design_call', {operation:'task.get', input:{taskId:123, mcpCanaryField:'mcpCanary'}}),
+      call('mcpCanary_tool_name', {mcpCanaryKey:'mcpCanary value'}),
+    ])
+    const summary = CallToolResultSchema.parse(await call('design_logs_query', {
+      source:'cli',op:'feedback.submit',errors:true,summary:true,
+    }))
+    assert.ok(!summary.isError)
+    assert.equal(summary.structuredContent?.matched,1)
+  } finally { await client.close() }
+  const {events} = JSON.parse(execFileSync(p.env.DESIGN_BIN, ['logs'], {env:p.env, encoding:'utf8'}))
+  assert.doesNotMatch(JSON.stringify(events), /mcpCanary/)
+  const requests = events.filter((row:any) => row.event === 'mcp.request')
+  const find = (op:string) => requests.find((row:any) => row.op === op)
+  assert.partialDeepStrictEqual(find('task.list'), {outcome:'ok', args:[]})
+  assert.partialDeepStrictEqual(find('feedback.submit'), {outcome:'error', reason:'operation', args:['taskId','requestId','text']})
+  assert.partialDeepStrictEqual(find('task.get'), {outcome:'error', reason:'validation', generic:true, args:['taskId']})
+  assert.partialDeepStrictEqual(find('unknown'), {outcome:'error'})
+  assert.equal(new Set(requests.map((row:any) => row.requestId)).size, requests.length)
+  const failed = find('feedback.submit')
+  assert.match(failed.requestId, /^[a-f0-9]{32}$/)
+  assert.ok(events.some((row:any) => row.source === 'core' && row.requestId === failed.requestId))
+})
 
 test('stdio MCP and CLI share tasks, receipts and rendered evidence without granting authority', async t => {
   const p = pilot()

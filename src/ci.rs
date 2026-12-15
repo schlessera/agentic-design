@@ -1,6 +1,7 @@
 //! Offline verification of unsigned review records. All coverage decisions
 //! come from the protected base. Neither checkout contents nor a submitted
 //! policy file are trusted to choose what needs review.
+use crate::logs::process::LoggedCommand;
 use crate::model::arg;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -62,7 +63,7 @@ fn git(at: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(args)
-        .output()?;
+        .logged_output(args[0])?;
     ensure!(
         output.status.success(),
         "git {} failed. Check both commits are available and merge cleanly. {}",

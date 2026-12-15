@@ -1,5 +1,6 @@
 use crate::{
     jobs::Jobs,
+    logs,
     model::{Task, arg, id},
     store::Store,
 };
@@ -7,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path as Route, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path as Route, Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -41,9 +42,10 @@ pub(crate) struct Background(Arc<()>);
 impl Background {
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         let pending = self.0.clone();
+        let request_id = logs::request_id();
         std::thread::spawn(move || {
             let _guard = pending;
-            job();
+            logs::scoped(request_id, job);
         });
     }
 
@@ -126,19 +128,22 @@ impl Service {
         if task.baseline {
             let service = self.clone();
             self.previews.spawn(move || {
-                if let Err(e) =
-                    service
-                        .jobs
-                        .build(&service.store, &task.id, &task.revisions[0].id, None)
-                {
-                    eprintln!("Baseline failed: {e:#}");
-                }
+                // Jobs records the result, including background failures.
+                let _ = service
+                    .jobs
+                    .build(&service.store, &task.id, &task.revisions[0].id, None);
             });
         }
         Ok(view)
     }
 
-    fn call(self: &Arc<Self>, op: &str, input: &Value, token: &str) -> Result<Value> {
+    fn call(
+        self: &Arc<Self>,
+        op: &str,
+        input: &Value,
+        token: &str,
+        trace: &mut Value,
+    ) -> Result<Value> {
         // An opted-in update must not interrupt a build, a managed conversation
         // or a write. Hold the read guard through the entire request, including
         // delegated calls. Expire the pause if the updater itself dies.
@@ -224,7 +229,7 @@ impl Service {
                 "project.discover" => return crate::project::discover(&store.home, input),
                 "project.create" => {
                     let options = crate::project::create(store, input)?;
-                    return self.call("task.bind", &options, token);
+                    return self.call("task.bind", &options, token, trace);
                 }
                 "service.status" if private => {
                     return Ok(json!({
@@ -252,6 +257,7 @@ impl Service {
             "Workspace is paired with another task"
         );
         match op {
+            "studio.activity" => return logs::activity(tid, input),
             "task.candidates" => return store.candidates(tid),
             "task.resume" => {
                 let task = store.resume(tid, arg(input, "candidateId")?)?;
@@ -265,6 +271,14 @@ impl Service {
         }
         let task = store.get(tid)?;
         let claim = input["claimId"].as_str();
+        if matches!(
+            op,
+            "review.record" | "preview.build" | "job.cancel" | "preview.capture"
+        ) && let Some(rid) = input["revisionId"].as_str()
+            && let Some(e) = task.events.iter().find(|e| e.owns(rid))
+        {
+            trace["eventId"] = json!(e.id);
+        }
         // The dedicated terminal confirmation follows the paired reviewer's
         // decision path. Keep application, setup and pairing out of this list.
         let (op, private) = if op == "reviewer.confirm" {
@@ -404,7 +418,12 @@ impl Service {
                 Ok(view)
             }
 
-            "feedback.submit" => store.update(tid, |t| t.submit(input)),
+            "feedback.submit" => store.update(tid, |t| {
+                let before = t.events.len();
+                let receipt = t.submit(input)?;
+                trace["retry"] = json!(t.events.len() == before);
+                Ok(receipt)
+            }),
             "feedback.reply" if private => store.claimed(tid, claim, None, |t| t.reply(input)),
             "observation.record" => store.observe(&task, input),
             "decision.set" => {
@@ -467,7 +486,13 @@ impl Service {
                 self.evidence(&task, input, true)?;
                 store.claimed(tid, claim, Some(arg(input, "revisionId")?), |t| {
                     ensure!(t.refresh["status"] != "building", "Refresh is in progress");
-                    store.record_review(t, input, claim)
+                    let review = store.record_review(t, input, claim)?;
+                    trace["complete"] = json!(
+                        t.events
+                            .iter()
+                            .any(|e| trace["eventId"] == e.id && e.status == "acted")
+                    );
+                    Ok(review)
                 })
             }
             _ => bail!("Unknown operation {op}"),
@@ -508,10 +533,26 @@ fn control(s: &Service, headers: &HeaderMap) -> bool {
 async fn call(
     State(s): State<Arc<Service>>,
     Route(op): Route<String>,
-    headers: HeaderMap,
-    Json(input): Json<Value>,
+    request: Request,
 ) -> Response {
-    if !control(&s, &headers) {
+    let start = Instant::now();
+    let headers = request.headers();
+    let request_id = headers
+        .get("x-design-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| logs::valid_id(s))
+        .map(str::to_owned)
+        .unwrap_or_else(id);
+    let rejected = |status: StatusCode| {
+        logs::record(
+            "api.request",
+            json!({"source":"core","status":status.as_u16(),
+            "requestId":request_id, "op":logs::operation(&op), "durationMs":logs::millis(start),
+            "outcome":if status==StatusCode::FORBIDDEN {"denied"} else {"error"}}),
+        );
+    };
+    if !control(&s, headers) {
+        rejected(StatusCode::FORBIDDEN);
         return StatusCode::FORBIDDEN.into_response();
     }
     let token = headers
@@ -520,15 +561,44 @@ async fn call(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default()
         .to_owned();
-    match tokio::task::spawn_blocking(move || s.call(&op, &input, &token)).await {
-        Ok(Ok(reply)) => Json(reply).into_response(),
-        Ok(Err(err)) => (
-            StatusCode::CONFLICT,
-            Json(json!({"error":format!("{err:#}")})),
-        )
-            .into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
+    let input = match Json::<Value>::from_request(request, &s).await {
+        Ok(Json(value)) => value,
+        Err(err) => {
+            rejected(err.status());
+            return err.into_response();
+        }
+    };
+    let queued = Instant::now();
+    let trace_id = request_id.clone();
+    let name = op.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        logs::scoped(Some(trace_id), || {
+            let mut trace = json!({
+                "queueMs":logs::millis(queued),
+                "role":if token==s.secret {"private"} else {"workspace"}
+            });
+            let run = Instant::now();
+            let reply = s.call(&name, &input, &token, &mut trace);
+            trace["handlerMs"] = json!(logs::millis(run));
+            let encode = Instant::now();
+            let response = match &reply {
+                Ok(data) => Json(data).into_response(),
+                Err(err) => (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error":format!("{err:#}")})),
+                )
+                    .into_response(),
+            };
+            trace["encodeMs"] = json!(logs::millis(encode));
+            logs::api(&name, &input, &reply, trace, start);
+            response
+        })
+    })
+    .await;
+    result.unwrap_or_else(|_| {
+        rejected(StatusCode::INTERNAL_SERVER_ERROR);
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 
 async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Response {
@@ -633,6 +703,7 @@ async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Respons
 }
 
 pub async fn serve(home: &Path, port: u16) -> Result<()> {
+    let started = Instant::now();
     let lock = fs::File::create(home.join("service.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("A service is already running")?;
     crate::network::check_start(home)?;
@@ -667,8 +738,18 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
         serde_json::to_vec(&json!({"port":port,"token":service.secret}))?,
     )?;
     fs::rename(tmp, &info)?;
+    logs::record(
+        "service.started",
+        json!({"source":"core","version":env!("CARGO_PKG_VERSION"),"durationMs":logs::millis(started),"outcome":"ok"}),
+    );
     println!("Workspace running at http://{}", service.host);
     let cloned = service.clone();
+    let timings = tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            logs::flush_timings();
+        }
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let mut term =
@@ -678,6 +759,12 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
             cloned.jobs.shutdown();
         })
         .await?;
+    timings.abort();
+    logs::flush_timings();
+    logs::record(
+        "service.stopped",
+        json!({"source":"core","uptimeMs":logs::millis(started),"outcome":"ok"}),
+    );
     let _ = fs::remove_file(info);
     Ok(())
 }

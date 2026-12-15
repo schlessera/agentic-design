@@ -7,6 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import metadata from '../package.json' with {type:'json'}
 import { Devices, type Device, type Profile } from './network-auth.ts'
 import { latest, newer, stage } from './network-install.ts'
+import { failure, record } from './network-logs.ts'
 import { ReleaseFeed, type ReleaseInfo } from './network-release.ts'
 import { HttpError, rpc, run } from './network-transport.ts'
 
@@ -86,6 +87,7 @@ export class Fleet {
   readonly gateway = new GatewayActivity()
   port?:string
   private readonly feed = new ReleaseFeed()
+  private readonly phases = new Map<string,Phase>()
   private checking?:Promise<string>
 
   constructor(home:string) {
@@ -175,7 +177,21 @@ export class Fleet {
 
   heartbeat(id:string, report:Report) {
     this.report(id,report)
-    const {running,next,target} = this.versions()
+    if (this.phases.get(id) !== report.phase) {
+      record('update.phase',{source:'server',deviceId:id === 'server' ? undefined : id,
+        phase:report.phase.replaceAll(' ','_'),version:report.version,outcome:report.phase === 'failed' ? 'error' : 'ok'})
+      this.phases.set(id,report.phase)
+    }
+    const {running,next,target,workers} = this.versions()
+    // Sample all workers from the server's own heartbeat, including those
+    // without a sharing link. Drop departed devices from the in-memory set.
+    if (id === 'server') {
+      const online = new Map(workers.map(w => [w.id,w.online]))
+      for (const key of this.phases.keys()) if (key !== 'server' && !online.get(key)) {
+        this.phases.delete(key)
+        if (online.has(key)) record('update.connection',{source:'server',deviceId:key,outcome:'error',reason:'offline'})
+      }
+    }
     return !running || next === id ? target : report.version
   }
 
@@ -287,6 +303,7 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
   const fleet = source instanceof Fleet ? source : undefined
   const profile = source as Profile
   const id = fleet ? 'server' : profile.device.id
+  const identity = fleet ? {source:'server'} : {source:'worker',deviceId:id}
   let phase:Phase = 'current'
   let downloading = false, staged = '', retryAfter = 0, disconnected = false
   let reason:string|undefined
@@ -299,7 +316,10 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
     try {
       const target = await heartbeat()
       const requested = read(join(home,'network','sync-' + id)) === target
-      if (disconnected) console.error('Reconnected to the design server.')
+      if (disconnected) {
+        record('update.connection',{...identity,outcome:'ok'})
+        console.error('Reconnected to the design server.')
+      }
       disconnected = false
       if (!newer(target,version)) phase = 'current'
       else if (!automatic && !requested) phase = 'available'
@@ -328,8 +348,13 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
         phase = 'downloading'
         await heartbeat()
         downloading = true
-        stage(home,target).then(() => { staged = target }).catch(error => {
+        const start = performance.now()
+        stage(home,target).then(() => {
+          staged = target
+          record('update.stage',{...identity,outcome:'ok',durationMs:performance.now()-start})
+        }).catch(error => {
           phase = 'failed'
+          record('update.stage',{...identity,outcome:'error',durationMs:performance.now()-start,reason:failure(error)})
           retryAfter = Date.now() + 60_000
           console.error('Update failed. Retrying in one minute.',error.message)
         }).finally(() => { downloading = false })
@@ -340,7 +365,10 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
         phase = 'waiting for idle'
         reason = 'Update interrupted · retrying'
       }
-      if (!disconnected) console.error('Update check failed. Retrying.',(error as Error).message)
+      if (!disconnected) {
+        record('update.connection',{...identity,outcome:'error',reason:failure(error)})
+        console.error('Update check failed. Retrying.',(error as Error).message)
+      }
       disconnected = true
     }
     await sleep(interval,undefined,{signal}).catch(() => {})

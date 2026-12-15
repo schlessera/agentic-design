@@ -1,6 +1,7 @@
 //! Parallel tasks retain their own instructions, locks and working copies.
 //! A combined design is a normal owner-built revision. Its state board is
 //! provisional until both tasks are advanced in the same transaction.
+use crate::logs::process::LoggedCommand;
 use crate::{
     delivery,
     model::{Case, Event, Revision, Task, arg, id},
@@ -19,7 +20,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .args(args)
-        .output()
+        .logged_output(args[0])
         .ok()?;
     result
         .status

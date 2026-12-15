@@ -50,6 +50,7 @@ test('paired CLI and stdio MCP share central evidence and one feedback receipt w
   assert.equal(remote('evidence.read',input).png,expected)
   assert.throws(() => remote('decision.set',{taskId,decision:'agent'}),/unavailable/)
   assert.throws(() => remote('patch.apply',{taskId,confirm:true}),/unavailable/)
+  assert.throws(() => remote('logs.query',{}),/unavailable/)
   const feedback = {...input,requestId:'paired',text:'Keep the current label'}
   const receipt = remote('feedback.submit',feedback)
   await client.connect(new StdioClientTransport({
@@ -60,6 +61,9 @@ test('paired CLI and stdio MCP share central evidence and one feedback receipt w
   const {tools} = await client.listTools()
   assert.ok(tools.some(tool => tool.name === 'design_evidence_read'))
   assert.ok(!tools.some(tool => tool.name === 'design_round_reserve'))
+  assert.ok(!tools.some(tool => tool.name === 'design_logs_query'))
+  assert.equal((await call('design_logs_query',{})).isError,true)
+  assert.equal((await call('design_call',{operation:'logs.query'})).isError,true)
   for (const result of [await call('design_evidence_read',input), await call('design_comparison_read',{taskId})]) {
     assert.equal(result.content.find(item => item.type === 'image')?.data,expected)
     assert.doesNotMatch(JSON.stringify(result.structuredContent),/imagePath|#pair=|"png"/)
@@ -135,8 +139,9 @@ test('the agent endpoint checks strict inputs before reaching the core and only 
   const path = resolve('package.json')
   await assert.rejects(agentCall('evidence.read',{taskId,revisionId:'r',observationId:'o'},
     async () => ({imagePath:path})),/evidence path/)
-  const response = await agentCall('task.get',{taskId},async () => ({id:taskId,
+  const response = await agentCall('task.get',{taskId},async () => ({id:taskId,piActivity:{transcript:'private'},
     events:[{references:[{marker:'private',imagePath:path,screenImagePath:path}]}]}))
+  assert.equal(response.piActivity,undefined)
   assert.deepEqual(response.events[0].references,[{}])
 })
 

@@ -1,3 +1,4 @@
+use crate::logs::process::{JobOutput, LoggedCommand, ProcessLog};
 use crate::{
     model::{Revision, Task, arg, id},
     source,
@@ -9,7 +10,10 @@ use std::{
     collections::HashMap,
     fmt, fs,
     io::{Seek, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::unix::{
+        fs::FileExt,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::Path,
     process::{Command, ExitStatus, Stdio},
     sync::Mutex,
@@ -138,6 +142,9 @@ impl Jobs {
                 // walking into an unrelated repo that contains DESIGN_HOME.
                 // A tsconfig inside the copy still takes precedence.
                 cmd.env("STORYBOOK_PROJECT_ROOT", folder.join("src"));
+                if crate::logs::enabled() {
+                    cmd.env("DESIGN_BUILD_TIMINGS", "1");
+                }
                 fs::write(
                     folder.join("tsconfig.json"),
                     br#"{"files":[],"include":[]}"#,
@@ -158,33 +165,60 @@ impl Jobs {
                 }),
             "Build superseded"
         );
-        let mut child = cmd
-            .current_dir(folder)
+        let output = JobOutput::open(&log)?;
+        let result_file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&result)?;
+        cmd.current_dir(folder)
             .stdin(stdin)
-            .stdout(fs::File::create(&result)?)
-            .stderr(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log)?,
+            .stdout(result_file.try_clone()?)
+            .stderr(output.writer()?)
+            .process_group(0);
+        let action = match step {
+            Step::Adapter(_) => "preview",
+            Step::Server(_) => "offload",
+            Step::Capture => "capture",
+        };
+        let (mut child, trace) = ProcessLog::new(&cmd, action)
+            .task(
+                &t.id,
+                Some(&r.id),
+                if remote { "server" } else { execution },
             )
-            .process_group(0)
-            .spawn()
+            .spawn(&mut cmd)
             .context("Starting preview adapter")?;
         running.insert(attempt.clone(), (child.id(), docker));
         drop(running);
         let start = Instant::now();
-        let status = loop {
+        let (status, reason) = loop {
             if let Some(status) = child.try_wait()? {
-                break status;
+                break (status, None);
             }
+            output.trim();
             if start.elapsed() > Duration::from_secs(if remote { 690 } else { 600 }) {
                 stop(child.id());
-                break child.wait()?;
+                break (child.wait()?, Some("timeout"));
             }
             std::thread::sleep(Duration::from_millis(75));
         };
         self.0.lock().unwrap().remove(attempt);
+        drop(output);
+        trace.finish(Some(status), reason);
+        if !status.success() && matches!(step, Step::Adapter(_)) {
+            let mut buf = [0; 8192];
+            if let Ok(n) = result_file.read_at(&mut buf, 0)
+                && let Ok(mut report) = serde_json::from_slice(&buf[..n])
+            {
+                crate::logs::process::adapter_commands(
+                    &mut report,
+                    execution,
+                    Some((&t.id, &r.id)),
+                );
+            }
+        }
         if status.signal().is_some() {
             if docker {
                 crate::container::stop(attempt)
@@ -313,8 +347,21 @@ impl Jobs {
         r: &Revision,
         target: Option<&crate::offload::Target>,
     ) -> Result<(Revision, Value)> {
+        let started = Instant::now();
         let folder = store.home.join("jobs").join(r.attempt.as_ref().unwrap());
         let result = self.build_attempt(store, t, r, &folder, target);
+        crate::logs::record(
+            "preview.render",
+            json!({
+                "source":"core", "taskId":t.id, "revisionId":r.id,
+                "eventId":t.events.iter().find(|event| event.owns(&r.id)).map(|event| &event.id),
+                "baseline": t.revisions[0].id == r.id,
+                "refresh": t.refresh["buildingId"] == t.revisions[0].id,
+                "durationMs":crate::logs::millis(started),
+                "reason":result.as_ref().err().map(crate::logs::reason),
+                "outcome":if result.is_ok() { "ok" } else { "error" }
+            }),
+        );
         if folder.join("build.json").exists() {
             let _ = fs::remove_file(folder.join("build.json"));
             if result.is_err() {
@@ -378,7 +425,10 @@ impl Jobs {
                 &t.options.to_string(),
             ],
         )?;
-        let result: Value = serde_json::from_slice(output.trim_ascii())?;
+        let mut result: Value = serde_json::from_slice(output.trim_ascii())?;
+        if target.is_none() {
+            crate::logs::process::adapter_commands(&mut result, execution, Some((&t.id, &r.id)));
+        }
         let path = route(arg(&result, "path")?)?;
         let screen = result["screenPath"]
             .as_str()
@@ -609,7 +659,7 @@ impl Jobs {
             .arg(&file)
             .arg("-")
             .stdin(settings)
-            .output()?;
+            .logged_output("capture")?;
         ensure!(
             out.status.success(),
             "Capture failed: {}",

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { BindingError, call, checkTask, connect, deliveryKey, message } from "./inbox.ts";
 import type { Call, Connection, Destination, Task } from "./inbox.ts";
+import { observePi } from "./telemetry.ts";
 
 // The extension only needs this subset of Pi's API. Pi supplies the runtime.
 type Part = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
@@ -38,7 +39,8 @@ function binding(ctx: Context) {
     .findLast(entry => entry.type === "custom" && entry.customType === bindingKey)?.data;
 }
 
-export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: Context, active: () => boolean): Destination {
+export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: Context, active: () => boolean,
+  queuedTurn?: (key: string, taskId: string, eventId: string) => void): Destination {
   const session = ctx.sessionManager;
   let queued: string | undefined;
   function verify() {
@@ -50,7 +52,7 @@ export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: 
   }
   return {
     async check() { verify(); },
-    async deliver(event, canSend) {
+    async deliver(event, canSend, progress) {
       verify();
       const key = deliveryKey(task, event);
       const received = session.getBranch().some(entry => {
@@ -60,7 +62,11 @@ export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: 
         return text?.startsWith(`[${key}]\n`);
       });
       if (received) return true;
-      if (queued === key || ctx.hasPendingMessages()) return false;
+      if (queued === key) return false;
+      if (ctx.hasPendingMessages()) {
+        progress?.("waiting");
+        return false;
+      }
       const parts: Part[] = [{ type: "text", text: message(task, event) }];
       const paths = new Set([event.imagePath]);
       for (const reference of event.references ?? []) {
@@ -76,19 +82,23 @@ export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: 
       // between the final check and injection into this extension's session.
       verify();
       if (ctx.hasPendingMessages()) return false;
+      queuedTurn?.(key, event.taskId ?? task.id, event.id);
       pi.sendUserMessage(parts, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
       queued = key;
+      progress?.("queued");
       return false;
     },
   };
 }
 
 export default function designPi(pi: Pi, rpc: Call = call) {
+  const telemetry = observePi(pi);
   let inbox: Connection | undefined;
   let generation = 0;
   let retry: NodeJS.Timeout | undefined;
 
   async function stop() {
+    telemetry.reset();
     generation++;
     clearTimeout(retry);
     const previous = inbox;
@@ -141,7 +151,8 @@ export default function designPi(pi: Pi, rpc: Call = call) {
       return rpc<T>(op, input);
     };
     const transport = process.env.DESIGN_PI_MANAGED === "workspace" ? managed : rpc;
-    const connection = await connect(task, piDestination(task, pi, ctx, () => generation === run), transport, automatic || onlyIfIdle);
+    const connection = await connect(task, piDestination(task, pi, ctx, () => generation === run, telemetry.queued),
+      transport, automatic || onlyIfIdle);
     if (run !== generation) {
       await connection.close();
       return;

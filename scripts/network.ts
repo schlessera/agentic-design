@@ -1,10 +1,12 @@
 import { createInterface } from 'node:readline'
+import { agentTools } from './network-agent.ts'
 import { assertNewProfile, configureBuilds, listProfiles, loadProfile, removeProfile, saveProfile, Shares, validateOrigin, type Role } from './network-auth.ts'
 import { Connector, sharing } from './network-connector.ts'
 import { listen } from './network-gateway.ts'
+import { failure, record } from './network-logs.ts'
 import { serverOptions } from './network-options.ts'
 import { service } from './network-service.ts'
-import { Core, json, rpc } from './network-transport.ts'
+import { Core, json, requestId, rpc } from './network-transport.ts'
 import { action, Fleet, follow, version } from './network-update.ts'
 
 const help = `Agentic Design ${version} · central workspace
@@ -46,9 +48,16 @@ builds in Docker on this server. Use builds CHECKOUT server to preview the
 transfer permission and add --yes to enable it. Builds default to local.
 Upgrade checks the official npm release. Add --yes to set the network target.
 Nodes opt in with --auto-update or sync --yes. Local design update refreshes
-skills. Use a separate DESIGN_HOME for each server or worker on one machine.`
+skills. Use a separate DESIGN_HOME for each server or worker on one machine.
+
+Run design logs --summary --since 1h on the server for error counts and
+latency percentiles. See design logs --help for filters and retention.
+Set DESIGN_LOG_BYTES before starting or installing a service.`
 
 const home = process.env.DESIGN_HOME!
+const started = performance.now()
+const correlation = requestId(process.env.DESIGN_REQUEST_ID)
+const elapsed = () => ({requestId:correlation,durationMs:performance.now()-started})
 const print = (value:unknown) => console.log(JSON.stringify(value))
 const usage = () => new Error('See design server --help for usage.')
 const reserved = ['install','status','uninstall','pair','profiles','forget']
@@ -64,6 +73,7 @@ async function pair(role:Role,name:string,url:string) {
   const paired = await rpc({origin},'/network/pair',{code,role},20_000)
   if (paired?.device?.role !== role) throw new Error('Pairing returned a different role')
   saveProfile(home,name,{origin,token:paired.token,device:paired.device})
+  record('device.paired',{source:role,deviceId:paired.device.id,outcome:'ok',...elapsed()})
   print({name,origin,device:paired.device})
 }
 
@@ -82,10 +92,16 @@ async function main(mode:string,args:string[]) {
     if (first === 'invite' && args.length >= 3) {
       const flags = args.slice(3)
       if (flags.some(flag=>!['--share','--admin','--builds'].includes(flag)) || new Set(flags).size !== flags.length) throw usage()
-      return console.log(fleet.devices.invite(second as Role,third,flags.includes('--admin'),flags.includes('--share'),flags.includes('--builds')))
+      const code = fleet.devices.invite(second as Role,third,flags.includes('--admin'),flags.includes('--share'),flags.includes('--builds'))
+      record('device.invited',{source:'server',role:second,outcome:'ok',...elapsed()})
+      return console.log(code)
     }
     if (first === 'devices' && args.length === 1) return print(fleet.devices.list())
-    if (first === 'revoke' && args.length === 2) { fleet.devices.revoke(second); return print({revoked:second}) }
+    if (first === 'revoke' && args.length === 2) {
+      fleet.devices.revoke(second)
+      record('device.revoked',{source:'server',deviceId:second,outcome:'ok',...elapsed()})
+      return print({revoked:second})
+    }
     if (['upgrade','versions','sync'].includes(first)) {
       if (args.length !== 1 && !(args.length === 2 && first !== 'versions' && second === '--yes')) throw usage()
       return print(await action(home,first,second === '--yes'))
@@ -93,7 +109,7 @@ async function main(mode:string,args:string[]) {
     const settings = serverOptions(args)
     const core = new Core(home)
     await core.start()
-    const {url,close,origin} = await listen(settings,{core,devices:fleet.devices,fleet})
+    const {url,close,origin} = await listen(settings,{core,devices:fleet.devices,fleet},started)
     // Re-exec must preserve the paired origin even with an ephemeral port.
     if (!settings.port) fleet.port = new URL(origin).port
     signals(close)
@@ -121,23 +137,30 @@ async function main(mode:string,args:string[]) {
   if (mode === 'worker') {
     if (['share','shares','unshare'].includes(second)) return print(await sharing(home,profile,args.slice(1)))
     if (args.length !== 1 && !(args.length === 2 && second === '--auto-update')) throw usage()
-    signals()
+    let stopping:number|undefined
+    signals(()=>{stopping ??= performance.now()})
     console.log('Following ' + profile.origin + ' from ' + profile.device.name)
     const connector = profile.device.share ? new Connector(home,profile) : undefined
+    const ready = performance.now()
+    const lifecycle = {source:'worker',deviceId:profile.device.id,outcome:'ok',requestId:correlation}
+    record('network.started',{...lifecycle,durationMs:ready-started})
     try {
       await Promise.all([follow(home,second === '--auto-update',abort.signal,profile,connector),connector?.run(name,abort.signal)])
+      const closed = performance.now()
+      record('network.stopped',{...lifecycle,uptimeMs:closed-ready,durationMs:stopping && closed-stopping})
     } finally { abort.abort() }
     return
   }
   if (second === 'studio' && args.length === 2) {
     await rpc(profile,'/network/studio',{op:'workspace.info',input:{}})
-    const {url,server} = await listen({port:0,autoUpdate:false,origin:undefined,previews:undefined},profile)
-    signals(() => server.close())
+    const {url,close} = await listen({port:0,autoUpdate:false,origin:undefined,previews:undefined},profile,started)
+    signals(close)
     return console.log(url)
   }
   if (second === 'call' && third && args.length <= 4) {
     const input = fourth === '-' ? await json(process.stdin,12 * 1024 * 1024) : JSON.parse(fourth ?? '{}')
-    return print(await rpc(profile,'/network/call',{op:third,input}))
+    const target = {...profile,requestId:correlation}
+    return print(await rpc(target,'/network/call',{op:third,input}))
   }
   if (second === 'mcp' && args.length === 2) {
     const binary = process.env.DESIGN_BIN!
@@ -146,7 +169,21 @@ async function main(mode:string,args:string[]) {
   throw usage()
 }
 
-main(process.argv[2],process.argv.slice(3)).catch(error => {
+const [source,...args] = process.argv.slice(2)
+function complete(error?:unknown) {
+  if (!['server','worker','client'].includes(source) || args.includes('--help') || args.includes('-h')) return
+  const action = source === 'server' || reserved.includes(args[0]) ? args[0] : args[1]
+  if (['install','uninstall'].includes(action) && !args.includes('--yes')) return
+  const known = [...reserved,'devices','invite','revoke','share','shares','unshare','builds','versions','sync','upgrade','call','studio']
+  const op = action === 'call' && agentTools.has(args[2]) ? args[2] : undefined
+  // Pairing and daemon lifetimes have their own completion events.
+  if (!error && (!known.includes(action) || ['invite','revoke','pair','studio'].includes(action) ||
+      op && ['service.status','task.list','task.get'].includes(op) && elapsed().durationMs < 1000)) return
+  record('network.command',{source,action:known.includes(action) ? action : 'start',op,...elapsed(),
+    outcome:error ? 'error' : 'ok',reason:error ? failure(error) : undefined})
+}
+main(source,args).then(()=>complete()).catch(error => {
+  complete(error)
   console.error(error instanceof SyntaxError ? 'Expected valid JSON' : error.message)
   process.exitCode = 1
 })

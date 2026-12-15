@@ -88,6 +88,10 @@ pub fn run(home: &Path, args: &[String]) -> Result<()> {
         .env("DESIGN_ROOT", std::path::absolute(crate::root())?)
         .env("DESIGN_BIN", env::current_exe()?)
         .env("DESIGN_HOME", home)
+        .env(
+            "DESIGN_REQUEST_ID",
+            crate::logs::request_id().unwrap_or_else(crate::model::id),
+        )
         .args(args)
         .exec();
     Err(error).context("Start Agentic Design networking with Node.js")

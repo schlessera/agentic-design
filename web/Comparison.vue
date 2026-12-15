@@ -11,11 +11,13 @@ import { connectPreview, themedUrl } from '../sdk/explorer'
 import type { PreviewAction, Selection } from '../sdk/explorer'
 import { exploration, layout, settings, stateTiles, type Tile } from './board'
 import { builtOn } from './labels'
+import type { Activity } from './activity'
 import SelectionStatus from './Selection.vue'
 import Foundations from './Foundations.vue'
 
 const props = defineProps<{
   task: Task
+  track: Activity
   reference?: string
   caseId?: string
   capturing?: string
@@ -282,6 +284,7 @@ function capture(tile: Tile, region?: Selection) {
   })
 }
 function sendAction(source: Tile, action: PreviewAction) {
+  props.track(action.kind, {revisionId:source.revision?.id})
   remember(source.key, action)
   if (!controls.value.sync || props.stateMode || !props.active) return
   const group = groupKey(source)
@@ -291,6 +294,20 @@ function sendAction(source: Tile, action: PreviewAction) {
   for (const target of tiles.value) {
     if (target.key !== source.key && target.url && groupKey(target) === group) enqueue(target.key,[action])
   }
+}
+const loading = new WeakMap<HTMLIFrameElement, {start:number, timer:number}>()
+const vTiming = {
+  beforeMount(frame:HTMLIFrameElement, {value:revisionId}:{value?:string}) {
+    const start = performance.now()
+    const timer = window.setTimeout(() => {
+      props.track('preview.timeout', {revisionId,durationMs:performance.now()-start})
+    }, 15_000)
+    loading.set(frame, {start,timer})
+  },
+  unmounted(frame:HTMLIFrameElement) {
+    clearTimeout(loading.get(frame)?.timer)
+    loading.delete(frame)
+  },
 }
 function attach(event: Event, tile: Tile) {
   const frame = event.target as HTMLIFrameElement
@@ -305,6 +322,12 @@ function attach(event: Event, tile: Tile) {
     ready() {
       const mounted = live()
       if (!mounted) return
+      const timing = loading.get(frame)
+      if (timing) {
+        clearTimeout(timing.timer)
+        loading.delete(frame)
+        props.track('preview.ready', {revisionId:mounted.revision?.id,durationMs:performance.now()-timing.start})
+      }
       ready.value.add(key)
       bridge.inspect(inspecting.value)
       // Storybook re-renders on every globals update, even an unchanged one.
@@ -340,7 +363,10 @@ function attach(event: Event, tile: Tile) {
     restored(result) {
       if (live()) restored.value.set(key,result)
     },
-    mismatch: warn,
+    mismatch(reason) {
+      props.track('preview.mismatch', {revisionId:tile.revision?.id,failed:true})
+      warn(reason)
+    },
     synced(success) {
       const queue = queues.get(key)
       if (!queue) return
@@ -517,7 +543,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
           </div>
         </header>
         <div class="window">
-          <iframe v-if="tile.url && live" :key="mountId(tile)" :src="frameSrc(tile)" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
+          <iframe v-if="tile.url && live" v-timing="tile.revision?.id" :key="mountId(tile)" :src="frameSrc(tile)" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
             :width="tile.width" :height="tile.height" :style="{transform: 'scale(' + view.zoom + ')'}"
             :title="(tile.baseline && !tile.original ? 'Current' : tile.label) + ' preview'" sandbox="allow-scripts allow-same-origin"
             :inert="(inspecting && !ready.has(tile.key)) || panMode" @focus="focused = tile.key" @blur="focused = ''"

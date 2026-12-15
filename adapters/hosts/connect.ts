@@ -9,6 +9,9 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { available } from "../../scripts/onboard-config.ts";
 import { BindingError, call } from "./inbox.ts";
+import { failure, record } from "../../scripts/network-logs.ts";
+import { runSync } from "../../scripts/network-transport.ts";
+import { hostProcess } from "./telemetry.ts";
 import { listenT3, supportedAgent, waitingForInput, type DesignTask, type ThreadPage, type Tools } from "./t3.ts";
 
 const help = `Connect a design in the current checkout to a coding session.
@@ -132,8 +135,9 @@ type Thread = Pick<ThreadPage["thread"], "threadId" | "providerInstanceId" | "pr
 // then check the selected thread's actual path before asking for a marker.
 function mainCheckout() {
   try {
-    const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    const common = runSync("git", "rev-parse", 3, () => execFileSync("git",
+      ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })).trim();
     return dirname(realpathSync(common));
   } catch { return checkout; }
 }
@@ -310,15 +314,19 @@ async function pi(options: Options, task: DesignTask) {
   const args = ["--extension", extension, ...(resume ? ["--session", task.sessionId] : [])];
   const mode = resume ? "resume" : options.persistent ? "persistent" : "temporary";
   console.error(`Starting Pi for ${label(task.name || task.id)}. Use /design-disconnect to pause delivery.`);
+  const finish = hostProcess("pi", task.id, "pi", args);
   const child = spawn("pi", args, {
     stdio: "inherit", env: { ...process.env, DESIGN_PI_CONNECT_TASK: task.id, DESIGN_PI_CONNECT_MODE: mode },
   });
+  child.once("error", error => finish("error", failure(error)));
   let stopping = false;
   const stop = () => { stopping = true; child.kill("SIGTERM"); };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   const [status, signal] = await once(child, "exit");
-  if (!stopping && status !== 0 && signal !== "SIGINT") throw new Error("Pi stopped. Check the selected session and extension.");
+  const failed = !stopping && status !== 0 && signal !== "SIGINT";
+  finish(failed ? "error" : "ok", failed ? "exit" : undefined, status);
+  if (failed) throw new Error("Pi stopped. Check the selected session and extension.");
 }
 
 async function main([host, ...args]: string[]) {
@@ -334,9 +342,15 @@ async function main([host, ...args]: string[]) {
   else await pi(options, task);
 }
 
+const started = performance.now();
 main(process.argv.slice(2)).catch(error => {
   if (error.code === "ENOENT") {
     console.error("Install " + (error.path || "the selected host command") + " on PATH before connecting.");
   } else console.error(error.stderr?.trim() || error.message);
   process.exitCode = 1;
-}).finally(() => input?.close());
+}).finally(() => {
+  input?.close();
+  const host = process.argv[2];
+  if (host === "t3" || host === "pi") record("cli.command", { source: "cli", command: "connect", action: host,
+    durationMs: performance.now() - started, outcome: process.exitCode ? "error" : "ok" });
+});

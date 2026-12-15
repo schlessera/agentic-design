@@ -7,6 +7,7 @@ import {
 } from '@lucide/vue'
 import type { AgentCandidate, Artifact, ComparisonSettings, DesignClient, ExportInput, Feedback, Material, Observation, ObservationContext, Reference, Revision, Task } from '../sdk/client'
 import Comparison from './Comparison.vue'
+import { useActivity } from './activity'
 import Adaptation from './Adaptation.vue'
 import Materials from './Materials.vue'
 import FeatureTasks from './FeatureTasks.vue'
@@ -16,7 +17,18 @@ import { activeRevisions, groups, settings, stepUrl, type Tile } from './board'
 import { builtOn, current, evidenceLabels, hostNames, message } from './labels'
 
 const props = defineProps<{ task: Task; client: DesignClient; server?: boolean; interrupted?: boolean }>()
+const track = useActivity(props.client, props.task.id)
 const offline = computed(() => props.task.worker?.online === false)
+let disconnected = 0
+watch(() => offline.value || props.interrupted, down => {
+  if (down) {
+    disconnected = performance.now()
+    track('offline')
+  } else if (disconnected) {
+    track('reconnected', {durationMs:performance.now()-disconnected})
+    disconnected = 0
+  }
+}, {immediate:true})
 const checkoutMachine = computed(() => props.task.worker?.name ?? (props.server ? 'Studio server' : 'This machine'))
 const hasRemoteBuilds = computed(() => props.task.previewBuild || props.task.revisions.some(r => r.buildServer))
 const panelOpen = defineModel<boolean>('panelOpen', { required: true })
@@ -28,6 +40,9 @@ const related = ref<InstanceType<typeof FeatureTasks>>()
 const modeKey = 'design.board.' + props.task.id
 type Mode = 'explore' | 'states' | 'review'
 const mode = ref<Mode>(sessionStorage.getItem(modeKey) === 'states' && props.task.lockedId ? 'states' : 'explore')
+track('open')
+watch(mode, value => track(value))
+watch(panelOpen, open => track(open ? 'conversation.open' : 'conversation.close'))
 const caseId = ref('')
 const cases = computed(() => props.task.cases ?? [])
 const selectedCase = computed(() => cases.value.find(c => c.id === caseId.value))
@@ -193,6 +208,7 @@ watch([() => events.value.length, () => alternatives.value.length, panelOpen, ()
 
 function activate(tile: Tile) {
   if (retry.value) return
+  track('select', {revisionId:tile.revision?.id})
   revisionId.value = tile.revision?.id ?? ''
   caseId.value = tile.state?.id ?? ''
   observation.value = undefined
@@ -230,6 +246,7 @@ onMounted(async () => {
   board.value?.chooseRow(row)
 })
 async function revisit(ref: Reference, comparison?: ComparisonSettings) {
+  track('revisit', {revisionId:ref.revisionId})
   if (external(ref)) { related.value?.open(ref); return }
   const observation = revision(ref.revisionId)?.observations.find(o => o.id === ref.observationId)
   const view = observation?.view ?? ref.view
@@ -277,6 +294,7 @@ function addReference() {
     observationId: observation.value?.id, view: observation.value?.view ?? props.task.view ?? 'component',
     step: (observation.value ? observation.value.step : settings(props.task).step) || undefined,
   }
+  track('reference', {revisionId:ref.revisionId})
   references.value.push(ref)
   region.value = ''
   role.value = 'preference'
@@ -462,6 +480,8 @@ async function decide(decision: Task['decision']) {
 
 async function send() {
   if (offline.value || !text.value.trim() || sending.value || capturing.value) return
+  const started = performance.now()
+  if (retry.value) track('retry')
   const payload = retry.value ?? {
     requestId: crypto.randomUUID(),
     text: [text.value.trim(), ...citations.value.map(item => '[reference ' + item.id + ']')].join('\n'),
@@ -480,16 +500,19 @@ async function send() {
   try {
     sessionStorage.setItem(storageKey, JSON.stringify(payload))
     const receipt = await props.client.submit(props.task.id, payload)
+    track('send', {eventId:receipt.id, durationMs:performance.now()-started})
     acknowledge(receipt.requestId)
     emit('refresh')
     await nextTick()
     input.value?.focus()
   } catch (reason) {
+    track('send', {failed:true, durationMs:performance.now()-started})
     if (retry.value) error.value = message(reason)
   } finally { sending.value = false }
 }
 
 function edit() {
+  track('edit')
   sessionStorage.removeItem(storageKey)
   retry.value = undefined
   error.value = ''
@@ -564,12 +587,12 @@ function edit() {
         </span>
       </div>
       <Comparison ref="board" v-show="mode === 'explore'" :active="!offline && mode === 'explore'" :task="task"
-        :capturing="capturing" :reference="revisionId" @capture="capture" @activate="activate" @configure="configure" />
+        :capturing="capturing" :reference="revisionId" :track="track" @capture="capture" @activate="activate" @configure="configure" />
       <template v-if="locked">
         <StatePanel v-if="mode === 'states'" :task="task" :client="client" :selected="selectedCase" :observation="observation"
           @visit="visitCase" @refresh="emit('refresh')" />
         <Comparison v-if="cases.length" ref="stateBoard" v-show="mode === 'states'" :active="!offline && mode === 'states'"
-          :task="task" state-mode :case-id="caseId" :capturing="capturing" @capture="capture" @activate="activate" />
+          :task="task" state-mode :case-id="caseId" :capturing="capturing" :track="track" @capture="capture" @activate="activate" />
         <PatchReview v-if="mode === 'review'" :key="locked.id" :task="task" :revision="locked" :client="client" :server="server"
           @states="mode = 'states'" @refresh="emit('refresh')" />
       </template>

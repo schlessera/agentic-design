@@ -5,7 +5,7 @@ description: Start or resume an Agentic Design canvas, interpret a design brief,
 
 # Start or resume a design
 
-Use the checkout and design profile of the coding task. Use `design` on PATH or substitute `npx --yes @schlessera/agentic-design@0.5.0` when npm execution is allowed. For existing tasks, MCP exposes operations such as `task.get` as `design_task_get` with the same JSON input. For free-form input, serialize JSON and pipe it to `design call OPERATION -`.
+Use the checkout and design profile of the coding task. Use `design` on PATH or substitute `npx --yes @schlessera/agentic-design@0.6.0` when npm execution is allowed. For existing tasks, MCP exposes operations such as `task.get` as `design_task_get` with the same JSON input. For free-form input, serialize JSON and pipe it to `design call OPERATION -`.
 
 ## Find the right task
 

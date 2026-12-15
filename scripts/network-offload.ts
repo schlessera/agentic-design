@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { buildProfile } from './network-auth.ts'
 import { encodeRequest, request, readResponse } from './network-build-protocol.ts'
 import { pack, unpack } from './network-bundle.ts'
-import { json, post, rpc } from './network-transport.ts'
+import { json, post, requestId, rpc } from './network-transport.ts'
 import { join } from 'node:path'
 
 async function build() {
@@ -15,7 +15,7 @@ async function build() {
     if (Number(process.env.DESIGN_PARENT_PID) !== process.ppid) throw new Error('Local service stopped')
     return buildProfile(home,checkout,permission)
   }
-  const server = check()
+  const server = {...check(),requestId:requestId(process.env.DESIGN_REQUEST_ID)}
   const ready = await rpc(server,'/network/build/check',{},15_000)
   if (ready?.protocol !== 1 || ready.deviceId !== server.device.id)
     throw new Error('This server does not support preview builds')

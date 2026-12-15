@@ -6,9 +6,46 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
 import type { Profile } from './network-auth.ts'
+import { failure, record } from './network-logs.ts'
 
-export const run = promisify(execFile)
+const execute = promisify(execFile)
+// Only fixed command names and actions cross this boundary. In particular
+// child-process errors contain the original arguments, stdout and stderr.
+type Command = 'design'|'systemctl'|'git'|'npm'|'pnpm'|'yarn'|'bun'
+export function commandTimer(command:Command,action:string,argCount:number,
+  correlation = requestId(process.env.DESIGN_REQUEST_ID)) {
+  const start = performance.now()
+  return (error?:unknown) => {
+    const source = ['server','worker','client'].includes(process.argv[2]) ? process.argv[2] : 'cli'
+    const code = error as {status?:number,code?:unknown}
+    const exitCode = error ? code.status ?? (typeof code.code === 'number' ? code.code : undefined) : 0
+    record('shell.exit',{source,command,action,argCount,exitCode,requestId:correlation,durationMs:performance.now()-start,
+      outcome:error ? 'error' : 'ok',reason:error ? failure(error) : undefined})
+  }
+}
+export async function run(binary:string,args:string[],options:{timeout:number,env?:NodeJS.ProcessEnv}) {
+  const action = args[0] === 'call' ? args[1] : args[0]
+  if (binary !== process.env.DESIGN_BIN || !['service.status','service.drain','stop','__preview_stop'].includes(action))
+    return execute(binary,args,options)
+  const done = commandTimer('design',action,args.length)
+  try {
+    const result = await execute(binary,args,options)
+    done()
+    return result
+  } catch (error) { done(error); throw error }
+}
+export function runSync<T>(command:Command,action:string,argCount:number,fn:()=>T) {
+  const done = commandTimer(command,action,argCount)
+  try {
+    const result = fn()
+    done()
+    return result
+  } catch (error) { done(error); throw error }
+}
 export const limit = 64 * 1024 * 1024
+export function requestId(value:unknown) {
+  return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value) ? value : undefined
+}
 export class HttpError extends Error {
   status:number
   constructor(status:number, message:string) { super(message); this.status = status }
@@ -31,7 +68,7 @@ export async function json(stream:AsyncIterable<Uint8Array>, max = limit) {
   catch { throw new HttpError(400, 'Expected JSON') }
 }
 
-type Server = Pick<Profile,'origin'> & Partial<Pick<Profile,'token'>>
+type Server = Pick<Profile,'origin'> & Partial<Pick<Profile,'token'>> & {requestId?:string}
 
 // fetch has a separate five-minute response-header deadline. A container
 // build can take ten minutes before the first byte of its result is ready.
@@ -60,6 +97,7 @@ export async function post(server:Server, path:string, input:unknown, timeout = 
   // A paired origin is exact. Never follow a redirect with credentials or a pairing code.
   const binary = path === '/network/build' && Buffer.isBuffer(input)
   const headers = {'content-type':binary ? 'application/octet-stream' : 'application/json',
+    ...(server.requestId ? {'x-design-request-id':server.requestId} : {}),
     ...(server.token ? {authorization:'Bearer ' + server.token} : {})}
   const deadline = AbortSignal.timeout(timeout)
   const active = signal ? AbortSignal.any([signal,deadline]) : deadline
@@ -109,7 +147,7 @@ export class Core {
     return this.endpoint!
   }
 
-  async call(op:string, input:object, privateCall = false):Promise<any> {
+  async call(op:string, input:object, privateCall = false, requestId?:string):Promise<any> {
     const {port,token} = await this.ensure()
     const origin = 'http://127.0.0.1:' + port
     const reviewer = async () => {
@@ -122,7 +160,7 @@ export class Core {
         this.manager = undefined
         throw error
       }))
-      return await rpc({origin,token:capability},'/api/' + op,input)
+      return await rpc({origin,token:capability,requestId},'/api/' + op,input)
     } catch (error) {
       // Re-establish the endpoint on a later request. Never replay a mutation.
       if (!(error instanceof HttpError)) { this.endpoint = undefined; this.manager = undefined }

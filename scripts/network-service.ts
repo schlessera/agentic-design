@@ -4,6 +4,7 @@ import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, unlin
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 import { serverOptions } from './network-options.ts'
+import { runSync } from './network-transport.ts'
 
 type Role = 'server' | 'worker'
 
@@ -42,6 +43,9 @@ function unit(role:Role, args:string[]) {
   const binary = absolute(env.DESIGN_LAUNCHER || env.DESIGN_BIN, 'DESIGN_BIN')
   const home = absolute(env.DESIGN_HOME, 'DESIGN_HOME')
   const root = env.DESIGN_LAUNCHER_ROOT || env.DESIGN_ROOT
+  const budget = env.DESIGN_LOG_BYTES
+  if (budget !== undefined && !/^\d{1,15}$/.test(budget))
+    throw new Error('Use an unsigned byte count for DESIGN_LOG_BYTES')
   const docker = role === 'server' && env.DOCKER_HOST
   if (docker && !/^unix:\/\/\/[^/?#\p{Cc}][^?#\p{Cc}]*$/u.test(docker))
     throw new Error('Use a local Unix socket for DOCKER_HOST when installing the server')
@@ -54,6 +58,7 @@ function unit(role:Role, args:string[]) {
     'Type=exec',
     'UMask=0077',
     'Environment=' + quote('DESIGN_HOME=' + home),
+    ...(budget !== undefined ? ['Environment=' + quote('DESIGN_LOG_BYTES=' + budget)] : []),
     ...(docker ? ['Environment=' + quote('DOCKER_HOST=' + docker)] : []),
     ...(root ? ['Environment=' + quote('DESIGN_ROOT=' + absolute(root, 'DESIGN_ROOT'))] : []),
     'Environment=' + quote('PATH=' + [...paths].join(':')),
@@ -110,7 +115,8 @@ export async function service(role:Role, args:string[]):Promise<void> {
     const line = ['--user', ...command]
     if (!apply && action !== 'status') return console.log('systemctl ' + line.join(' '))
     try {
-      execFileSync('systemctl', line, {stdio:['ignore',action === 'status' ? 'inherit' : 'ignore','inherit']})
+      runSync('systemctl',command[0],line.length,
+        () => execFileSync('systemctl', line, {stdio:['ignore',action === 'status' ? 'inherit' : 'ignore','inherit']}))
     } catch {
       throw new Error('Could not run systemctl ' + line.join(' ') + '. Check that your systemd user manager is running.')
     }

@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url'
 import { temporarySubject } from './build.ts'
 import type { Options } from './catalog.ts'
 import { discover, selectPackage } from './discover.ts'
+import { runSync } from '../../scripts/network-transport.ts'
 
 function verify(source:string, home:string) {
   const match = /^tasks\/([a-f0-9]{32})\/([a-f0-9]{32})\/source$/.exec(relative(home,source))
@@ -99,13 +100,13 @@ export const Default = { args: ${JSON.stringify(options.args ?? {})} }
     if (installAt) {
       const lock = ['package-lock.json','pnpm-lock.yaml','bun.lock','bun.lockb','yarn.lock']
         .find(path => existsSync(join(installAt,path)))!
-      const command = lock === 'package-lock.json' ? ['npm','install','--package-lock-only','--no-fund','--no-audit'] :
+      const command:['npm'|'pnpm'|'yarn'|'bun',...string[]] = lock === 'package-lock.json' ? ['npm','install','--package-lock-only','--no-fund','--no-audit'] :
         lock === 'pnpm-lock.yaml' ? ['pnpm','install','--lockfile-only'] :
         lock === 'yarn.lock' ? ['yarn','install'] : ['bun','install','--lockfile-only']
       requireNativeLockfile(verify(source,home),source)
-      execFileSync(command[0],[...command.slice(1),'--ignore-scripts'],{
+      runSync(command[0],'install',command.length,() => execFileSync(command[0],[...command.slice(1),'--ignore-scripts'],{
         cwd:installAt,stdio:['ignore',2,2],env:{...process.env,CI:'1'},
-      })
+      }))
       files.push(join(installAt,lock))
     }
     return {story:'preview-component--default',files:files.map(file => relative(source,file))}

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
 import { createGunzip } from 'node:zlib'
+import { runSync } from './network-transport.ts'
 
 const registry = 'https://registry.npmjs.org/'
 const cli = '@schlessera/agentic-design'
@@ -154,9 +155,9 @@ function validate(dir: string, version: string) {
   manifest(runtime, cli, version)
   const binary = join(dir, 'design')
   if (!lstatSync(binary).isFile() ||
-      execFileSync(binary, ['--version'], {
+      runSync('design','--version',1,() => execFileSync(binary, ['--version'], {
         cwd: dir, env: { DESIGN_SKIP_UPGRADE: '1' }, encoding: 'utf8', timeout: 10_000, maxBuffer: 4096,
-      }).trim() !== 'design ' + version) throw new Error('Incorrect Agentic Design binary version')
+      })).trim() !== 'design ' + version) throw new Error('Incorrect Agentic Design binary version')
   for (const path of ['scripts/network.js', 'node_modules/playwright/cli.js', 'web/dist/index.html']) {
     const stat = lstatSync(join(runtime, path), { throwIfNoEntry: false })
     if (!stat?.isFile() || !stat.size) throw new Error('Missing Agentic Design runtime file ' + path)

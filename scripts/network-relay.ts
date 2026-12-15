@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { z } from 'zod/v4'
 import type { Device, Devices } from './network-auth.ts'
 import type { LocalShare, Work } from './network-origin.ts'
+import { failure, record } from './network-logs.ts'
 import { HttpError } from './network-transport.ts'
 
 // A worker initiates every connection. Requests belong to one device, one
@@ -25,9 +26,9 @@ const snapshot = z.strictObject({share:grant,task:view})
 const absent = () => new HttpError(404,'This worker task is no longer shared.')
 const offline = () => new HttpError(503,'Worker disconnected. Check the task on reconnect before retrying.')
 const lease = 8_000
-type Entry = {share:LocalShare, task?:z.infer<typeof view>, saved?:string, refreshed?:number, fetching?:boolean, sequence?:number}
+type Entry = {share:LocalShare, task?:z.infer<typeof view>, saved?:string, refreshed?:number, fetching?:boolean, sequence?:number, failed?:boolean}
 type Pending = {
-  entry:Entry, owner?:string, work:Work, sent:boolean, finish:(err?:Error,result?:any)=>void,
+  entry:Entry, owner?:string, work:Work, sent?:number, finish:(err?:Error,result?:any)=>void,
 }
 type Link = {
   device:Device, session?:string, seen:number, wake?:()=>void, draining?:boolean,
@@ -68,7 +69,9 @@ export class Relay {
     }
     return link
   }
-  private disconnect(link:Link) {
+  private disconnect(link:Link,reason:'revoked'|'timeout'|'shutdown'|'leave') {
+    if (link.session) record('worker.disconnected',{source:'server',deviceId:link.device.id,reason,
+      count:link.requests.size,outcome:reason === 'timeout' ? 'error' : 'ok'})
     link.session = undefined
     link.wake?.()
     for (const job of link.requests.values()) job.finish(offline())
@@ -81,15 +84,15 @@ export class Relay {
   private expire() {
     for (const [id,link] of this.links) {
       if (!this.devices.active(id)) {
-        this.disconnect(link)
+        this.disconnect(link,'revoked')
         for (const key of link.entries.keys()) this.remove(link,key)
         this.links.delete(id)
-      } else if (link.session && Date.now() - link.seen > lease) this.disconnect(link)
+      } else if (link.session && Date.now() - link.seen > lease) this.disconnect(link,'timeout')
     }
   }
   close() {
     clearInterval(this.timer)
-    for (const link of this.links.values()) this.disconnect(link)
+    for (const link of this.links.values()) this.disconnect(link,'shutdown')
   }
   busy() {
     for (const link of this.links.values()) {
@@ -102,16 +105,26 @@ export class Relay {
     if (!link.session || link.draining) throw offline()
     if (link.requests.size >= 128) throw new HttpError(429,'Worker queue full. Retry shortly.')
     const requestId = ticket()
+    const started = performance.now()
     return new Promise<any>((resolve,reject) => {
       const finish = (error?:Error,result?:any) => {
         clearTimeout(timeout)
+        const sent = link.requests.get(requestId)?.sent
         link.requests.delete(requestId)
+        const durationMs = performance.now() - started
+        if (owner && (error || durationMs >= 1000 || work.kind !== 'asset' && work.op !== 'task.get')) {
+          record('worker.relay',{source:'server',taskId:entry.share.id,deviceId:link.device.id,
+            requestId:work.kind === 'asset' ? undefined : work.traceId,
+            op:work.kind === 'asset' ? 'network.asset' : work.op,
+            durationMs,queueMs:sent === undefined ? durationMs : sent-started,
+            outcome:error ? 'error' : 'ok',reason:error && failure(error)})
+        }
         if (error) reject(error)
         else resolve(result)
       }
       const timeout = setTimeout(()=>finish(new HttpError(504,'Worker response timed out. Inspect the task before retrying.')),
         work.kind === 'asset' ? 90_000 : 700_000)
-      link.requests.set(requestId,{entry,owner,work,finish,sent:false})
+      link.requests.set(requestId,{entry,owner,work,finish})
       link.wake?.()
     })
   }
@@ -137,8 +150,13 @@ export class Relay {
     entry.refreshed = Date.now()
     const sequence = ++this.sequence
     this.request(link,entry,{kind:'studio',op:'task.get',input:{taskId:entry.share.id,watch:false}})
-      .then(result=>this.remember(entry,result,sequence))
-      .catch(()=>{ /* The next listing retries. Keep the last complete view. */ })
+      .then(result=>{ this.remember(entry,result,sequence); entry.failed = false })
+      .catch(error=>{
+        // Keep the last complete view. The next listing retries, log once per outage.
+        if (link.session && !entry.failed) record('worker.refresh',{source:'server',deviceId:link.device.id,
+          taskId:entry.share.id,outcome:'error',reason:failure(error)})
+        entry.failed = true
+      })
       .finally(()=>{entry.fetching = false})
   }
   private project(link:Link,entry:Entry,task:z.infer<typeof view>) {
@@ -195,7 +213,7 @@ export class Relay {
     if (action === 'drain' || action === 'leave') {
       const {session} = poll.pick({session:true}).parse(body)
       if (session !== link.session) return {}
-      if (action === 'leave') this.disconnect(link)
+      if (action === 'leave') this.disconnect(link,'leave')
       else {
         link.draining = true
         link.seen = Date.now()
@@ -223,6 +241,7 @@ export class Relay {
       if (existing && (existing.taskId !== share.taskId || existing.allowApply !== share.allowApply)) throw absent()
     }
     const joined = link.session !== session
+    if (joined) record('worker.connected',{source:'server',deviceId:device.id,count:shares.length,outcome:'ok'})
     link.draining = false
     link.session = session
     link.seen = Date.now()
@@ -259,7 +278,7 @@ export class Relay {
       // queued rather than handing out a batch the connector cannot read.
       remaining -= Buffer.byteLength(JSON.stringify(job.work)) + 256
       if (jobs.length && remaining < 0) break
-      job.sent = true
+      job.sent = performance.now()
       jobs.push({requestId,id:job.entry.share.id,work:job.work})
     }
     return {jobs}

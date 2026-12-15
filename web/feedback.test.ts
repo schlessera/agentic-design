@@ -36,6 +36,10 @@ test('an earlier frame capture survives a lost feedback receipt and tab reload',
       case '/api/workspace.pair': return route.fulfill({ json: { token: 'test' } })
       case '/api/task.list': return route.fulfill({ json: [task] })
       case '/api/task.get': return route.fulfill({ json: task })
+      case '/api/studio.activity':
+        assert.equal(input.taskId, task.id)
+        assert.doesNotMatch(JSON.stringify(input.entries), /highlighted row|data:image/)
+        return route.fulfill({ json: {} })
       case '/api/observation.record': {
         images.push(input.png)
         const obs: Observation = { id: 'obs-' + images.length, revisionId: input.revisionId, kind: 'capture' }

@@ -30,6 +30,12 @@ function tool(operation:string, description:string, fields:z.ZodRawShape, readOn
   localTools.set(operation, {description, inputSchema:z.strictObject(fields), readOnly})
 }
 
+tool('logs.query', 'Inspect private local Design logs, newest first. Use summary for errors and latency percentiles, then narrow by task, turn (eventId), requestId or operation. Unix timestamps are microseconds.', {
+  taskId:text.optional(), requestId:text.optional(), eventId:text.optional(), revisionId:text.optional(),
+  event:text.optional(), source:text.optional(), op:text.optional(), errors:z.boolean().optional(),
+  minDurationMs:z.number().nonnegative().optional(), sinceUs:z.int().nonnegative().optional(),
+  summary:z.boolean().optional(), limit:z.int().min(1).max(500).optional(),
+}, true)
 tool('service.status', 'Check the local design service.', {}, true)
 tool('task.list', 'List existing design tasks and their permissions.', {}, true)
 tool('task.get', 'Read revisions, pending requests, decisions and review evidence.', task, true)
@@ -143,7 +149,7 @@ async function png(taskId:string, path:string) {
 
 function redact(row:any) {
   if (!row || typeof row !== 'object') return
-  for (const field of ['marker','imagePath','screenImagePath','workingCopy','listenerKey','handoff']) delete row[field]
+  for (const field of ['marker','imagePath','screenImagePath','workingCopy','listenerKey','handoff','piActivity']) delete row[field]
   for (const item of Object.values(row)) redact(item)
 }
 

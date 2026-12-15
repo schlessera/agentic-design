@@ -3,6 +3,7 @@ mod container;
 mod delivery;
 mod hosts;
 mod jobs;
+mod logs;
 mod model;
 mod network;
 mod offload;
@@ -40,6 +41,7 @@ const HELP: &str = r#"Agentic Design
   design update [--global]         Refresh installed skills from this release
   design uninstall [--global]      Remove managed onboarding files and settings
   design init --help               Show selection, preview and automation flags
+  design logs [--summary] [--errors]  Query local diagnostics and latency (see logs --help)
   design runtime                   Print the runtime directory
   design setup                     Install Chromium for previews and captures
   design studio                    Start a local workspace or reopen a project
@@ -85,7 +87,7 @@ Operations
   state.inventory, state.capture, state.review, preview.capture, preview.foundations, patch.prepare
   patch.verify, patch.inspect, delivery.record, policy.get, policy.inspect, integration.preview
   artifact.export, session.export, session.import, archive.import
-  service.status, service.backup
+  service.status, service.backup, logs.query
 
 Set DESIGN_HOME for an isolated local store. Only trust checkouts whose code you
 authorize to run. Delivery requires separate approval."#;
@@ -147,6 +149,10 @@ impl Endpoint {
         let mut reply = agent
             .post(format!("http://127.0.0.1:{}/api/{op}", self.port))
             .header("Authorization", format!("Bearer {}", self.token))
+            .header(
+                "x-design-request-id",
+                logs::request_id().unwrap_or_else(model::id),
+            )
             .send_json(input)?;
         let value: Value = reply
             .body_mut()
@@ -322,17 +328,16 @@ fn start(home: &Path) -> Result<Endpoint> {
         return Ok(ep);
     }
     network::check_start(home)?;
-    let log = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(home.join("service.log"))?;
+    let log = logs::process::JobOutput::open(&home.join("service.log"))?;
+    log.trim();
     let mut child = Command::new(env::current_exe()?)
         .arg("serve")
+        .env_remove("DESIGN_REQUEST_ID")
         .env("DESIGN_HOME", home)
         .current_dir(home)
         .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
+        .stdout(log.writer()?)
+        .stderr(log.writer()?)
         .process_group(0)
         .spawn()?;
     let since = Instant::now();
@@ -368,6 +373,7 @@ fn confirmed(action: &str) -> Result<bool> {
 }
 
 fn main() -> Result<()> {
+    let started = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("--help");
     let home = env::var_os("DESIGN_HOME").map(PathBuf::from).or_else(|| {
@@ -405,6 +411,9 @@ fn main() -> Result<()> {
         _ => {}
     }
     let home = home.context("Set DESIGN_HOME")?;
+    if command == "logs" {
+        return logs::cli_query(&home, &args[1..]);
+    }
     // Help, discovery and a dry run must not create a service or user profile.
     if matches!(
         command,
@@ -412,6 +421,10 @@ fn main() -> Result<()> {
     ) {
         let host =
             command == "connect" && matches!(args.get(1).map(String::as_str), Some("t3" | "pi"));
+        if home.is_dir() {
+            logs::start(&home, false);
+            logs::cli(&args, started, "started");
+        }
         let mut node = Command::new("node");
         node.arg("--experimental-strip-types")
             .arg(worker(if host {
@@ -444,17 +457,41 @@ fn main() -> Result<()> {
     {
         return network::run(&std::path::absolute(home)?, &args);
     }
+    if command == "__logs" && !home.is_dir() {
+        return Ok(());
+    }
     fs::create_dir_all(&home)?;
     let home = home.canonicalize()?;
     ensure!(
         home.metadata()?.permissions().mode() & 0o077 == 0,
         "Use a private DESIGN_HOME (mode 0700)"
     );
+    if command == "__logs" {
+        return logs::pipe(&home);
+    }
+    let request_id = env::var("DESIGN_REQUEST_ID")
+        .ok()
+        .filter(|v| logs::valid_id(v))
+        .unwrap_or_else(model::id);
+    logs::start(&home, command == "serve");
+    let result = logs::scoped(Some(request_id), || {
+        if matches!(command, "client" | "worker" | "server" | "mcp" | "serve") {
+            logs::cli(&args, started, "started");
+        }
+        let result = run(&args, command, home);
+        logs::cli(&args, started, if result.is_err() { "error" } else { "ok" });
+        result
+    });
+    logs::flush();
+    result
+}
+
+fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
     let second = || args.get(1).context("Missing argument, see design --help");
     match command {
         "__preview_build" => return remote_build::run(&args[1..]),
         "__preview_stop" => return remote_build::stop(second()?),
-        "server" | "client" | "worker" => network::run(&home, &args)?,
+        "server" | "client" | "worker" => network::run(&home, args)?,
         "serve" => {
             let port = args.get(1).map(|p| p.parse()).transpose()?.unwrap_or(0);
             tokio::runtime::Builder::new_multi_thread()
@@ -652,11 +689,12 @@ fn main() -> Result<()> {
             if command == "url" {
                 println!("{url}");
             } else {
+                use logs::process::LoggedCommand;
                 let status = Command::new("node")
                     .arg("--experimental-strip-types")
                     .arg(worker("scripts/browser.ts"))
                     .arg(url)
-                    .status()?;
+                    .logged_status("browser")?;
                 ensure!(status.success(), "Browser exited with {status}");
             }
         }
@@ -705,7 +743,9 @@ fn main() -> Result<()> {
                 input["checkout"] =
                     json!(Path::new(model::arg(&input, "checkout")?).canonicalize()?);
             }
-            let reply = if op == "service.drain" {
+            let reply = if op == "logs.query" {
+                logs::query(&home, &input)?
+            } else if op == "service.drain" {
                 drain_service(&home)?
             } else {
                 start(&home)?.request(op, &input)?

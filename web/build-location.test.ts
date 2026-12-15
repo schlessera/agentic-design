@@ -34,6 +34,10 @@ test('Studio distinguishes checkout ownership, future builds and the server that
     const send = (json:unknown) => route.fulfill({json})
     switch (pathname) {
       case '/api/workspace.pair': return send({token:'test'})
+      case '/api/studio.activity':
+        assert.equal(req.postDataJSON().taskId,task.id)
+        assert.doesNotMatch(req.postData()!, /Try a compact heading|Edited in the preview|https?:|checkout/)
+        return send({})
       case '/api/workspace.info': return send({manager:true})
       case '/api/project.defaults': return send({starter:'static', explorer:'app', execution:'native'})
       case '/api/project.discover': return send({

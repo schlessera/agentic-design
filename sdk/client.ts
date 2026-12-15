@@ -328,8 +328,10 @@ export class DesignClient {
       method: 'POST',
       headers: {'Content-Type':'application/json', Authorization:'Bearer ' + bearer},
       body: JSON.stringify(input),
+      ...(operation === 'studio.activity' ? {keepalive:true,signal:AbortSignal.timeout(5000)} : {}),
     })
-    if (response.status === 401 && bearer) this.onUnauthorized?.()
+    // A best-effort activity upload must never change workspace state.
+    if (response.status === 401 && bearer && operation !== 'studio.activity') this.onUnauthorized?.()
     if (!response.ok) {
       const body = await response.json().catch(() => undefined)
       throw new DesignRequestError(response.status, body?.error ?? 'Workspace unavailable')
