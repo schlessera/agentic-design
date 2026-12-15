@@ -1,5 +1,6 @@
 //! Export only reviewed static previews to a paired workspace. Session ZIPs
 //! additionally contain feedback, evidence and source changes and stay private.
+use crate::logs::process::LoggedCommand;
 use crate::{
     model::{Case, Event, Revision, Task, arg, id},
     source,
@@ -96,8 +97,8 @@ else:
         if session: z.writestr('checksums.json', json.dumps(hashes))
 "#;
 
-fn run(command: &mut Command) -> Result<Vec<u8>> {
-    let output = command.output()?;
+fn run(action: &str, command: &mut Command) -> Result<Vec<u8>> {
+    let output = command.logged_output(action)?;
     ensure!(
         output.status.success(),
         "{}",
@@ -107,10 +108,13 @@ fn run(command: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn zip(op: &str, dir: &Path, file: &Path) -> Result<Vec<String>> {
-    let output = run(Command::new("python3")
-        .args(["-I", "-c", ZIP, op])
-        .arg(dir)
-        .arg(file))
+    let output = run(
+        "zip",
+        Command::new("python3")
+            .args(["-I", "-c", ZIP, op])
+            .arg(dir)
+            .arg(file),
+    )
     .context("Processing ZIP with Python 3")?;
     if output.is_empty() {
         Ok(vec![])
@@ -129,10 +133,13 @@ fn render(request: &Value) -> Result<Value> {
             command.env(key, value);
         }
     }
-    let data = run(command
-        .arg("--experimental-strip-types")
-        .arg(crate::worker("scripts/portable.ts"))
-        .arg(file.path()))?;
+    let data = run(
+        "portable",
+        command
+            .arg("--experimental-strip-types")
+            .arg(crate::worker("scripts/portable.ts"))
+            .arg(file.path()),
+    )?;
     Ok(serde_json::from_slice(&data)?)
 }
 
@@ -582,7 +589,7 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
                 .args(["diff", "--quiet", "--no-index", "--"])
                 .arg(&base)
                 .arg(&candidate)
-                .status()?;
+                .logged_status("diff-quiet")?;
             match status.code() {
                 Some(0) => (),
                 Some(1) => source::diff(&base, &candidate, &folder.join("changes.patch"))?,
@@ -733,14 +740,17 @@ fn restore_source(base: &Path, patch: &Path, to: &Path) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let candidate = temp.path().join("candidate");
     source::copy_tree(base, &candidate)?;
-    run(Command::new("git")
-        .current_dir(&candidate)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env("GIT_CEILING_DIRECTORIES", temp.path())
-        .args(["apply", "--binary", "--whitespace=nowarn", "--"])
-        .arg(patch))
+    run(
+        "apply",
+        Command::new("git")
+            .current_dir(&candidate)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CEILING_DIRECTORIES", temp.path())
+            .args(["apply", "--binary", "--whitespace=nowarn", "--"])
+            .arg(patch),
+    )
     .context("Cannot restore source changes against this base")?;
     source::copy_tree(&candidate, to)
 }

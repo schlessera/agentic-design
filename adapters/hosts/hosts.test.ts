@@ -9,6 +9,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { connect, deliveryKey, marker, message } from "./inbox.ts";
 import type { Call, Notice, Task } from "./inbox.ts";
 import { piDestination } from "./pi.ts";
+import { observePi } from "./telemetry.ts";
 import { outsideAgent, t3Destination } from "./t3.ts";
 import type { Tools } from "./t3.ts";
 
@@ -20,6 +21,46 @@ const event: Notice = {
   id: "event", kind: "feedback", revisionId: "rev", observationId: "focus",
   text: "Keep the footer of 1a and shorten the heading. Show me one more variation.",
 };
+
+test("Pi logs provider timings, usage and safe command metadata only during injected design work", async () => {
+  const handlers = new Map<string, (event: unknown) => Promise<void>>();
+  const rows: object[] = [];
+  const telemetry = observePi({ on: (name, handler) => handlers.set(name, handler) },
+    (event, fields) => { rows.push({ event, ...fields }); });
+  const message = (role: string, extra: object = {}) => handlers.get("message_end")!({ message: { role, ...extra } });
+  telemetry.queued("private-key", "task", "event");
+  await message("assistant");
+  await message("user", { content: "private conversation" });
+  await message("assistant");
+  assert.equal(rows.length, 0);
+  await message("user", { content: [{ type: "text", text: "[private-key]\nprivate request" }] });
+  await handlers.get("before_provider_request")!({ payload: "private body" });
+  await handlers.get("after_provider_response")!({ status: 429, headers: { authorization: "private token" } });
+  await handlers.get("after_provider_response")!({ status: 200 });
+  await handlers.get("message_update")!({ assistantMessageEvent: { type: "text_delta", delta: "private token" } });
+  await message("assistant", { stopReason: "toolUse", content: "private answer", provider: "anthropic",
+    model: "claude-sonnet-4-5", usage: { input: 24, output: 13, cacheRead: 10, cacheWrite: 2 } });
+  await handlers.get("tool_execution_start")!({ toolName: "bash", toolCallId: "private",
+    args: { command: "/private/ssh -i private.pem -p 2222 me@private --token=private" } });
+  await handlers.get("tool_execution_end")!({ toolCallId: "private", isError: true, result: "private response" });
+  await message("assistant", { stopReason: "error", provider: "private", model: "private", errorMessage: "private" });
+  await handlers.get("agent_end")!({});
+  await message("assistant");
+  assert.equal(rows.length, 4);
+  const timing = rows[1] as { responseMs: number; firstOutputMs: number; durationMs: number };
+  assert.ok(timing.responseMs >= 0 && timing.responseMs <= timing.firstOutputMs && timing.firstOutputMs <= timing.durationMs);
+  assert.partialDeepStrictEqual(rows, [
+    { event: "provider.response", status: 429, outcome: "error" },
+    { event: "provider.turn", status: 200, provider: "anthropic", model: "claude-sonnet-4-5", inputTokens: 24, outputTokens: 13 },
+    { event: "shell.exit", command: "ssh", flags: ["-i", "-p"], outcome: "error" },
+    { event: "provider.turn", provider: "other", model: "other", outcome: "error" },
+  ]);
+  for (const row of rows) {
+    assert.partialDeepStrictEqual(row, { taskId: "task", eventId: "event" });
+    assert.ok("durationMs" in row && Number(row.durationMs) >= 0);
+  }
+  assert.doesNotMatch(JSON.stringify(rows), /private|2222/);
+});
 
 test("T3 outside-agent MCP queues by stable ID and acknowledges only the observed message", async t => {
   for (const version of ["new", "old"]) {

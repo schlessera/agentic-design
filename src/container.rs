@@ -1,6 +1,7 @@
 //! A build sees only its disposable source and an unpublished output directory.
 //! A project check receives only its isolated source, including files installed
 //! by earlier checks in the same verification run.
+use crate::logs::process::{LoggedCommand, ProcessLog};
 use anyhow::{Context, Result, ensure};
 use std::{
     env, fs,
@@ -41,18 +42,19 @@ fn query(args: &[&str], server: bool) -> Result<Output> {
     let mut command = docker()?;
     command.args(args);
     if !server {
-        return Ok(command.output()?);
+        return Ok(command.logged_output(args[0])?);
     }
     let mut output = tempfile::tempfile()?;
-    let mut child = command
+    command
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    let (mut child, log) = ProcessLog::new(&command, args[0]).spawn(&mut command)?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            log.finish(Some(status), None);
             output.rewind()?;
             let mut stdout = Vec::new();
             output.take(8192).read_to_end(&mut stdout)?;
@@ -66,7 +68,7 @@ fn query(args: &[&str], server: bool) -> Result<Output> {
             unsafe {
                 libc::killpg(child.id() as i32, libc::SIGKILL);
             }
-            let _ = child.wait();
+            log.finish(child.wait().ok(), Some("timeout"));
             anyhow::bail!("Server Docker did not respond");
         }
         thread::sleep(Duration::from_millis(20));
@@ -226,6 +228,8 @@ fn isolated(
             "STORYBOOK_DISABLE_TELEMETRY=1",
         ])
         .arg(format!("--entrypoint={program}"));
+    } else if crate::logs::enabled() {
+        cmd.args(["--env", "DESIGN_BUILD_TIMINGS=1"]);
     }
     cmd.arg(String::from_utf8(image.stdout)?.trim());
     Ok(cmd)
@@ -268,7 +272,7 @@ pub fn stop(attempt: &str) {
             r#"{{.Id}} {{index .Config.Labels "org.agentic-design.attempt"}}"#,
             &format!("agentic-design-{attempt}"),
         ])
-        .output()
+        .logged_output("container")
     else {
         return;
     };
@@ -278,7 +282,9 @@ pub fn stop(attempt: &str) {
         && label == attempt
         && let Ok(mut remove) = docker()
     {
-        let _ = remove.args(["container", "rm", "--force", id]).output();
+        let _ = remove
+            .args(["container", "rm", "--force", id])
+            .logged_output("container");
     }
 }
 

@@ -1,10 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { z } from 'zod/v4'
-import { agentCall, localTools } from './network-agent.ts'
-import type { Core } from './network-transport.ts'
+import { agentCall, agentTools, localTools } from './network-agent.ts'
+import { requestId, type Core } from './network-transport.ts'
 
 export type LocalShare = {id:string, taskId:string, allowApply:boolean}
-export type Work = {kind:'studio'|'agent', op:string, input:Record<string,unknown>}
+export type Work = {kind:'studio'|'agent', op:string, input:Record<string,unknown>, traceId?:string}
   | {kind:'asset', key:string, path:string}
 
 const id = z.string().min(1)
@@ -39,6 +39,12 @@ studio.set('reference.add',z.strictObject({...task,data:id,title:id.optional()})
 studio.set('patch.apply',writes)
 studio.set('patch.undo',writes)
 
+export function workOperation(work:Work) {
+  if (work?.kind === 'asset') return 'network.asset'
+  if (work?.kind === 'agent' && agentTools.has(work.op) || work?.kind === 'studio' && studio.has(work.op)) return work.op
+  return 'unknown'
+}
+
 const unavailable = () => new Error('Operation unavailable for this shared task')
 const forbidden = () => new Error('Unknown or invalid shared asset')
 const hex = /^[a-f0-9]{32}$/
@@ -46,7 +52,7 @@ const preview = /^http:\/\/([a-f0-9]{32})\.localhost:(\d+)(\/(?!\/)[^\\\r\n]*)$/
 const maxAsset = 32 * 1024 * 1024
 const localFields = new Set([
   'marker','listenerKey','handoff','claimId','token','imagePath','screenImagePath','workingCopy',
-  'sourceDir','patchPath','diffPath','checkLogs','attempt','preview','screenPreview','integration','reconciliation',
+  'sourceDir','patchPath','diffPath','checkLogs','piActivity','attempt','preview','screenPreview','integration','reconciliation',
   'url','screenUrl','previewUrl','downloadUrl',
 ])
 
@@ -91,18 +97,20 @@ export class Origin {
     if (work.kind === 'asset') return this.asset(share,routes,work.key,work.path)
     const {op,input} = work
     if (typeof op !== 'string' || !input || Array.isArray(input) || input.taskId !== share.id) throw unavailable()
+    // Correlation is separate from the server-generated relay ticket used for delivery.
+    const call = (op:string,input:object,privateCall?:boolean) => this.core.call(op,input,privateCall,requestId(work.traceId))
     const values = {...input,taskId:share.taskId}
     let raw:any
     if (work.kind === 'agent') {
       if (op === 'task.list' || op === 'service.status') throw unavailable()
-      raw = await agentCall(op,values,this.core.call.bind(this.core))
+      raw = await agentCall(op,values,call)
     } else {
       const schema = studio.get(op)
       if (work.kind !== 'studio' || !schema || input.claimId !== undefined ||
           schema === writes && share.allowApply !== true ||
           op === 'artifact.export' && !['png','pdf','html'].some(format => format === input.format))
         throw unavailable()
-      raw = await this.core.call(op,schema.parse(values))
+      raw = await call(op,schema.parse(values))
     }
     const result = clean(raw,share.taskId)
     if (views.has(op)) {

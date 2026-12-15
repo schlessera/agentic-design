@@ -18,6 +18,7 @@ import { chromium } from 'playwright'
 import metadata from '../package.json' with { type: 'json' }
 import { discover } from '../adapters/explorers/discover.ts'
 import { installed, plan } from './onboard-files.ts'
+import { runSync } from './network-transport.ts'
 import type { Selection, Targets } from './onboard-files.ts'
 
 export const version = metadata.version
@@ -49,7 +50,8 @@ export function projectRoot() {
   const cwd = realpathSync(process.cwd())
   try {
     return realpathSync(
-      execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: 'pipe' }).trimEnd(),
+      runSync('git','rev-parse',2,() =>
+        execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', stdio: 'pipe' })).trimEnd(),
     )
   } catch {
     return cwd
@@ -256,12 +258,12 @@ export async function diagnose(root: string, scope: Scope) {
     note('Service', 'Running ' + version)
     try {
       const tasks = JSON.parse(
-        execFileSync(binary, ['call', 'task.list', '{}'], {
+        runSync('design','task.list',3,() => execFileSync(binary, ['call', 'task.list', '{}'], {
           stdio: 'pipe',
           timeout: 10000,
           maxBuffer: 32 << 20,
           encoding: 'utf8',
-        }),
+        })),
       )
       for (const t of tasks)
         if (t.connected && (scope === 'global' || t.checkout === root)) {

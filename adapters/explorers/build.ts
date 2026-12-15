@@ -1,5 +1,5 @@
 // This adapter runs in a disposable copy. It never writes to the selected checkout.
-import { execFileSync } from 'node:child_process'
+import { printBuild, runBuildCommand } from './commands.ts'
 import { existsSync } from 'node:fs'
 import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
@@ -9,7 +9,7 @@ import { histoireCatalog, picker, selectExample, storybookCatalog, type Built, t
 import { brainKitBuild } from '../storybook/build.ts'
 
 function run(cwd: string, command: string, ...args: string[]) {
-  execFileSync(command,args,{
+  runBuildCommand(command,args,{
     cwd, stdio:['ignore',2,2],
     env: { ...process.env, CI: '1', STORYBOOK_DISABLE_TELEMETRY:'1', HST_DISABLE_TELEMETRY:'1' },
   })
@@ -85,7 +85,7 @@ async function temporaryStorybook(root:string, base:string, pkg:Package, output:
 }
 
 function buildStorybook(root:string, base:string, output:string) {
-  execFileSync(executable(root,base,'storybook'),['build','--preview-only','--quiet','--output-dir',output],{
+  runBuildCommand(executable(root,base,'storybook'),['build','--preview-only','--quiet','--output-dir',output],{
     cwd:base, stdio:['ignore',2,2],
     env:{...process.env, CI:'1', STORYBOOK_DISABLE_TELEMETRY:'1', STORYBOOK_PROJECT_ROOT:root},
   })
@@ -221,5 +221,5 @@ export async function build(source:string, destination:string, story:string, opt
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [source,destination,story=picker,options='{}'] = process.argv.slice(2)
   if (!source || !destination) throw new Error('Usage: build.ts SOURCE OUTPUT [STORY [JSON]]')
-  console.log(JSON.stringify(await build(source,destination,story,JSON.parse(options) ?? {})))
+  await printBuild(() => build(source,destination,story,JSON.parse(options) ?? {}))
 }

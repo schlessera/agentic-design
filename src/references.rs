@@ -1,5 +1,6 @@
 //! Visual sources are evidence, not agent instructions. Only explicit saves
 //! leave a task. A library copy contains no local usages or paired-session data.
+use crate::logs::process::LoggedCommand;
 use crate::{
     model::{Task, arg, id},
     store::Store,
@@ -228,7 +229,7 @@ fn capture(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         .arg(crate::worker("scripts/reference.ts"))
         .current_dir(dir)
         .args(["input.json", "reference.png"])
-        .output()?;
+        .logged_output("reference")?;
     ensure!(
         output.status.success(),
         "Reference capture failed. {}",

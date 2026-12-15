@@ -1,0 +1,52 @@
+import { onUnmounted } from 'vue'
+import type { DesignClient } from '../sdk/client'
+
+// Record actions that have no corresponding API call and timings only the
+// browser can see. Never send DOM, text, URL, selection or exception data.
+type Action = 'open' | 'explore' | 'states' | 'review' | 'select' | 'conversation.open' | 'conversation.close'
+  | 'reference' | 'revisit' | 'retry' | 'edit' | 'offline' | 'reconnected' | 'exception' | 'rejection'
+  | 'send' | 'preview.ready' | 'preview.timeout' | 'preview.mismatch' | 'choose' | 'toggle' | 'step'
+type Details = {revisionId?:string, eventId?:string, durationMs?:number, failed?:boolean}
+export type Activity = (action:Action, details?:Details) => void
+
+export function useActivity(client:DesignClient, taskId:string) {
+  let entries:(Details & {action:Action,clientTimeUs:number})[] = []
+  let timer:number | undefined
+  let sending = false
+  let closed = false
+  function schedule() {
+    if (!closed && !sending && timer === undefined) timer = window.setTimeout(flush, 500)
+  }
+  async function flush() {
+    window.clearTimeout(timer)
+    timer = undefined
+    if (!entries.length || sending) return
+    sending = true
+    const batch = entries
+    entries = []
+    try { await client.call('studio.activity', {taskId,entries:batch}) }
+    catch { /* Diagnostics never interrupt the workspace or retry a mutation. */ }
+    finally {
+      sending = false
+      if (entries.length) schedule()
+    }
+  }
+  const track:Activity = (action,details) => {
+    if (closed || entries.length >= 32) return
+    entries.push({action,...details,clientTimeUs:Math.round((performance.timeOrigin+performance.now())*1000)})
+    schedule()
+  }
+  const error = () => track('exception')
+  const rejection = () => track('rejection')
+  window.addEventListener('error',error)
+  window.addEventListener('unhandledrejection',rejection)
+  window.addEventListener('pagehide',flush)
+  onUnmounted(() => {
+    closed = true
+    window.removeEventListener('error',error)
+    window.removeEventListener('unhandledrejection',rejection)
+    window.removeEventListener('pagehide',flush)
+    void flush()
+  })
+  return track
+}

@@ -193,6 +193,9 @@ exec "${process.execPath}" "${fixture}" claude
   assert.match(listener.log(), /Claude thread · Chooser/);
   assert.partialDeepStrictEqual(await p.call("task.get", { taskId }), { connected: true, host: "t3", sessionId: "thread" });
   assert.equal(await listener.stop(), 0);
+  const logs = await p.call("logs.query", { taskId, source: "host", event: "host.connection" });
+  assert.ok(logs.events.some((row: {provider?: string}) => row.provider === "claudeAgent"));
+  assert.doesNotMatch(JSON.stringify(logs), /codex|100\.105\.104\.36/);
 });
 
 test("connect creates a trusted design only after explicit consent, and cancellation leaves no binding", { timeout: 20_000 }, async t => {

@@ -54,6 +54,15 @@ async function setup(t:TestContext,unavailable=false) {
   const {origin,port}=new URL(gateway.line)
   const cli=(env:NodeJS.ProcessEnv,args:string[],input?:string)=>
     execFileSync(binary,args,{env,encoding:'utf8',input,stdio:'pipe',timeout:15_000}).trim()
+  // The gateway and service flush independently of the HTTP response.
+  const latestLog=async(env:NodeJS.ProcessEnv,event:string,...filters:string[])=>{
+    for(let i=0;i<20;i++) {
+      const [row]=JSON.parse(cli(env,['logs','--event',event,'--limit','1',...filters])).events
+      if(row) return row
+      await sleep(50)
+    }
+    return assert.fail('Missing diagnostic for '+event+' '+filters.join(' '))
+  }
   const server=(...args:string[])=>cli(host.env,['server',...args])
   function pair(name:string,...flags:string[]) {
     const code=server('invite','worker',name,...flags)
@@ -71,7 +80,7 @@ async function setup(t:TestContext,unavailable=false) {
     const task=await call('task.bind',{checkout,trusted:true,baseline:false,story:'auto',options:{explorer:'app'},...more})
     return {task,ref:{taskId:task.id,revisionId:task.revisions[0].id}}
   }
-  return {host,laptop,folder,profile,origin,server,pair,cli,call,buildAt,enable,bind,checkout,file,
+  return {host,laptop,folder,profile,origin,server,pair,cli,call,buildAt,enable,bind,checkout,file,latestLog,
     disconnect:async()=>{
       assert.ok(gateway.child.kill('SIGKILL'))
       await gateway.closed
@@ -124,7 +133,7 @@ test('sharing and server builds need independent invitations and private checkou
 })
 
 test('offline Docker and revoked build permissions interrupt a preview without running the local adapter',async t=>{
-  const {enable,profile,server,folder,bind,call,buildAt}=await setup(t,true)
+  const {enable,profile,server,folder,bind,call,buildAt,host,laptop,latestLog}=await setup(t,true)
   enable()
   const {ref}=await bind()
   await assert.rejects(call('preview.build',ref),/Server preview failed.*Docker/)
@@ -132,6 +141,12 @@ test('offline Docker and revoked build permissions interrupt a preview without r
   assert.equal(interrupted.status,'interrupted')
   assert.equal(interrupted.url,undefined)
   await wait(()=>!readdirSync(folder).length)
+  const render=await latestLog(laptop.env,'preview.render','--revision',ref.revisionId)
+  assert.match(render.requestId,/^[a-f0-9]{32}$/)
+  const failed=await latestLog(host.env,'network.request','--request',render.requestId,'--op','network.build')
+  assert.partialDeepStrictEqual(failed,{...ref,deviceId:profile.device.id,outcome:'error'})
+  assert.ok(failed.uploadMs > 0 && failed.unpackMs > 0 && failed.buildMs > 0)
+  assert.ok(failed.durationMs >= failed.uploadMs + failed.unpackMs + failed.buildMs)
   server('revoke',profile.device.id)
   await assert.rejects(call('preview.build',ref),/Pair again/)
   assert.equal(buildAt().location,'server')
@@ -140,7 +155,7 @@ test('offline Docker and revoked build permissions interrupt a preview without r
 })
 
 test('server Docker builds local changes and drafts for Studio, and only the laptop delivers the patch',{skip,timeout:90_000},async t=>{
-  const {enable,call,bind,folder,file,checkout,laptop,host,origin,share,cli,buildAt}=await setup(t)
+  const {enable,call,bind,folder,file,checkout,laptop,host,origin,share,cli,buildAt,latestLog}=await setup(t)
   const index=readFileSync(join(checkout,'.git/index'))
   enable()
   const {task,ref}=await bind({baseline:true,brief:'Shorten the label',delegate:true})
@@ -170,6 +185,17 @@ test('server Docker builds local changes and drafts for Studio, and only the lap
   const plan=await studio.preparePatch(id,slot.id)
   const checked=await studio.verifyPatch(id,slot.id,plan.patchId)
   assert.equal(checked.canApply,true)
+  const render=await latestLog(laptop.env,'preview.render','--revision',slot.id)
+  const remote=await latestLog(host.env,'network.request','--request',render.requestId,'--op','network.build')
+  assert.partialDeepStrictEqual(remote,{...revision,status:200})
+  const phases=[remote.uploadMs,remote.unpackMs,remote.buildMs,remote.packMs]
+  assert.ok(phases.every(ms=>ms>0) && phases.reduce((a,b)=>a+b,0) <= remote.durationMs)
+  const relay=await latestLog(host.env,'worker.relay','--task',id,'--op','direction.lock')
+  const response=await latestLog(laptop.env,'worker.response','--request',relay.requestId)
+  assert.equal(response.taskId,id)
+  assert.equal(response.op,'direction.lock')
+  assert.ok(relay.queueMs >= 0 && relay.queueMs < relay.durationMs)
+  assert.ok(response.handlerMs > 0 && response.handlerMs <= response.durationMs)
   assert.equal(readFileSync(file,'utf8'),'<button>Uncommitted</button>')
   cli(laptop.env,['apply',task.id,plan.patchId],'yes\n')
   assert.equal(readFileSync(file,'utf8'),'<button>Short</button>')

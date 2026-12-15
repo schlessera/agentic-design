@@ -62,7 +62,7 @@ test('only visible views of this task create preview routes, even after a restar
   const url = 'http://' + attempt + '.localhost:4010/'
   const hidden = 'http://' + other + '.localhost:4010/'
   const task = {
-    id:share.taskId,marker:'private',listenerKey:'private',integration:{original:{url:hidden}},
+    id:share.taskId,marker:'private',listenerKey:'private',piActivity:{transcript:'private'},integration:{original:{url:hidden}},
     events:[{references:[{revisionId:'r',url:hidden,imagePath:'private'},{taskId:unshared,revisionId:'other'}]}],
     revisions:[
       {status:'ready',id:'r',url,screenUrl:url+'screen',observations:[{attempt}]},
@@ -86,6 +86,7 @@ test('only visible views of this task create preview routes, even after a restar
   } as unknown as Core
   const origin = new Origin(core)
   const view = await origin.execute(share,studio('task.get'))
+  assert.equal(view.piActivity,undefined)
   const host = new URL(view.revisions[0].url).hostname
   const key = host.split('.')[0]
   assert.match(host,/^[a-f0-9]{32}\.worker\.invalid$/)

@@ -1,4 +1,5 @@
 use crate::{
+    logs::process::ProcessLog,
     model::{Event, Task, arg, id},
     policy,
     store::Store,
@@ -77,6 +78,7 @@ pub fn recover(task: &mut Task) {
 struct Session {
     marker: String,
     child: Child,
+    log: ProcessLog,
     ready: bool,
 }
 
@@ -165,16 +167,18 @@ fn pi_default(checkout: &Path) -> Option<String> {
 
 // List configured models without network access. A missing or hung Pi only
 // leaves the choice to Pi's default.
-fn pi_models(checkout: &Path) -> Value {
-    let child = Command::new("pi")
-        .args(["--offline", "--list-models"])
-        .current_dir(checkout)
+fn pi_models(task: &Task) -> Value {
+    let mut cmd = Command::new("pi");
+    cmd.args(["--offline", "--list-models"])
+        .current_dir(&task.checkout)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn();
-    let mut child = match child {
+        .process_group(0);
+    let child = ProcessLog::new(&cmd, "list-models")
+        .task(&task.id, None, "native")
+        .spawn(&mut cmd);
+    let (mut child, log) = match child {
         Ok(child) => child,
         Err(_) => return json!({"models":[], "error":"Pi is unavailable on the service PATH"}),
     };
@@ -187,7 +191,10 @@ fn pi_models(checkout: &Path) -> Value {
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => {
+                log.finish(Some(status), None);
+                break;
+            }
             Ok(None) if start.elapsed() < Duration::from_secs(10) => {
                 thread::sleep(Duration::from_millis(20))
             }
@@ -195,7 +202,7 @@ fn pi_models(checkout: &Path) -> Value {
                 unsafe {
                     libc::killpg(child.id() as i32, libc::SIGKILL);
                 }
-                let _ = child.wait();
+                log.finish(child.wait().ok(), Some("timeout"));
                 return json!({"models":[], "error":"Listing Pi models timed out"});
             }
         }
@@ -249,7 +256,7 @@ impl Hosts {
             }
             "host.piModels" => {
                 ensure!(!private, "List Pi models in the workspace");
-                Ok(pi_models(&task.checkout))
+                Ok(pi_models(task))
             }
             "host.attach" => {
                 ensure!(
@@ -333,12 +340,11 @@ impl Hosts {
         let marker = id();
         let sessions = store.root(&task).join("pi");
         fs::create_dir_all(&sessions)?;
-        let mut command = Command::new("node");
+        let mut cmd = Command::new("node");
         if let Some(model) = &model {
-            command.env("DESIGN_PI_MODEL", model);
+            cmd.env("DESIGN_PI_MODEL", model);
         }
-        let mut child = command
-            .arg("--experimental-strip-types")
+        cmd.arg("--experimental-strip-types")
             .arg(crate::worker("adapters/hosts/pi-rpc.ts"))
             .args(["workspace", key])
             .current_dir(&task.checkout)
@@ -348,8 +354,13 @@ impl Hosts {
             .env("DESIGN_PI_SESSION_DIR", &sessions)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
+            // Supervisor diagnostics can include private command arguments.
+            // It returns workspace faults separately on the control pipe.
+            .stderr(Stdio::null())
+            .process_group(0);
+        let (mut child, log) = ProcessLog::new(&cmd, "pi")
+            .task(key, None, "native")
+            .spawn(&mut cmd)
             .context("Cannot start the Pi supervisor. Check Node.js on PATH")?;
         let output = child.stdout.take().unwrap();
         state.sessions.insert(
@@ -357,6 +368,7 @@ impl Hosts {
             Session {
                 marker: marker.clone(),
                 child,
+                log,
                 ready: false,
             },
         );
@@ -377,7 +389,13 @@ impl Hosts {
         thread::spawn(move || {
             if let Err(error) = hosts.monitor(&db, &task.id, &token, output, &send) {
                 if let Err(e) = hosts.finish(&db, &task.id, Some(&token), Some(error.to_string())) {
-                    eprintln!("Releasing workspace Pi: {e:#}");
+                    crate::logs::record(
+                        "host.cleanup",
+                        json!({
+                            "source":"core","taskId":task.id,"host":"pi","action":"release",
+                            "outcome":"error","reason":crate::logs::reason(&e)
+                        }),
+                    );
                 }
                 let _ = send.send(Err(error));
             }
@@ -416,6 +434,7 @@ impl Hosts {
             activity["since"] = json!(millis());
             activity["preview"] = Value::Null;
         }
+        let failed = error.is_some();
         if let Some(message) = error {
             state.errors.insert(key.to_owned(), message);
         }
@@ -424,16 +443,24 @@ impl Hosts {
         session.stop();
         let group = session.child.id() as i32;
         let start = Instant::now();
-        while session.child.try_wait()?.is_none() {
+        let status = loop {
+            if let Some(status) = session.child.try_wait()? {
+                break status;
+            }
             if start.elapsed() >= Duration::from_secs(1) {
                 unsafe {
                     libc::killpg(group, libc::SIGKILL);
                 }
-                session.child.wait()?;
-                break;
+                break session.child.wait()?;
             }
             thread::sleep(Duration::from_millis(20));
-        }
+        };
+        let reason = if failed {
+            Some("supervisor")
+        } else {
+            (!status.success()).then_some("cancelled")
+        };
+        session.log.finish(Some(status), reason);
         released
     }
 
@@ -448,7 +475,13 @@ impl Hosts {
         };
         for key in keys {
             if let Err(e) = self.finish(store, &key, None, None) {
-                eprintln!("Stopping workspace Pi: {e:#}");
+                crate::logs::record(
+                    "host.cleanup",
+                    json!({
+                        "source":"core","taskId":key,"host":"pi","action":"stop",
+                        "outcome":"error","reason":crate::logs::reason(&e)
+                    }),
+                );
             }
         }
     }
@@ -496,6 +529,6 @@ impl Hosts {
                 .send(Ok(view))
                 .map_err(|_| anyhow::anyhow!("Pi launch cancelled"))?;
         }
-        bail!("Pi supervisor exited. Check the Pi installation and service log.")
+        bail!("Pi supervisor exited. Check the Pi installation and run design logs --errors.")
     }
 }

@@ -1,6 +1,7 @@
 //! A delivery is pinned to one reviewed attempt. Its patch is a diff from the
 //! captured working tree, never from the user's index. Only the reviewer can
 //! write the checkout. The coding agent can also take the patch to its host.
+use crate::logs::process::{JobOutput, LoggedCommand, ProcessLog};
 use crate::{
     model::{Revision, Task, arg, id},
     source,
@@ -100,7 +101,7 @@ fn git(at: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .args(args)
-        .output()?;
+        .logged_output(args[0])?;
     ensure!(
         output.status.success(),
         "git {} failed: {}",
@@ -411,7 +412,7 @@ fn dirty_paths(plan: &Plan, base: &Path) -> Result<BTreeSet<String>> {
             .env("GIT_WORK_TREE", base)
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
             .args(args)
-            .output()?;
+            .logged_output(args[0])?;
         ensure!(
             output.status.success(),
             "The original feature base is unavailable"
@@ -650,7 +651,7 @@ fn ignored_inputs(plan: &Plan, work: &Path) -> Result<()> {
             "--exclude-standard",
             "-z",
         ])
-        .output()?;
+        .logged_output("ls-files")?;
     ensure!(
         output.status.success(),
         "Cannot check ignored delivery files"
@@ -673,7 +674,7 @@ fn replay(paths: &Inputs, work: &Path) -> Result<()> {
         .env_remove("GIT_INDEX_FILE")
         .args(["apply", "--no-index", "--binary", "--whitespace=nowarn"])
         .arg(paths.dir.join("design.patch"))
-        .output()?;
+        .logged_output("apply")?;
     ensure!(
         result.status.success(),
         "Patch does not replay: {}",
@@ -699,12 +700,12 @@ fn replay(paths: &Inputs, work: &Path) -> Result<()> {
     Ok(())
 }
 
-fn execute(dir: &Path, command: &[String], log: &Path, execution: &str) -> Result<()> {
+fn execute(dir: &Path, command: &[String], log: &Path, execution: &str, plan: &Plan) -> Result<()> {
     let program = command
         .first()
         .filter(|s| !s.is_empty())
         .context("Empty verification command")?;
-    let output = File::create(log)?;
+    let output = JobOutput::open(log)?;
     let attempt = id();
     let mut cmd = match execution {
         "container" => crate::container::check_command(dir, command, &attempt)?,
@@ -724,19 +725,22 @@ fn execute(dir: &Path, command: &[String], log: &Path, execution: &str) -> Resul
         }
         _ => bail!("Unknown project execution mode"),
     };
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(output)
-        .process_group(0)
-        .spawn()
-        .with_context(|| format!("Cannot start {program}"))?;
+    cmd.stdin(Stdio::null())
+        .stdout(output.writer()?)
+        .stderr(output.writer()?)
+        .process_group(0);
+    let (mut child, trace) =
+        ProcessLog::check(command, execution, &plan.task_id, &plan.revision_id)
+            .spawn(&mut cmd)
+            .with_context(|| format!("Cannot start {program}"))?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
+            trace.finish(Some(status), None);
             ensure!(status.success(), "Command failed ({status})");
             return Ok(());
         }
+        output.trim();
         if start.elapsed() > Duration::from_secs(600) {
             unsafe {
                 libc::killpg(child.id() as i32, libc::SIGKILL);
@@ -744,7 +748,7 @@ fn execute(dir: &Path, command: &[String], log: &Path, execution: &str) -> Resul
             if execution == "container" {
                 crate::container::stop(&attempt);
             }
-            child.wait()?;
+            trace.finish(Some(child.wait()?), Some("timeout"));
             bail!("Verification timed out");
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -839,7 +843,7 @@ fn verify(
             let name = command.join(" ");
             let file = format!("{}.log", id());
             let execution = crate::policy::execution_for_source(store, &task.id, &work)?;
-            let mut item = match execute(&work, &command, &logs.join(&file), execution) {
+            let mut item = match execute(&work, &command, &logs.join(&file), execution, plan) {
                 Ok(()) => check(
                     &name,
                     "passed",

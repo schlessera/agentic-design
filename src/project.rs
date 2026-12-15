@@ -1,3 +1,4 @@
+use crate::logs::process::LoggedCommand;
 use crate::{
     model::{arg, id},
     store::Store,
@@ -12,7 +13,7 @@ pub fn discover(home: &Path, input: &Value) -> Result<Value> {
         .arg("--experimental-strip-types")
         .arg(crate::worker("adapters/explorers/discover.ts"))
         .arg(&root)
-        .output()?;
+        .logged_output("discover")?;
     ensure!(
         out.status.success(),
         "Discovery failed: {}",
@@ -96,7 +97,7 @@ pub fn create(store: &Store, input: &Value) -> Result<Value> {
             .args(["clone", "--depth=1", "--no-local", "--", template])
             .arg(&dest)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()?;
+            .logged_output("clone")?;
         ensure!(out.status.success(), "Cannot clone the requested template");
         crate::source::capture(&dest, &dir)?;
     } else {
@@ -106,7 +107,7 @@ pub fn create(store: &Store, input: &Value) -> Result<Value> {
             .arg(&dir)
             .arg(starter)
             .arg(serde_json::to_string(&options)?)
-            .output()
+            .logged_output("starter")
             .context("Start project generator")?;
         ensure!(
             out.status.success(),

@@ -23,6 +23,8 @@ import {
 import type { Scope } from './onboard-config.ts'
 import { installed, plan } from './onboard-files.ts'
 import type { Selection } from './onboard-files.ts'
+import { runSync } from './network-transport.ts'
+import { record } from './network-logs.ts'
 
 const help = `Agentic Design ${version} · onboarding
 
@@ -328,7 +330,7 @@ async function main([command, ...args]: string[]) {
       console.log(changes.diff || 'No file changes.')
     }
   }
-  if (setup) execFileSync(binary, ['setup'], { stdio: 'inherit' })
+  if (setup) runSync('design','setup',1,() => execFileSync(binary, ['setup'], { stdio: 'inherit' }))
   if (changes.files.length) {
     changes.apply()
     console.log('Applied ' + changes.files.length + ' file changes. Nothing was staged.')
@@ -365,12 +367,23 @@ async function main([command, ...args]: string[]) {
   }
 }
 
+const started = performance.now()
+let cancelled = false
 main(process.argv.slice(2))
   .catch((error) => {
-    if (error instanceof Cancel) console.log('Canceled.')
+    if (error instanceof Cancel) {
+      cancelled = true
+      console.log('Canceled.')
+    }
     else {
       console.error('Agentic Design · ' + (error instanceof Error ? error.message : String(error)))
       process.exitCode = 1
     }
   })
-  .finally(() => input?.close())
+  .finally(() => {
+    input?.close()
+    const command = process.argv[2]
+    if (['init','doctor','update','uninstall','connect'].includes(command) && !process.argv.includes('--help'))
+      record('cli.command',{source:'cli',command,durationMs:performance.now()-started,
+        outcome:cancelled ? 'cancelled' : process.exitCode ? 'error' : 'ok'})
+  })

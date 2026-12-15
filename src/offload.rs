@@ -80,6 +80,10 @@ impl Target {
         let mut cmd = Command::new("node");
         cmd.env_clear()
             .env("DESIGN_HOME", &store.home)
+            .env(
+                "DESIGN_REQUEST_ID",
+                crate::logs::request_id().unwrap_or_else(crate::model::id),
+            )
             .env("DESIGN_PARENT_PID", std::process::id().to_string());
         for key in [
             "PATH",

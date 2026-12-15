@@ -173,6 +173,28 @@ test('a malformed adapter result cannot publish a partial site or forward projec
   assert.ok(!existsSync(join(cwd,'site')))
 })
 
+test('server keeps adapter timings local and ignores unrecognized project data', async t=>{
+  const {cwd,env,launch} = job(t)
+  env.PATH = cwd+':'+process.env.PATH
+  const event = {command:'npm',action:'ci',timeUs:Date.now()*1000,durationUs:1234,
+    exitCode:0,argCount:2,flags:['--ignore-scripts','private-canary'],other:'private-canary'}
+  const response = {path:'/index.html',designCommands:[event,{...event,command:'private-canary'}]}
+  writeFileSync(join(cwd,'docker'),`#!/bin/sh
+    case "$1" in
+      info) echo 'linux ["name=rootless"]' ;;
+      image) echo 'image' ;;
+      run) echo '${JSON.stringify(response)}' ;;
+    esac
+  `,{mode:0o700})
+  const result = await launch().done
+  assert.equal(result.code,0,result.error)
+  assert.deepEqual(JSON.parse(result.output),{path:response.path})
+  const {events} = JSON.parse(execFileSync(binary,['logs','--source','adapter'],{env,encoding:'utf8'}))
+  assert.equal(events.length,1)
+  assert.partialDeepStrictEqual(events[0],{command:'npm',flags:['--ignore-scripts'],durationMs:1.234})
+  assert.doesNotMatch(JSON.stringify(events),/canary/)
+})
+
 test('server builds publish only the completed Docker site and adapter JSON', {skip,timeout:30_000},async t=>{
   const {src,cwd,launch} = job(t)
   const result = await launch().done

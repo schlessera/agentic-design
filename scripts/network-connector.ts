@@ -3,8 +3,9 @@ import { statSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { loadProfile, Shares, type Profile } from './network-auth.ts'
-import { Origin, type Work } from './network-origin.ts'
-import { Core, HttpError, limit, rpc } from './network-transport.ts'
+import { failure, record } from './network-logs.ts'
+import { Origin, workOperation, type Work } from './network-origin.ts'
+import { Core, HttpError, limit, requestId as correlation, rpc } from './network-transport.ts'
 
 type Job = {requestId:string, id:string, work:Work}
 
@@ -58,6 +59,7 @@ export class Connector {
   resume() { this.paused = false }
 
   private async respond({requestId,id,work}:Job) {
+    const started = performance.now()
     const envelope = {session:this.session,requestId}
     let body
     try {
@@ -72,8 +74,19 @@ export class Connector {
     } catch (error) {
       body = {...envelope,error:String((error as Error).message).slice(0,4096)}
     }
-    try { await rpc(this.profile,'/network/worker/result',body,90_000) }
-    catch { console.error('Could not deliver a shared task response. Check task state before retrying.') }
+    const handled = performance.now()
+    const trace = {source:'worker',deviceId:this.profile.device.id, taskId:id,op:workOperation(work),handlerMs:handled-started,
+      requestId:work?.kind !== 'asset' ? correlation(work?.traceId) : undefined}
+    try {
+      await rpc(this.profile,'/network/worker/result',body,90_000)
+      const durationMs = performance.now() - started
+      if ('error' in body || durationMs >= 1000 || trace.requestId && work.kind !== 'asset' && work.op !== 'task.get')
+        record('worker.response',{...trace,durationMs,outcome:'error' in body ? 'error' : 'ok'})
+    }
+    catch (error) {
+      record('worker.response',{...trace,durationMs:performance.now()-started,outcome:'error',reason:failure(error)})
+      console.error('Could not deliver a shared task response. Check task state before retrying.')
+    }
   }
 
   private async receive(signal:AbortSignal) {
@@ -106,11 +119,17 @@ export class Connector {
         try {
           this.poll = this.receive(signal)
           await this.poll
-          if (disconnected) console.error('Reconnected shared tasks.')
+          if (disconnected) {
+            record('worker.connected',{source:'worker',deviceId:this.profile.device.id,outcome:'ok'})
+            console.error('Reconnected shared tasks.')
+          }
           disconnected = false
         } catch (error) {
           if (error instanceof HttpError && [401,403].includes(error.status)) throw error
-          if (!disconnected) console.error('Sharing paused. Retrying.',(error as Error).message)
+          if (!disconnected) {
+            record('worker.disconnected',{source:'worker',deviceId:this.profile.device.id,outcome:'error',reason:failure(error)})
+            console.error('Sharing paused. Retrying.',(error as Error).message)
+          }
           disconnected = true
           await sleep(1000)
         }

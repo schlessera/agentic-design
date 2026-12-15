@@ -8,7 +8,11 @@ import { dirname, join } from 'node:path'
 import type { Device, Devices } from './network-auth.ts'
 import { maxUpload, readRequest, response } from './network-build-protocol.ts'
 import { pack, unpack } from './network-bundle.ts'
-import { HttpError, json, readBody, run } from './network-transport.ts'
+import { failure, record } from './network-logs.ts'
+import { commandTimer, HttpError, json, readBody, run } from './network-transport.ts'
+
+type Stage = 'uploadMs'|'unpackMs'|'buildMs'|'packMs'
+type BuildTrace = {taskId?:string,revisionId?:string,requestId?:string} & Partial<Record<Stage,number>>
 
 // Never keep the uploaded project just because Docker cannot confirm a
 // stop. The server-generated attempt ID alone is enough for the next boot.
@@ -21,8 +25,9 @@ async function stop(root:string,attempt:string,folder?:string) {
   }
   const marker = join(root,'retry-'+attempt)
   try { await run(process.env.DESIGN_BIN!,['__preview_stop',attempt],{timeout:20_000}) }
-  catch {
+  catch (error) {
     await writeFile(marker,'',{mode:0o600})
+    record('build.cleanup',{source:'server',outcome:'error',reason:failure(error)})
     console.error('Unable to clean an interrupted build. Restore Docker and restart the gateway.')
     return
   }
@@ -31,10 +36,11 @@ async function stop(root:string,attempt:string,folder?:string) {
 
 // Only the fixed Rust Docker runner receives the unpacked source. It reads
 // settings from the job directory, and treats EOF on stdin as cancellation.
-async function execute(folder:string,attempt:string,signal:AbortSignal) {
+async function execute(folder:string,attempt:string,signal:AbortSignal,requestId:string) {
   signal.throwIfAborted()
+  const done = commandTimer('design','__preview_build',2,requestId)
   const child = spawn(process.env.DESIGN_BIN!,['__preview_build',attempt],{
-    cwd:folder, stdio:['pipe','pipe','pipe'],
+    cwd:folder, stdio:['pipe','pipe','pipe'],env:{...process.env,DESIGN_REQUEST_ID:requestId},
   })
   const cancel = () => child.stdin.end()
   signal.addEventListener('abort',cancel,{once:true})
@@ -48,7 +54,8 @@ async function execute(folder:string,attempt:string,signal:AbortSignal) {
   })
   child.stderr.setEncoding('utf8').on('data',chunk=>{error=(error+chunk).slice(-4096)})
   try {
-    const [code] = await once(child,'close')
+    const [code] = await once(child,'close').catch(error => { done(error); throw error })
+    done(code === 0 ? undefined : {status:code})
     if (code === null || existsSync(join(folder,'stop-pending'))) await stop(dirname(folder),attempt,folder)
     signal.throwIfAborted()
     if (code !== 0) throw new Error(error.trim() || 'Server container build interrupted')
@@ -90,7 +97,8 @@ export class BuildServer {
     for (const job of this.active) job.abort(new Error('Preview server shutting down'))
   }
 
-  async handle(device:Device,req:IncomingMessage,res:ServerResponse) {
+  async handle(device:Device,req:IncomingMessage,res:ServerResponse,trace:BuildTrace = {}) {
+    const requestId = trace.requestId ?? randomBytes(16).toString('hex')
     if (device.role !== 'worker' || !device.builds) throw new HttpError(403,'Requires a worker invitation with --builds')
     if (this.closing) throw new HttpError(503,'Preview server shutting down')
     res.setHeader('content-type','application/json')
@@ -112,16 +120,25 @@ export class BuildServer {
     const timer = setInterval(check,500).unref()
     const attempt = randomBytes(16).toString('hex')
     const folder = join(this.root,process.pid + '-' + attempt)
+    async function measure<T>(stage:Stage, run:()=>Promise<T>) {
+      const start = performance.now()
+      try { return await run() }
+      finally { trace[stage] = performance.now()-start }
+    }
     try {
-      const {job,settings,bytes} = readRequest(await readBody(req,maxUpload))
+      const {job,settings,bytes} = await measure('uploadMs',async () => readRequest(await readBody(req,maxUpload)))
+      trace.taskId = job.taskId
+      trace.revisionId = job.revisionId
       check()
       signal.throwIfAborted()
-      await mkdir(folder,{mode:0o700})
-      await unpack(bytes,join(folder,'src'),'source')
-      await writeFile(join(folder,'request.json'),JSON.stringify(settings),{mode:0o600,flag:'wx'})
+      await measure('unpackMs',async () => {
+        await mkdir(folder,{mode:0o700})
+        await unpack(bytes,join(folder,'src'),'source')
+        await writeFile(join(folder,'request.json'),JSON.stringify(settings),{mode:0o600,flag:'wx'})
+      })
       check()
-      const output = await execute(folder,attempt,signal)
-      const site = await pack(join(folder,'site'),'site')
+      const output = await measure('buildMs',() => execute(folder,attempt,signal,requestId))
+      const site = await measure('packMs',() => pack(join(folder,'site'),'site'))
       check()
       signal.throwIfAborted()
       res.end(JSON.stringify(response(job,output,site)))

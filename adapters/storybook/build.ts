@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { printBuild, runBuildCommand } from '../explorers/commands.ts'
 import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -7,7 +7,7 @@ import { picker, selectExample, storybookCatalog, type Built, type Options } fro
 // MS1 runs only in an authorized, disposable copy of the Brain Kit workspace.
 // Route build logs to stderr. Only the result belongs on the worker's stdout.
 function run(cwd: string, command: string, ...args: string[]) {
-  execFileSync(command, args, {
+  runBuildCommand(command, args, {
     cwd,
     env: { ...process.env, CI: '1', STORYBOOK_DISABLE_TELEMETRY: '1' },
     stdio: ['ignore', 2, 2],
@@ -92,5 +92,5 @@ export async function brainKitBuild(source: string, destination: string, storyId
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [source, destination, id, options] = process.argv.slice(2)
   if (!source || !destination || !id) throw new Error('Usage: build.ts <source-copy> <output-directory> <story-id>')
-  console.log(JSON.stringify(await brainKitBuild(source, destination, id, options && JSON.parse(options))))
+  await printBuild(() => brainKitBuild(source, destination, id, options && JSON.parse(options)))
 }

@@ -1,5 +1,6 @@
 //! A source refresh builds a private comparison. Only the final transaction
 //! changes which baseline and alternatives the reviewer sees.
+use crate::logs::process::LoggedCommand;
 use crate::{
     delivery,
     jobs::Jobs,
@@ -103,7 +104,7 @@ fn hint(task: &Task) -> Option<u64> {
             "--untracked-files=all",
             "-z",
         ])
-        .output()
+        .logged_output("status")
         .ok()?;
     if !output.status.success() {
         return None;
@@ -166,7 +167,16 @@ pub fn watch(service: &Arc<Service>, task: &Task) {
         if (previous.is_none() || current != previous || task.refresh["stale"] == true)
             && let Err(e) = refresh(&worker.store, &worker.jobs, &task, None, true)
         {
-            eprintln!("Source refresh failed: {e:#}");
+            // A missing checkout may stay unavailable across many polls.
+            if task.refresh["status"] != "failed" {
+                crate::logs::record(
+                    "refresh.auto",
+                    json!({
+                        "source":"core","taskId":task.id,"outcome":"error","reason":crate::logs::reason(&e),
+                        "durationMs":crate::logs::millis(started)
+                    }),
+                );
+            }
             return;
         }
         if let Some(p) = POLLS.lock().unwrap().get_mut(&task.id)
@@ -254,7 +264,22 @@ fn refresh(
         Ok(t.clone())
     })?;
     drop(guard);
+    let started = Instant::now();
     let result = rebuild(store, jobs, &task, &mut next, claim);
+    if auto && result.is_ok() {
+        let failed = next
+            .iter()
+            .filter(|r| matches!(r.status.as_str(), "failed" | "interrupted"))
+            .count();
+        crate::logs::record(
+            "refresh.auto",
+            json!({
+                "source":"core","taskId":id,"revisionId":next[0].id,
+                "outcome":if failed == 0 { "ok" } else { "error" },
+                "durationMs":crate::logs::millis(started),"revisions":next.len(),"failed":failed
+            }),
+        );
+    }
     if let Err(error) = &result {
         store.update(id, |t| {
             if t.refresh["buildingId"] == next[0].id {
@@ -348,7 +373,7 @@ fn replay(
             "--",
         ])
         .arg(patch)
-        .output()?;
+        .logged_output("apply")?;
     ensure!(
         out.status.success(),
         "Design conflict in {}. Inspect the previous revision. {}",

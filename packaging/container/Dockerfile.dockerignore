@@ -1,6 +1,7 @@
 **
 !package.json
 !adapters/explorers/build.ts
+!adapters/explorers/commands.ts
 !adapters/explorers/catalog.ts
 !adapters/explorers/discover.ts
 !adapters/explorers/histoire-controls.html

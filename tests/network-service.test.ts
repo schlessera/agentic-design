@@ -74,6 +74,16 @@ test('server service previews, enables, updates and removes only the managed uni
   assert.match(run('server','status'),/not installed/)
 })
 
+test('the installed gateway and worker preserve the selected diagnostics budget',linux,t=>{
+  const {env,run} = fixture(t)
+  Object.assign(env,{DESIGN_LOG_BYTES:'0'})
+  assert.match(run('server','install'), /Environment="DESIGN_LOG_BYTES=0"/)
+  Object.assign(env,{DESIGN_LOG_BYTES:'1048576'})
+  assert.match(run('worker','install','office'), /Environment="DESIGN_LOG_BYTES=1048576"/)
+  Object.assign(env,{DESIGN_LOG_BYTES:'100\nBAD=1'})
+  assert.throws(()=>run('server','install'),/byte count/)
+})
+
 test('only the server unit inherits the explicit local Docker socket', linux, t => {
   const {env,run} = fixture(t)
   Object.assign(env,{DOCKER_HOST:'unix:///run/user/1000/docker.sock'})
