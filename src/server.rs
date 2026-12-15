@@ -310,7 +310,7 @@ impl Service {
                 );
                 Ok(json!({"id":key,"url":self.pair_url(key)}))
             }
-            "host.attach" | "host.launchPi" | "host.stopPi" | "host.status" => {
+            "host.attach" | "host.launchPi" | "host.stopPi" | "host.status" | "host.piModels" => {
                 self.hosts.call(store, &task, op, input, private)
             }
             "task.refresh" | "task.changes" => {
@@ -397,7 +397,11 @@ impl Service {
                 if input["watch"] != false {
                     crate::refresh::watch(self, &task);
                 }
-                store.view(&task, private)
+                let mut view = store.view(&task, private)?;
+                if let Some(activity) = self.hosts.activity(tid) {
+                    view["piActivity"] = activity;
+                }
+                Ok(view)
             }
 
             "feedback.submit" => store.update(tid, |t| t.submit(input)),

@@ -7,9 +7,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader},
+    env, fs,
+    io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread,
@@ -95,7 +96,120 @@ impl Session {
 struct State {
     sessions: HashMap<String, Session>,
     errors: HashMap<String, String>,
+    // The latest summary from each workspace Pi. It outlives the process so
+    // a stopped or failed session still shows its last steps and transcript.
+    activity: HashMap<String, Value>,
     shutdown: bool,
+}
+
+fn millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+// A model is passed to Pi's --model. Accept a provider/id pattern with an
+// optional thinking suffix, never another flag.
+fn model(input: &Value) -> Result<Option<String>> {
+    let Some(value) = input.get("model").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let value = value.as_str().context("Invalid Pi model")?.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    ensure!(
+        value.len() <= 200
+            && value.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '~')
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._~:/@+-".contains(c)),
+        "Invalid Pi model"
+    );
+    Ok(Some(value.into()))
+}
+
+// Pi's own defaults, merged as Pi does: project settings override the agent
+// directory. Studio shows this before anyone approves a paid session.
+fn pi_default(checkout: &Path) -> Option<String> {
+    let agent = env::var_os("PI_CODING_AGENT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".pi/agent")));
+    let (mut provider, mut model) = (None, None);
+    for file in [
+        agent.map(|dir| dir.join("settings.json")),
+        Some(checkout.join(".pi/settings.json")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        let Ok(settings) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        if let Some(p) = settings["defaultProvider"].as_str() {
+            provider = Some(p.to_owned());
+        }
+        if let Some(m) = settings["defaultModel"].as_str() {
+            model = Some(m.to_owned());
+        }
+    }
+    match (provider, model) {
+        (Some(p), Some(m)) => Some(format!("{p}/{m}")),
+        (None, Some(m)) => Some(m),
+        _ => None,
+    }
+}
+
+// List configured models without network access. A missing or hung Pi only
+// leaves the choice to Pi's default.
+fn pi_models(checkout: &Path) -> Value {
+    let child = Command::new("pi")
+        .args(["--offline", "--list-models"])
+        .current_dir(checkout)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(child) => child,
+        Err(_) => return json!({"models":[], "error":"Pi is unavailable on the service PATH"}),
+    };
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(10) => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                unsafe {
+                    libc::killpg(child.id() as i32, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                return json!({"models":[], "error":"Listing Pi models timed out"});
+            }
+        }
+    }
+    let text = reader.join().unwrap_or_default();
+    let models: Vec<String> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            Some(format!("{}/{}", columns.next()?, columns.next()?))
+        })
+        .collect();
+    json!({"models": models})
 }
 
 #[derive(Clone, Default)]
@@ -122,10 +236,20 @@ impl Hosts {
                 let attach_error = available(task).err().map(|error| error.to_string());
                 let state = self.0.lock().unwrap();
                 let session = state.sessions.get(key);
-                Ok(json!({
+                let mut status = json!({
                     "running":session.is_some(), "ready":session.is_some_and(|s| s.ready),
-                    "error":state.errors.get(key), "attachError":attach_error
-                }))
+                    "error":state.errors.get(key), "attachError":attach_error,
+                    "activity":state.activity.get(key)
+                });
+                drop(state);
+                if !private {
+                    status["piDefault"] = json!(pi_default(&task.checkout));
+                }
+                Ok(status)
+            }
+            "host.piModels" => {
+                ensure!(!private, "List Pi models in the workspace");
+                Ok(pi_models(&task.checkout))
             }
             "host.attach" => {
                 ensure!(
@@ -183,7 +307,7 @@ impl Hosts {
                     "Confirm this Pi action in the workspace"
                 );
                 if op == "host.launchPi" {
-                    self.launch(store, key)
+                    self.launch(store, key, model(input)?)
                 } else {
                     self.finish(store, key, None, None)?;
                     store.view(&store.get(key)?, false)
@@ -193,7 +317,11 @@ impl Hosts {
         }
     }
 
-    fn launch(&self, store: &Arc<Store>, key: &str) -> Result<Value> {
+    pub fn activity(&self, key: &str) -> Option<Value> {
+        self.0.lock().unwrap().activity.get(key).cloned()
+    }
+
+    fn launch(&self, store: &Arc<Store>, key: &str, model: Option<String>) -> Result<Value> {
         let mut state = self.0.lock().unwrap();
         ensure!(!state.shutdown, "Service shutting down");
         ensure!(
@@ -203,7 +331,13 @@ impl Hosts {
         let task = store.get(key)?;
         available(&task)?;
         let marker = id();
-        let mut child = Command::new("node")
+        let sessions = store.root(&task).join("pi");
+        fs::create_dir_all(&sessions)?;
+        let mut command = Command::new("node");
+        if let Some(model) = &model {
+            command.env("DESIGN_PI_MODEL", model);
+        }
+        let mut child = command
             .arg("--experimental-strip-types")
             .arg(crate::worker("adapters/hosts/pi-rpc.ts"))
             .args(["workspace", key])
@@ -211,6 +345,7 @@ impl Hosts {
             .env("DESIGN_HOME", &store.home)
             .env("DESIGN_BIN", std::env::current_exe()?)
             .env("DESIGN_PI_MARKER", &marker)
+            .env("DESIGN_PI_SESSION_DIR", &sessions)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0)
@@ -226,6 +361,11 @@ impl Hosts {
             },
         );
         state.errors.remove(key);
+        state.activity.insert(
+            key.to_owned(),
+            json!({"state":"starting","since":millis(),"turns":0,"tokens":0,"cost":0,"steps":[],
+                "requestedModel": model}),
+        );
         drop(state);
 
         // Release the lock before waiting. The extension calls host.attach,
@@ -270,6 +410,12 @@ impl Hosts {
             .sessions
             .remove(key)
             .context("No workspace Pi session is running")?;
+        if let Some(activity) = state.activity.get_mut(key) {
+            activity["state"] = json!("stopped");
+            activity["detail"] = json!(error);
+            activity["since"] = json!(millis());
+            activity["preview"] = Value::Null;
+        }
         if let Some(message) = error {
             state.errors.insert(key.to_owned(), message);
         }
@@ -325,6 +471,12 @@ impl Hosts {
             }
             let mut state = self.0.lock().unwrap();
             ensure!(!state.shutdown, "Service shutting down");
+            if let Some(activity) = reply.get("activity") {
+                if state.sessions.get(key).is_some_and(|s| s.marker == marker) {
+                    state.activity.insert(key.to_owned(), activity.clone());
+                }
+                continue;
+            }
             let session = state
                 .sessions
                 .get_mut(key)

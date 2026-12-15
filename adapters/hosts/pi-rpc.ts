@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { realpathSync } from "node:fs";
-import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { call } from "./inbox.ts";
+import { Activity } from "./pi-activity.ts";
 import type { Task } from "./inbox.ts";
 
 type PairedTask = Task & { events: Array<{ status: string }>; hasAssignedWork?: boolean };
@@ -23,6 +24,29 @@ async function selectedTask(taskId: string, watch: boolean) {
   }
 }
 
+// Pi's stream is JSONL split only on LF. readline would also split on U+2028
+// and U+2029, which are valid inside JSON strings such as model output.
+function records(stream: NodeJS.ReadableStream, line: (text: string) => void) {
+  const decoder = new StringDecoder("utf8");
+  let buffer = "";
+  stream.on("data", (chunk: Buffer) => {
+    buffer += decoder.write(chunk);
+    for (let end = buffer.indexOf("\n"); end !== -1; end = buffer.indexOf("\n")) {
+      const row = buffer.slice(0, end).replace(/\r$/, "");
+      buffer = buffer.slice(end + 1);
+      if (row) line(row);
+    }
+  });
+}
+
+// A model is passed straight to Pi's --model. Accept a provider/id pattern
+// with an optional thinking suffix, never another flag.
+function modelArgument(value: string | undefined) {
+  if (!value) return [];
+  if (!/^[A-Za-z0-9~][A-Za-z0-9._~:/@+-]{0,199}$/.test(value)) throw new Error("Invalid Pi model");
+  return ["--model", value];
+}
+
 // Use the same extension in the managed process and a user's Pi terminal.
 // This keeps identity checks and delivery local to the active session branch.
 async function supervise(args: string[]) {
@@ -37,9 +61,13 @@ async function supervise(args: string[]) {
   }
   const task = resume ? await selectedTask(value, action === "watch") : undefined;
   const extension = fileURLToPath(new URL("./pi.ts", import.meta.url));
+  // A workspace session keeps its transcript in the task's private folder,
+  // apart from the sessions Pi lists for this checkout.
+  const sessions = workspace ? process.env.DESIGN_PI_SESSION_DIR : undefined;
   const child = spawn("pi", [
     "--mode", "rpc", "--extension", extension,
-    ...(workspace ? ["--no-session"] : []),
+    ...(workspace ? sessions ? ["--session-dir", sessions] : ["--no-session"] : []),
+    ...(workspace ? modelArgument(process.env.DESIGN_PI_MODEL) : []),
     ...(task ? ["--session", task.sessionId] : []),
   ], {
     cwd: task?.checkout ?? process.cwd(),
@@ -59,7 +87,6 @@ async function supervise(args: string[]) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   child.stdin.on("error", stop);
-  const rows = createInterface({ input: child.stdout, crlfDelay: Infinity });
   let fault: string | undefined;
   let connected = false;
   let sessionId: string;
@@ -70,10 +97,27 @@ async function supervise(args: string[]) {
   function request(type: string, extra?: object) {
     child.stdin.write(JSON.stringify({ type, id: type, ...extra }) + "\n");
   }
-  rows.on("line", line => {
+  // The service shows what a workspace Pi is doing. Publish at most a few
+  // snapshots per second; deltas only change the latest preview text.
+  const activity = new Activity();
+  let published = 0;
+  let pending: NodeJS.Timeout | undefined;
+  function publish() {
+    if (!workspace || stopping) return;
+    clearTimeout(pending);
+    pending = undefined;
+    published = Date.now();
+    console.log(JSON.stringify({ activity: activity.snapshot() }));
+  }
+  function changed() {
+    if (!workspace || pending) return;
+    pending = setTimeout(publish, Math.max(0, 400 - (Date.now() - published)));
+  }
+  records(child.stdout, line => {
     if (stopping) return;
     try {
       const row = JSON.parse(line);
+      if (activity.event(row)) changed();
       if (workspace && row.type === "extension_error") throw new Error(row.error || "Pi extension failed");
       if (workspace && row.type === "message_end" && row.message?.role === "assistant" &&
         row.message.stopReason === "error") throw new Error(row.message.errorMessage || "Pi could not complete its turn");
@@ -99,6 +143,7 @@ async function supervise(args: string[]) {
           throw new Error("Pi opened a different session");
         }
         sessionId = row.data.sessionId;
+        activity.state(row.data);
         request("get_commands");
       } else if (row.id === "get_commands") {
         const name = workspace ? "design-attach" : task ? "design-connect" : "design-bind";
@@ -111,7 +156,10 @@ async function supervise(args: string[]) {
       } else if (row.id === "prompt") {
         if (row.data.disposition !== "handled" || !connected) throw new Error("Pi did not confirm the requested design binding");
         clearTimeout(timer);
-        if (workspace) console.log(JSON.stringify({ sessionId }));
+        if (workspace) {
+          console.log(JSON.stringify({ sessionId }));
+          publish();
+        }
       }
     } catch (error) {
       fault = error instanceof Error ? error.message : "Invalid Pi response";
@@ -125,7 +173,7 @@ async function supervise(args: string[]) {
     if (!stopping && (workspace || !connected || status !== 0)) throw new Error("Pi RPC stopped unexpectedly");
   } finally {
     clearTimeout(timer);
-    rows.close();
+    clearTimeout(pending);
     if (workspace) process.stdin.destroy();
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
