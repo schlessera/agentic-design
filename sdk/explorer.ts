@@ -91,6 +91,21 @@ export function selectedPreview(
   return {url:url.href}
 }
 
+// Load a preview in the comparison theme. Switching after load paints the
+// URL's own theme first, then re-renders the story in the requested one.
+export function themedUrl(src: string, theme?: Theme, dark = matchMedia('(prefers-color-scheme: dark)').matches) {
+  if (!theme) return src
+  const url = new URL(src)
+  if (url.searchParams.has('designTheme')) return src
+  if (url.pathname.endsWith('/iframe.html')) {
+    const globals = (url.searchParams.get('globals') ?? '').split(';').filter(v => v && !v.startsWith('theme:'))
+    globals.push('theme:' + (theme === 'system' ? dark ? 'dark' : 'light' : theme))
+    url.searchParams.set('globals', globals.join(';'))
+  }
+  url.searchParams.set('designTheme', theme)
+  return url.href
+}
+
 export function connectPreview(frame: HTMLIFrameElement, handlers: PreviewHandlers = {}) {
   const { origin } = new URL(frame.src, location.href)
   if (origin === location.origin || !/^https?:/.test(origin)) throw new Error('Expected an isolated preview origin')

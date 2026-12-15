@@ -119,6 +119,8 @@ test("Workspace Pi requires human start, owns its lease, releases pending work o
     "project.create", { trusted: true, starter: "static", brief: "Try a narrower layout", policy: "verified" });
   await sdk.decide(taskId, "agent");
   const launch = () => sdk.call("host.launchPi", { taskId, confirm: true });
+  assert.deepEqual(await sdk.call("host.piModels", { taskId }), { models: ["fixture/default", "fixture/chosen"] });
+  await assert.rejects(p.call("host.piModels", { taskId }), /workspace/);
   await assert.rejects(p.call("host.launchPi", { taskId, confirm: true }), /workspace/);
   await assert.rejects(sdk.call("host.launchPi", { taskId }), /Confirm/);
   assert.equal(existsSync(p.file("launch")), false);
@@ -138,6 +140,18 @@ test("Workspace Pi requires human start, owns its lease, releases pending work o
   const message = JSON.parse(messages[0])[0].text;
   assert.ok(message.includes(events[0].id) && message.includes("Try a narrower layout"));
   const claimId = message.match(/"claimId":"([a-f0-9]+)"/)[1];
+  // Studio sees what Pi is doing, with which model, but never the claim.
+  const activity = async () => (await sdk.call<{ piActivity?: any }>("task.get", { taskId })).piActivity;
+  await until(async () => (await activity())?.state === "idle");
+  const piActivity = await activity();
+  assert.partialDeepStrictEqual(piActivity, {
+    model: { provider: "fixture", id: "default" }, turns: 1, tokens: 1200, cost: 0.01,
+    transcript: join(p.env.DESIGN_HOME, "tasks", taskId, "pi", `${first.sessionId}.jsonl`),
+  });
+  assert.deepEqual(piActivity.steps.map((s: { kind: string }) => s.kind), ["request", "tool", "reply", "idle"]);
+  assert.partialDeepStrictEqual(piActivity.steps[1], { ok: true, ms: 42 });
+  assert.match(piActivity.steps[1].text, /^\$ design call round\.reserve/);
+  assert.doesNotMatch(JSON.stringify(piActivity), new RegExp(claimId));
   const reservation = { taskId, claimId, eventId: events[0].id };
   const draft = await p.call("round.reserve", reservation);
   const stopped = await sdk.call("host.stopPi", { taskId, confirm: true });
@@ -146,9 +160,13 @@ test("Workspace Pi requires human start, owns its lease, releases pending work o
   await assert.rejects(p.call("round.reserve", reservation), /expired host claim/i);
   assert.equal((await sdk.get(taskId)).events[0].status, "saved");
   assert.equal((await p.call("round.reserve", { taskId, eventId: events[0].id })).id, draft.id);
-  await launch();
+  // The last summary stays readable after Pi stops.
+  assert.equal((await activity()).state, "stopped");
+  await assert.rejects(sdk.call("host.launchPi", { taskId, confirm: true, model: "--api-key=x" }), /Invalid Pi model/);
+  await sdk.call("host.launchPi", { taskId, confirm: true, model: "fixture/chosen:high" });
   const second = JSON.parse(readFileSync(p.file("launch"), "utf8"));
   assert.notEqual(first.sessionId, second.sessionId);
+  assert.equal(second.model, "fixture/chosen:high");
   p.stop();
   assert.throws(() => process.kill(second.pid, 0), { code: "ESRCH" });
   await assert.rejects(promisify(execFile)(p.env.DESIGN_BIN, ["call", "service.status", "{}"], {

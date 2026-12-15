@@ -25,7 +25,7 @@ const operations = new Set([
   'updates.status','updates.start',
   'workspace.info','task.list','task.get','task.bind','task.changes','task.refresh','task.candidates','task.resume',
   'project.defaults','project.discover','project.create','project.adapt','project.counterpart',
-  'host.status','host.launchPi','host.stopPi','feedback.submit','comparison.set','direction.lock','direction.unlock',
+  'host.status','host.piModels','host.launchPi','host.stopPi','feedback.submit','comparison.set','direction.lock','direction.unlock',
   'decision.set','state.inventory','state.review','observation.record','evidence.read','policy.get',
   'reference.add','reference.list','reference.read','reference.use','reference.save','reference.library','reference.import',
   'patch.prepare','patch.inspect','patch.verify','patch.apply','patch.undo','artifact.export',
