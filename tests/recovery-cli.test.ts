@@ -30,7 +30,7 @@ test('Q95 · CLI offers require a choice and confirmation on the saved task', as
   assert.ok(cli(['offer', codex, taskId]).includes(`design resume ${taskId}`))
   const options: AgentCandidate[] = await p.call('task.candidates', { taskId })
   const menu = resume('\n')
-  assert.match(menu, /1\. Codex in T3 Code · session active-codex · persistent · Offered to help/)
+  assert.match(menu, /1\. T3 Code · session active-codex · persistent · Offered to help/)
   assert.match(menu, /2\. Pi · session second-pi · persistent · Already connected/)
   assert.match(menu, /No agent was selected/)
   for (const option of options) assert.ok(!menu.includes(option.id))
@@ -41,7 +41,7 @@ test('Q95 · CLI offers require a choice and confirmation on the saved task', as
     assert.throws(() => resume(bad + '\nyes\n'), /Invalid choice/)
   }
   const declined = resume('1\nno\n')
-  assert.ok(declined.includes(`for task ${taskId} to Codex in T3 Code · session active-codex`))
+  assert.ok(declined.includes(`for task ${taskId} to T3 Code · session active-codex`))
   assert.match(declined, /preview and review.*reviewer makes the next decision/)
   assert.match(declined, /saved task is unchanged/)
   assert.match(resume('1\n'), /saved task is unchanged/)

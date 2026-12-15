@@ -161,7 +161,7 @@ The wizard inspects your framework and component explorer without running projec
 
 | Agent / Host | How to connect | Guide |
 | :--- | :--- | :--- |
-| **Codex in T3 Code** | Open a writable Codex conversation in the checkout and run `design connect t3`. Feedback queues automatically and waits during unrelated turns. | [T3 Code setup](adapters/hosts/README.md#codex-in-t3-code) |
+| **Codex or Claude in T3 Code** | Open a writable Codex or Claude conversation in the checkout and run `design connect t3`. Feedback queues automatically and waits during unrelated turns. | [T3 Code setup](adapters/hosts/README.md#codex-or-claude-in-t3-code) |
 | **Pi** | Run `design connect pi` in the checkout, or start a temporary Pi session straight from Studio after confirmation. | [Pi setup](adapters/hosts/README.md#pi-terminal) |
 | **Claude Code, Codex, and other agents** | `design init` installs project skills directly; run `design connect mcp` if you also want stdio MCP registration. Unclaimed requests stay safely in the task inbox. | [Onboarding & MCP](packaging/README.md#agent-onboarding) |
 
@@ -197,7 +197,7 @@ Open the private one-use link printed in your terminal to open a local checkout,
 | :--- | :--- |
 | [Private central Studio and workers](packaging/server.md) | Private server over HTTPS or Tailscale, paired clients, tablet previews, outbound worker checkouts, server Docker builds, and rolling updates |
 | [Installation and packaging](packaging/README.md) | npm setup, `design init` onboarding options, standalone archives, Docker previews, SDK/embedding, and building from source |
-| [Connecting an agent](adapters/hosts/README.md) | Guided setup for Codex in T3 Code, Pi terminal, managed Pi sessions, and task handoff |
+| [Connecting an agent](adapters/hosts/README.md) | Guided setup for Codex or Claude in T3 Code, Pi terminal, managed Pi sessions, and task handoff |
 | [Automation and budgets](docs/automation.md) | Mandatory visual checks, delegation policies, exploration limits, and hard spending ceilings |
 | [Product specification](docs/product-spec.md) | End-to-end workflows, acceptance checks, and scope commitments |
 | [Architecture](docs/architecture.md) | Rust service design, operation contract, host bridges, preview isolation, and CI verification |

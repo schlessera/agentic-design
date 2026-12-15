@@ -38,7 +38,7 @@ async function toggle(){
     <template v-if="!task.workspacePi">
       <p>Run a connection command {{ task.worker ? 'on ' + task.worker.name : server ? 'on the server' : '' }}
         in <strong>{{task.checkout}}</strong>. For optional project skills, run <kbd>design init</kbd> first.</p>
-      <h3>Codex in T3 Code</h3>
+      <h3>Codex or Claude in T3 Code</h3>
       <code>design connect t3 --task {{localId}}</code>
       <p>Choose your conversation and keep the listener running. Feedback can start paid turns.</p>
       <details>

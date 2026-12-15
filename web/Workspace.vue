@@ -726,7 +726,7 @@ function edit() {
           </template>
           <template v-else>
             Restart the listener for the
-            <button type="button" @click="showSession">{{ task.transferred ? 'chosen' : 'original' }} Codex thread</button> to continue.
+            <button type="button" @click="showSession">{{ task.transferred ? 'chosen' : 'original' }} T3 thread</button> to continue.
           </template>
           <template v-if="task.worker">Manage the connection on {{ task.worker.name }}.</template>
           <template v-else>

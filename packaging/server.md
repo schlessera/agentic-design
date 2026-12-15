@@ -244,7 +244,7 @@ Switching back to `local` cancels active build transfers for that checkout immed
 Run automatic feedback listeners on the **machine that owns the checkout**, using the same profile as that machine's task so the coding conversation has direct access to the checkout and task files:
 
 ```sh
-# Codex in T3 Code (use your local or private HTTPS T3 MCP URL; plain HTTP over Tailscale IP does not satisfy OAuth)
+# Codex or Claude in T3 Code (HTTPS, loopback, or plain HTTP on a Tailscale address)
 design connect t3 --url http://127.0.0.1:3773/mcp --task TASK_ID
 
 # Pi terminal

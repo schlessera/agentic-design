@@ -176,7 +176,7 @@ impl Candidate {
     fn recipient(&self) -> String {
         let host = match self.host.as_str() {
             "pi" => "Pi",
-            "t3" => "Codex in T3 Code",
+            "t3" => "T3 Code",
             other => other,
         };
         format!(
