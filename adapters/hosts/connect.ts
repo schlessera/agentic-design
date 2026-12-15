@@ -19,6 +19,7 @@ const help = `Connect a design in the current checkout to a coding session.
   design connect t3 [--task ID | --new --trust] [--persistent]
                     [--url URL | -- PROXY ARGS...]
                     [--environment ID] [--project ID] [--thread ID] [--marker VALUE | --pair]
+  design connect t3 --callback ADDRESS
   design connect pi [--task ID | --new --trust] [--persistent]
 
 Choose a design interactively or supply --task. --new --trust authorizes
@@ -35,6 +36,9 @@ Alternatively, supply an authorized stdio proxy after --. Select a writable
 Codex or Claude conversation and approve a pairing message, paste one yourself
 or use --marker with an existing value. --pair queues the pairing message
 without asking. Ctrl+C disconnects the listener.
+Approving sign-in in a browser on another device ends on a localhost address
+that fails to load there. Run --callback with that address on the machine
+running the listener to hand it to mcp-remote.
 Pi opens a terminal with the design extension and connects the selected task.`;
 
 const checkout = realpathSync(process.cwd());
@@ -48,10 +52,11 @@ function argumentsFor(argv: string[]) {
       task: { type: "string" }, new: { type: "boolean" }, trust: { type: "boolean" },
       persistent: { type: "boolean" }, url: { type: "string" }, environment: { type: "string" },
       project: { type: "string" }, thread: { type: "string" }, marker: { type: "string" },
-      pair: { type: "boolean" },
+      pair: { type: "boolean" }, callback: { type: "string" },
     },
   });
   const proxy = sep === -1 ? [] : rest.slice(sep + 1);
+  if (values.callback && (host !== "t3" || sep !== -1 || Object.keys(values).length !== 1)) throw new Error(help);
   if (!["t3", "pi"].includes(host) || (values.new && values.task) || (values.trust && !values.new) ||
       (sep !== -1 && (!proxy[0] || values.url)) || (values.pair && values.marker) ||
       (host === "pi" && (proxy.length || values.url || values.environment || values.project || values.thread || values.marker || values.pair)) ||
@@ -282,7 +287,8 @@ async function pairThread(
 }
 
 async function t3(options: Options, task: DesignTask) {
-  console.error("Sign in through the MCP proxy. Credentials stay with the proxy. Allow reading projects and threads and queuing turns.");
+  console.error("Sign in through the MCP proxy. Credentials stay with the proxy. Allow reading projects and threads and queuing turns.\n" +
+    "Approving on another device? Copy the localhost address the browser ends on and run design connect t3 --callback 'ADDRESS' on this machine.");
   const proxy = await proxyCommand(options);
   await listenT3(task, proxy, async (tools, signal) => {
     signal.addEventListener("abort", () => input?.close(), { once: true });
@@ -326,6 +332,29 @@ async function t3(options: Options, task: DesignTask) {
   });
 }
 
+// mcp-remote waits for the sign-in redirect on loopback of the listener's
+// machine. A browser elsewhere cannot reach it, so the reviewer copies the
+// address it ended on. Its code is useless without the PKCE verifier that
+// stays with mcp-remote. Only forward it to a waiting mcp-remote.
+async function deliverCallback(address: string) {
+  const url = URL.parse(address.trim());
+  const query = url?.searchParams;
+  if (!url || url.protocol !== "http:" || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || !url.port ||
+      url.username || url.password || url.hash || !query?.get("state") || !(query.get("code") || query.get("error")) ||
+      url.pathname.startsWith("/.mcp-remote/") || url.pathname === "/wait-for-auth") {
+    throw new Error("Paste the full localhost sign-in address your browser ended on, including code and state.");
+  }
+  const base = `http://127.0.0.1:${url.port}`;
+  const waiting = await fetch(base + "/.mcp-remote/id", { signal: AbortSignal.timeout(3000) })
+    .then(response => response.ok ? response.json() : undefined, () => undefined);
+  if (waiting?.mcpRemote !== true) {
+    throw new Error(`No sign-in is waiting on this machine at port ${url.port}. Start design connect t3 here, then open its new sign-in link.`);
+  }
+  const response = await fetch(base + url.pathname + url.search, { redirect: "manual", signal: AbortSignal.timeout(10_000) });
+  if (response.status >= 400) throw new Error("mcp-remote rejected the address: " + label((await response.text()).trim()));
+  console.log("Delivered the sign-in address. The listener finishes sign-in; check its output.");
+}
+
 async function pi(options: Options, task: DesignTask) {
   input?.close();
   const extension = fileURLToPath(new URL(import.meta.url.endsWith(".js") ? "./pi.js" : "./pi.ts", import.meta.url));
@@ -354,6 +383,7 @@ async function main([host, ...args]: string[]) {
     return;
   }
   const options = argumentsFor([host, ...args]);
+  if (options.callback) return deliverCallback(options.callback);
   console.error("Connecting can deliver saved feedback and start paid model turns. Checkout · " + label(checkout));
   const task = await selectTask(options);
   if (task.host === "cli") await checkAttachment(task.id);

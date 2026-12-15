@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { existsSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -229,6 +230,32 @@ exec "${process.execPath}" "${fixture}" auto "${p.checkout}" "${message}"
   });
   guessed.child.stdin!.end();
   await assert.rejects(guessed, /Paste the MCP URL[\s\S]*No answer/);
+});
+
+test("--callback hands a pasted sign-in address only to a waiting mcp-remote on this machine", { timeout: 20_000 }, async t => {
+  const p = setup(t);
+  const seen: string[] = [];
+  const server = createServer((req, res) => {
+    seen.push(req.url!);
+    if (req.url === "/.mcp-remote/id") res.setHeader("content-type", "application/json").end('{"mcpRemote":true}');
+    else res.end("Authorization successful!");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const port = (server.address() as { port: number }).port;
+  const run = (...args: string[]) => exec(binary, ["connect", "t3", ...args], { cwd: p.checkout, env: p.env, timeout: 8000 });
+  const address = `http://localhost:${port}/oauth/callback?code=abc&state=xyz&iss=https%3A%2F%2Fbox.example.ts.net`;
+  assert.match((await run("--callback", address)).stdout, /Delivered the sign-in address/);
+  assert.deepEqual(seen, ["/.mcp-remote/id", "/oauth/callback?code=abc&state=xyz&iss=https%3A%2F%2Fbox.example.ts.net"]);
+  for (const bad of [address.replace("localhost", "100.105.104.36"), address.replace("&state=xyz", ""),
+    `http://localhost:${port}/wait-for-auth?code=abc&state=xyz`]) {
+    await assert.rejects(run("--callback", bad), /full localhost sign-in address/);
+  }
+  await assert.rejects(run("--callback", address, "--task", "x"), /design connect t3 --callback ADDRESS/);
+  server.close();
+  await assert.rejects(run("--callback", address), /No sign-in is waiting on this machine/);
+  assert.equal(seen.length, 2);
 });
 
 test("connect creates a trusted design only after explicit consent, and cancellation leaves no binding", { timeout: 20_000 }, async t => {
