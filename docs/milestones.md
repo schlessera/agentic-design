@@ -1,10 +1,14 @@
 # Agentic Design · Implementation milestones
 
-**First-release validation plan · 15 December 2026** · [Product scope](product-spec.md#scope) · [Engineering choices](architecture.md#engineering-choices-for-planning) · [Evidence and risks](architecture.md#evidence-and-unresolved-risks)
+**Validation plan and release roadmap · Updated for v0.5.0** · [README](../README.md) · [Product scope](product-spec.md#scope) · [Architecture](architecture.md#engineering-choices-for-planning) · [Private central Studio](../packaging/server.md) · [Evidence and risks](architecture.md#evidence-and-unresolved-risks)
 
-**Prove that a comment on a live design reaches the right coding task and produces one corrected alternative, even after a retry.** Then expand that path to five alternatives, a locked design and a verified Brain Kit patch. The first demonstration should expose the hardest integration failure while the UI is still small.
+**Prove that a comment on a live design reaches the right coding task and produces one corrected alternative, even after a retry.** Then expand that path to five alternatives, a locked design, and a verified Brain Kit patch. The first demonstration exposes the hardest integration failure while the UI is still small.
 
-Implementation now covers MS1–MS6 and DG1. The checks below describe the release criteria. An implemented feature still needs the listed evidence before its milestone can close. The [first release](architecture.md#installation-scope) covers persistent and temporary connections on Linux, macOS and WSL2 and [remote development through an existing secure tunnel](architecture.md#remote-development). Each [acceptance check](product-spec.md) has one primary milestone below. Exercise capabilities earlier where needed and rerun affected checks after changes.
+> **Current status (`0.5.0`):** Implementation covers `MS1–MS6`, dogfooding (`DG1`), `0.2.0` guided onboarding and agent skills, and `LT1` private central Studio with idle-aware updates, outbound worker checkouts, and optional Docker preview builds on the server (`0.3.0`–`0.5.0`, see [packaging/server.md](../packaging/server.md)). The milestone sections below preserve the full acceptance criteria (`AC01–AC72`) used to validate release readiness and track the remaining roadmap items (`LT2–LT4`).
+
+<p align="center">
+  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Milestones and release roadmap: shipped foundation MS1 through MS6, DG1, and 0.3 to 0.5 Hybrid Studio (LT1), followed by upcoming roadmap items LT2 Direct model APIs, LT3 Individual embeddable tools, and LT4 Presentations and PowerPoint">
+</p>
 
 ## Sequence
 
@@ -113,7 +117,7 @@ Exercise the complete workflow with two eligible model providers and the browser
 
 | Scope | Dependency and evidence | Checks |
 | --- | --- | --- |
-| LT1 · Self-hosted collaboration | Reuse the local task and feedback model. Deliver queued comments after reconnection with execution and Git authority kept local. | AC45 |
+| LT1 · Self-hosted collaboration *(shipped in 0.3.0–0.5.0)* | Implemented via private central Studio (`design server`), paired clients/browsers, outbound hybrid worker checkouts keeping code, Chromium, agents, and patch confirmation local, and optional server Docker preview builds ([server guide](../packaging/server.md)). | AC45 |
 | LT2 · Direct model APIs | Reuse the verified delivery path. Demonstrate full coding and delivery with the same authority checks and no external coding agent. | AC50 |
 | LT3 · Individual design tools | Extract the comparison viewer, gallery or feedback panel after testing the complete embed. Verify a host can use one tool independently. | AC60 |
 | LT4 · Presentations | Define editable presentation and PowerPoint fidelity checks before scheduling this work. | D71 has no dedicated acceptance check yet. |

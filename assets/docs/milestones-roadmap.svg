@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 310" width="1120" height="310" role="img" aria-labelledby="mr-title mr-desc">
+  <title id="mr-title">Agentic Design Milestones and Release Roadmap</title>
+  <desc id="mr-desc">Shipped foundation milestones MS1 through MS6, dogfooding DG1, and private central Studio plus hybrid worker checkouts in 0.3.0 to 0.4.0, followed by upcoming later-release goals LT2 through LT4.</desc>
+  <defs>
+    <pattern id="mrDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
+    </pattern>
+    <filter id="mrShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .k { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; fill: #606979; }
+      .t { font-size: 12.8px; font-weight: 700; fill: #1d2332; }
+      .s { font-size: 11px; fill: #515c71; }
+      .chip { font-size: 9.8px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="308" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="306" rx="17" fill="url(#mrDots)"/>
+
+  <text x="30" y="32" class="f k">IMPLEMENTED FOUNDATION (0.1.0 TO 0.5.0)</text>
+
+  <!-- Top row: 6 milestone cards + LT1 -->
+  <g filter="url(#mrShadow)">
+    <rect x="28" y="46" width="144" height="104" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.4"/>
+    <rect x="182" y="46" width="144" height="104" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.4"/>
+    <rect x="336" y="46" width="144" height="104" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.4"/>
+    <rect x="490" y="46" width="144" height="104" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.4"/>
+    <rect x="644" y="46" width="144" height="104" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.4"/>
+    <rect x="798" y="46" width="144" height="104" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.4"/>
+    <rect x="952" y="46" width="140" height="104" rx="12" fill="#1d2332" stroke="#2f56d9" stroke-width="1.6"/>
+  </g>
+
+  <!-- MS1 -->
+  <rect x="40" y="58" width="54" height="18" rx="5" fill="#e4f5ee"/>
+  <text x="67" y="70.5" text-anchor="middle" class="m chip" fill="#14825b">✓ MS1</text>
+  <text x="40" y="96" class="f t">Round trip</text>
+  <text x="40" y="114" class="f s">Feedback reaches</text>
+  <text x="40" y="129" class="f s">original task once</text>
+
+  <!-- MS2 -->
+  <rect x="194" y="58" width="54" height="18" rx="5" fill="#e4f5ee"/>
+  <text x="221" y="70.5" text-anchor="middle" class="m chip" fill="#14825b">✓ MS2</text>
+  <text x="194" y="96" class="f t">Real patch</text>
+  <text x="194" y="114" class="f s">Rounds, lock, state</text>
+  <text x="194" y="129" class="f s">canvas &amp; Brain Kit</text>
+
+  <!-- MS3 -->
+  <rect x="348" y="58" width="54" height="18" rx="5" fill="#e4f5ee"/>
+  <text x="375" y="70.5" text-anchor="middle" class="m chip" fill="#14825b">✓ MS3</text>
+  <text x="348" y="96" class="f t">Automation</text>
+  <text x="348" y="114" class="f s">Budgets, CI checks,</text>
+  <text x="348" y="129" class="f s">parallel locks</text>
+
+  <!-- MS4 -->
+  <rect x="502" y="58" width="54" height="18" rx="5" fill="#e4f5ee"/>
+  <text x="529" y="70.5" text-anchor="middle" class="m chip" fill="#14825b">✓ MS4</text>
+  <text x="502" y="96" class="f t">Explorers</text>
+  <text x="502" y="114" class="f s">React/Vue, Histoire,</text>
+  <text x="502" y="129" class="f s">Storybook, embed</text>
+
+  <!-- MS5 -->
+  <rect x="656" y="58" width="54" height="18" rx="5" fill="#e4f5ee"/>
+  <text x="683" y="70.5" text-anchor="middle" class="m chip" fill="#14825b">✓ MS5</text>
+  <text x="656" y="96" class="f t">Standalone</text>
+  <text x="656" y="114" class="f s">Start from brief &amp;</text>
+  <text x="656" y="129" class="f s">adapt into repo</text>
+
+  <!-- MS6 -->
+  <rect x="810" y="58" width="54" height="18" rx="5" fill="#e4f5ee"/>
+  <text x="837" y="70.5" text-anchor="middle" class="m chip" fill="#14825b">✓ MS6</text>
+  <text x="810" y="96" class="f t">Packaging</text>
+  <text x="810" y="114" class="f s">npm, archives, DG1,</text>
+  <text x="810" y="129" class="f s">onboarding (0.2)</text>
+
+  <!-- LT1 (Shipped 0.3-0.5) -->
+  <rect x="964" y="58" width="112" height="18" rx="5" fill="#2f56d9"/>
+  <text x="1020" y="70.5" text-anchor="middle" class="m chip" fill="#ffffff">0.3–0.5 · LT1</text>
+  <text x="964" y="96" class="f" font-size="12.8" font-weight="700" fill="#ffffff">Hybrid Studio</text>
+  <text x="964" y="114" class="f" font-size="11" fill="#a8b3c7">Server, workers &amp;</text>
+  <text x="964" y="129" class="f" font-size="11" fill="#a8b3c7">Docker builds</text>
+
+  <!-- Bottom band: Later releases -->
+  <text x="30" y="182" class="f k">UPCOMING ROADMAP (LATER RELEASES)</text>
+
+  <g filter="url(#mrShadow)">
+    <rect x="28" y="196" width="342" height="90" rx="13" fill="#ffffff" stroke="#dde2ec" stroke-width="1.2"/>
+    <rect x="389" y="196" width="342" height="90" rx="13" fill="#ffffff" stroke="#dde2ec" stroke-width="1.2"/>
+    <rect x="750" y="196" width="342" height="90" rx="13" fill="#ffffff" stroke="#dde2ec" stroke-width="1.2"/>
+  </g>
+
+  <rect x="44" y="210" width="52" height="18" rx="5" fill="#edf2ff"/>
+  <text x="70" y="222.5" text-anchor="middle" class="m chip" fill="#2f56d9">LT2</text>
+  <text x="106" y="223" class="f t">Direct model APIs</text>
+  <text x="44" y="246" class="f s">Full coding and verified delivery through a</text>
+  <text x="44" y="262" class="f s">vision-capable model API without an external host.</text>
+
+  <rect x="405" y="210" width="52" height="18" rx="5" fill="#edf2ff"/>
+  <text x="431" y="222.5" text-anchor="middle" class="m chip" fill="#2f56d9">LT3</text>
+  <text x="467" y="223" class="f t">Individual embeddable tools</text>
+  <text x="405" y="246" class="f s">Mount just the comparison viewer, state gallery,</text>
+  <text x="405" y="262" class="f s">or feedback panel as standalone Web Components.</text>
+
+  <rect x="766" y="210" width="52" height="18" rx="5" fill="#edf2ff"/>
+  <text x="792" y="222.5" text-anchor="middle" class="m chip" fill="#2f56d9">LT4</text>
+  <text x="828" y="223" class="f t">Presentations &amp; PowerPoint</text>
+  <text x="766" y="246" class="f s">Slide deck authoring and editable PowerPoint</text>
+  <text x="766" y="262" class="f s">exports with dedicated fidelity checks.</text>
+</svg>

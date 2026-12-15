@@ -1,38 +1,45 @@
 # Publishing Agentic Design
 
-The [Release workflow](../.github/workflows/release.yml) runs manually. A push or tag alone publishes nothing. Keep the root npm package private. Only publish the five generated npm archives.
+Maintainer runbook for building, verifying, and publishing releases through the manual [Release workflow](../.github/workflows/release.yml).
 
-## Build and test
+> **Safety guard:** A Git push or tag alone publishes nothing. Keep the root `package.json` private and publish only the five generated npm archives.
 
-**A1** Match the version in `package.json`, `package-lock.json`, `Cargo.toml` and `Cargo.lock`. Use a prerelease version such as `0.1.0-rc.1` to target the npm `next` tag and a GitHub prerelease. Stable versions target `latest`.
+---
 
-**A2** In GitHub Actions, run **Release** with the version field blank. The workflow builds Rust natively on Linux and macOS, each on x64 and arm64. WSL2 uses Linux packages. Each platform checks its standalone installation. All four then install the same JavaScript CLI from an isolated npm registry, compare their selected binary with the archive and exercise MCP and Chromium.
+## 1. Build and verify artifacts
 
-**A3** Wait for all four verification jobs before using the `release` artifact. It contains four standalone archives, a source archive, five npm packages and two checksum files. On Linux, check both lists in the extracted artifact directory.
+1. **Bump versions in lockstep** across `package.json`, `package-lock.json`, `Cargo.toml`, and `Cargo.lock`.
+   - Prerelease versions (such as `0.4.0-rc.1`) publish to the npm `next` dist-tag and create a GitHub prerelease.
+   - Stable versions target npm `latest`.
+2. **Run a dry-run verification build.** In GitHub Actions, trigger **Release** manually with the **version field left blank**. The workflow compiles Rust natively across all four targets (Linux and macOS on `x64` and `arm64`; WSL2 uses Linux packages), checks each standalone archive, installs the shared JS CLI from an isolated npm registry, verifies the selected native binary matches the archive byte for byte, and exercises MCP and Chromium.
+3. **Check artifact checksums** after all four verification jobs finish. Download and unpack the `release` artifact (4 standalone archives, 1 source archive, 5 npm `.tgz` packages, and 2 checksum lists), then verify on Linux:
 
 ```sh
 sha256sum --check SHA256SUMS
 sha256sum --check npm-SHA256SUMS
 ```
 
-These jobs do not validate WSL2 interop, macOS signing or notarization. See the [native checks](README.md#native-macos-release-check).
+> GitHub Actions does not cover WSL2 Windows interop, macOS code signing, or notarization. Run the [native macOS and WSL2 checks](README.md#native-macos-release-check) separately when needed.
 
-## First publication
+---
 
-**A4** Confirm publish rights to the npm scope `@schlessera`. Configure a GitHub environment named `release` with a required reviewer and deployment restricted to `main` before using a nonempty version. Environment protection is a repository setting.
+## 2. One-time publication setup
 
-**A5** If the package names need an initial manual publication, start the versioned run described below and leave the environment approval pending. Download and verify the **same run's** artifact. An authorized npm maintainer can publish the four native `.tgz` files first, followed by the shared CLI. Use `npm publish ./FILE.tgz --access public --tag TAG` for each, replacing `TAG` with `next` for a prerelease or `latest` for a stable release. Each command makes that package version public immediately. Keep those exact files for any retry.
+1. **Repository environment and npm scope.** Confirm publish permissions on the `@schlessera` npm scope and create a GitHub environment named `release` with a required reviewer and deployment restricted to `main` before running any versioned release.
+2. **Initial manual bootstrap (if package names do not yet exist on npm).** Start a versioned workflow run and leave the `release` environment approval pending. Download and verify that exact run's artifact, then publish the four native `.tgz` packages first, followed by the shared CLI (`TAG` is `next` or `latest`; keep the exact tarballs for retries):
+   ```sh
+   npm publish ./FILE.tgz --access public --tag TAG
+   ```
+3. **Configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)** for all five packages below (GitHub Actions, owner `schlessera`, repo `agentic-design`, workflow `release.yml`, environment `release`, direct publishing permission; check npm's activation window). OIDC provenance removes the need for long-lived npm tokens:
+   - `@schlessera/agentic-design-linux-x64`
+   - `@schlessera/agentic-design-linux-arm64`
+   - `@schlessera/agentic-design-darwin-x64`
+   - `@schlessera/agentic-design-darwin-arm64`
+   - `@schlessera/agentic-design`
 
-**A6** Set up [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for the following five packages. Select GitHub Actions, owner `schlessera`, repository `agentic-design`, workflow filename `release.yml`, environment `release` and direct publishing permission. Bindings are per package. Check npm's activation deadline when configuring them. The workflow uses OIDC with provenance and needs no long-lived npm token.
+---
 
-- `@schlessera/agentic-design-linux-x64`
-- `@schlessera/agentic-design-linux-arm64`
-- `@schlessera/agentic-design-darwin-x64`
-- `@schlessera/agentic-design-darwin-arm64`
-- `@schlessera/agentic-design`
+## 3. Publish and recover
 
-## Publish or retry
-
-**A7** Run **Release** on `main` and enter the exact version without a leading `v`. Confirm the commit, verification results and checksums before approving the `release` environment. The job checks any existing Git tag, publishes the native packages before the CLI, then creates the GitHub release at that commit with the standalone archives, source and `SHA256SUMS`.
-
-**A8** If publication fails partway, rerun only the failed publish job with its original artifacts. npm versions are immutable. The job skips versions with matching SHA-512 integrity and stops before publishing anything else on a mismatch. Inspect any existing GitHub draft before retrying. An incorrect published version needs a new version.
+- **Publish:** Run **Release** on `main` and enter the exact version **without** a leading `v`. Verify the commit, test results, and checksums before approving the `release` environment. The workflow validates any existing tag, publishes the four native packages before the CLI, and creates the GitHub release at that commit with standalone archives, source, and `SHA256SUMS`.
+- **Recover from a partial failure:** Rerun **only** the failed publish job against its original artifacts. Because npm versions are immutable, the workflow skips packages whose published SHA-512 integrity matches and aborts on any mismatch. Inspect any draft GitHub release before retrying; an incorrect published version requires bumping to a new version number.

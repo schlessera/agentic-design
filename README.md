@@ -110,12 +110,12 @@ Agentic Design runs cleanly on one machine out of the box with `design studio`. 
   <img src="assets/readme/studio-hybrid.png" width="100%" alt="Private central Studio showing server projects alongside live shared worker checkouts from macbook-pro and linux-dev, plus task-sharing commands">
 </p>
 
-- **Build previews on the server when you choose.** Builds stay local by default. With a `--builds` invitation and [permission for a specific checkout](packaging/server.md#a8--build-worker-previews-on-the-server), the worker sends source snapshots, including uncommitted changes and drafts, to Docker on the server. Chromium, the coding agent, patch verification and delivery stay on the checkout machine.
+- **Build previews on the server when you choose.** Preview builds stay on your laptop by default. With a `--builds` invitation and [explicit permission for a specific checkout](packaging/server.md#build-worker-previews-on-the-server), the worker sends source snapshots (including uncommitted edits and drafts) to Docker on the server, while Chromium, the coding agent, patch verification, and delivery remain on the checkout machine.
 
 - **Local approval by default and idle-aware rolling updates.** Central reviewers can inspect live previews, leave feedback, lock directions, and verify patches on a shared worker task, while applying or undoing changes on disk still requires explicit confirmation on the originating machine by default (unless you opt in with `--allow-apply`). From the same Studio header, paired administrators can inspect new releases and roll out updates across connected workers one at a time while busy preview builds and agent turns finish; the server restarts last without dropping open tabs or unsent drafts:
 
 <p align="center">
-  <img src="assets/readme/studio-worker-updates.png" width="100%" alt="Shared worker patch review showing local approval command for macbook-pro alongside the Studio network update panel with v0.4.0 changelog and per-machine rollout status">
+  <img src="assets/readme/studio-worker-updates.png" width="100%" alt="Shared worker patch review showing remote preview build provenance and local approval command for macbook-pro alongside the Studio network update panel with v0.5.0 changelog and per-machine rollout status">
 </p>
 
 See the [private central workspace guide](packaging/server.md) for Tailscale Serve setup, Linux background services, worker task sharing, and access revocation.
@@ -195,7 +195,7 @@ Open the private one-use link printed in your terminal to open a local checkout,
 
 | Document | Contents |
 | :--- | :--- |
-| [Private central Studio and workers](packaging/server.md) | Private server over HTTPS or Tailscale, paired clients, tablet previews, outbound worker checkouts, and rolling updates |
+| [Private central Studio and workers](packaging/server.md) | Private server over HTTPS or Tailscale, paired clients, tablet previews, outbound worker checkouts, server Docker builds, and rolling updates |
 | [Installation and packaging](packaging/README.md) | npm setup, `design init` onboarding options, standalone archives, Docker previews, SDK/embedding, and building from source |
 | [Connecting an agent](adapters/hosts/README.md) | Guided setup for Codex in T3 Code, Pi terminal, managed Pi sessions, and task handoff |
 | [Automation and budgets](docs/automation.md) | Mandatory visual checks, delegation policies, exploration limits, and hard spending ceilings |

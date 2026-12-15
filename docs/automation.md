@@ -1,22 +1,42 @@
 # Automatic inspection and task budgets
 
-No setup is required to open a checkout. An ordinary bind reads settings and captures the working files, including uncommitted changes. It does not write settings, install a hook or stage files. Only bind a checkout you trust to run project code.
+Configure automatic visual checks, repository review mandates, delegation boundaries, exploration limits, and hard spending ceilings.
+
+Opening a checkout never requires repository configuration: an ordinary bind reads your working files (including uncommitted edits) without writing settings, installing hooks, or staging changes. Only bind checkouts you trust to run project code.
+
+> **Quickest way to configure a repo:** Run `npx @schlessera/agentic-design init` and pick `--mode auto` or `--mode required` (see [agent onboarding](../packaging/README.md#agent-onboarding)). The sections below document the underlying JSON settings and operations.
+
+[Settings and precedence](#which-checks-apply) ·
+[Inspect a routine change](#inspect-a-routine-change) ·
+[Repository setup via CLI](#optional-repository-setup) ·
+[Exploration limits](#exploration-limits) ·
+[Hard spending ceiling](#hard-spending-ceiling)
+
+<p align="center">
+  <img src="../assets/docs/automation-guardrails.svg" width="100%" alt="Automation policy precedence and budget guardrails: project mandate overrides task, project, and personal settings; default unattended exploration caps at 3 rounds, 10 alternatives, or 30 minutes; hard spending ceiling enforces reserveSpend, bounded provider dispatch, and settleSpend">
+</p>
+
+---
 
 ## Which checks apply
 
-`design call policy.get '{"taskId":"TASK_ID"}'` and the task's `automation` object expose the effective setting, source, check result, outstanding reason, limits and usage. Settings are JSON objects. The personal file is `$DESIGN_HOME/settings.json`. The project file is `.agentic-design/project.json` in the checkout.
+Inspect effective policy, active source, check status, limits, and usage at any time via `design call policy.get '{"taskId":"TASK_ID"}'` (also surfaced on the task's `automation` object).
 
-| Setting | Meaning |
-| --- | --- |
-| `autoDesign` | Boolean. A task override wins over the project, then personal settings. The default is off. |
-| `mandatory` | Project boolean. When true, activation has source `project-mandate` even if both the task and personal settings opt out. The service rechecks the project before delivery. A mandate in force when the task started stays in force for that task. |
-| `policy` | Project or task delegation setting. Either can require `verified`. The default `reported` permits a bound agent to report delegation. |
-| `execution` | Project or task build environment. When either requires `container`, project installs, preview builds and verification commands require Docker. `native` is the default. The agent and browser run on the host. |
-| `limits` | Per-field overrides, from personal to project to task. Values are nonnegative integers. The service records the result at bind time. |
+Settings are plain JSON objects stored in two optional files:
+- **Personal defaults:** `$DESIGN_HOME/settings.json`
+- **Repository settings:** `.agentic-design/project.json`
 
-A check never delegates a decision or grants execution, checkout writes or publication. Under `verified`, an agent report leaves the reviewer in charge. The reviewer can confirm delegation in the paired workspace. “Let me choose” and “show me another round” reserve the next choice. Opening the canvas leaves it unchanged.
+| Setting | Behavior |
+| :--- | :--- |
+| `autoDesign` | Boolean (default `false`). Task override wins over project default, which wins over personal default. |
+| `mandatory` | Project boolean. When `true`, activation uses source `project-mandate` even if task and personal settings opt out. Rechecked before delivery; a mandate active when a task started stays active for that task. |
+| `policy` | Delegation confirmation policy: `reported` (default, accepts a bound agent's report of user delegation) or `verified` (requires direct reviewer or trusted-host confirmation per task). |
+| `execution` | Build environment: `native` (default) or `container` (requires Docker for installs, preview builds, and verification commands; Chromium and the agent remain on the host). |
+| `limits` | Nonnegative integer overrides merged per field from personal to project to task (`rounds`, `alternatives`, `minutes`, `ceilingCents`). Recorded at bind time. |
 
-An example project file follows.
+**Key boundary:** An automatic or mandatory check never delegates a design decision and never grants execution, checkout write, or Git publish permission. Under `verified`, an agent report leaves the reviewer in charge until confirmed in Studio. Saying *"Let me choose"* or *"Show me another round"* always reserves the next choice for the reviewer; simply opening Studio leaves delegation untouched.
+
+Example `.agentic-design/project.json`:
 
 ```json
 {
@@ -26,13 +46,15 @@ An example project file follows.
 }
 ```
 
+---
+
 ## Inspect a routine change
 
-Check the whole task delta, including data, configuration and copy. A model catalog edit can change the picker even if no component changed. If impact is unclear, inspect the affected view.
+Evaluate the entire task diff, including data files, configuration, and copy. A model-catalog rename can break layout even if no component file changed. Whenever visual impact is uncertain, inspect the affected view.
 
-1. Bind the actual checkout and affected story after the change. Find the ready **Current** revision and its render observation with `task.get`.
-2. Run `evidence.read` with `taskId`, `revisionId` and `observationId`. Open the returned image and check the changed state.
-3. Record the decision with `policy.inspect`. Include the current `claimId` for a connected agent. Use `passed: false` for an observed failure. An unavailable build or missing evidence leaves an active check outstanding.
+1. Bind the checkout and affected story after the change, then locate the ready **Current** revision and its render observation via `task.get`.
+2. Call `evidence.read` with `taskId`, `revisionId`, and `observationId`, open the returned PNG, and inspect the actual render.
+3. Record the result with `policy.inspect` (include the active `claimId` for a connected agent; set `passed: false` if you observe a defect; missing builds or evidence leave the check outstanding):
 
 ```sh
 design call policy.inspect '{
@@ -44,57 +66,63 @@ design call policy.inspect '{
 }'
 ```
 
-Current can pass without an alternative. Include the optional `eventId` to finish a routine brief or feedback request on Current. A request for a specific number of alternatives still needs a round. A later working-file, HEAD or staging change invalidates the inspection.
+- **Current can pass without alternatives:** Include an optional `eventId` to finish a routine brief or feedback request directly on **Current** (a request explicitly asking for multiple alternatives still needs a round). Any later working-file, `HEAD`, or staging edit invalidates the inspection.
+- **When something looks broken:** Compare alternatives via `round.reserve`, inspect each render, and call `review.record` with your stopping reason and remaining uncertainty. Standard reviews of ready alternatives satisfy inspection, while an explicit failed inspection stays outstanding until a passing review replaces it. Locks, screen and state checks, patch verification, and delivery rules still apply.
 
-If the mark is obscured, compare alternatives with `round.reserve`, inspect each build and use `review.record`. Record the stopping reason and remaining uncertainty on the chosen revision. A regular review of a ready alternative also counts as inspection. An explicit failed inspection on that revision remains outstanding until it passes. Locks, screen and case checks, patch verification and delivery permissions still apply.
+---
 
 ## Optional repository setup
 
-Preview only the selections you want. Omit either `settings` or `instructions` to leave it untouched.
+You can preview and apply `.agentic-design/project.json` and `AGENTS.md` workflow instructions programmatically without touching anything until you confirm. Omit `settings` or `instructions` to leave that file untouched:
 
 ```sh
+# 1. Preview exact diff, target files, and planId (declining requires no action)
 design call integration.preview '{
   "taskId":"TASK_ID",
   "settings":{"autoDesign":true,"limits":{"rounds":2}},
   "instructions":true
 }'
-```
 
-The response includes the destination, exact `diff`, selected `files`, `planId` and an empty `hostChanges` list. Declining requires no action. To review and apply the selections in a terminal, run the following command and type `yes` only if you approve the displayed diff.
-
-```sh
+# 2. Review the diff in your terminal and type `yes` to apply
 design integrate TASK_ID '{"settings":{"autoDesign":true,"limits":{"rounds":2}},"instructions":true}'
 ```
 
-The paired reviewer can use `integration.apply` with the same selections, the reviewed `planId` and `confirm: true`. The dedicated CLI confirmation uses `integration.authorizeApply`. A generic agent call cannot confirm the setup. Changed selections, checkout contents or staging require a fresh preview.
+- **Confirmation rules:** A paired Studio reviewer can confirm with `integration.apply` (passing the same selections, `planId`, and `confirm: true`), while the CLI uses `integration.authorizeApply`. Generic agent calls cannot confirm repository setup. Any change to selections, checkout files, or staging requires a fresh preview.
+- **Safe merging and recovery:** Setup merges selected JSON fields and appends a marked workflow block to `AGENTS.md`, preserving unrelated instructions and your Git index (repeating unchanged setup yields an empty diff). If a write is interrupted, compare each target against `$DESIGN_HOME/tasks/TASK_ID/integration-PLAN_ID.json` before previewing again (external editors do not honor the service's checkout lock).
+- **Enforcement honesty:** `integration.status` reports what is on disk and returns `hookAvailable: false`. Instructions guide cooperating agents to run visual checks, but cannot force an external shell or Git client to run them or verify that a model genuinely understood an image.
 
-Setup merges the selected project settings and appends a marked workflow to `AGENTS.md`. It preserves unrelated instructions and the index. Repeating unchanged setup yields an empty diff. If a write is interrupted, check each target against the saved before and after text in `$DESIGN_HOME/tasks/TASK_ID/integration-PLAN_ID.json` before requesting a fresh preview. Each file is replaced separately. External editors do not honor the service's checkout lock.
-
-`integration.status` reports the settings on disk and whether the supplied instructions are present. `hookAvailable` is false. The instructions ask a cooperating agent to run the check for visible changes. This setup cannot force a host to invoke it, prevent independent shell or Git operations, or verify that an agent actually understood an image.
+---
 
 ## Exploration limits
 
-Unattended work defaults to **3 rounds, 10 alternatives total or 30 minutes**, whichever comes first. The timer starts at the first round and counts wall time, including disconnects. The service reserves all alternatives for a new round together. It rejects a request that does not fit. Retrying the same event reuses its slots. Reviewer-directed rounds count toward usage, but the limit stops only unattended exploration. Current, state refinements and verification do not consume exploration slots.
+Unattended exploration defaults to **3 rounds, 10 alternatives total, or 30 minutes**, whichever limit hits first.
 
-`usage`, `remaining` and `stopReason` explain the budget. A limit stops new exploration. It cannot interrupt work already running in an external agent. Required checks that could not run remain outstanding.
+- The timer starts on the first round and measures wall-clock time, including disconnects.
+- All alternatives in a round are reserved together; a request that exceeds remaining capacity is rejected cleanly, while retrying the same event reuses its existing slots.
+- Reviewer-directed rounds count toward cumulative usage, while limits stop **only** unattended exploration. **Current**, state-canvas refinements, and verification do not consume exploration slots.
+- Check `usage`, `remaining`, and `stopReason` on the task for live budget state. Reaching a limit prevents new exploration rounds (it cannot kill work already running inside an external agent, and any required checks that could not run stay outstanding).
+
+---
 
 ## Hard spending ceiling
 
-Use integer US cents. With no ceiling, `policy.reportSpend` can replace the task's cumulative `spend` report. Its `kind` is `measured`, `estimated` or `unavailable`. Missing charges are unknown. Session totals that include unrelated work are unsuitable.
+Express ceilings and spend in **integer US cents**. Without a ceiling, `policy.reportSpend` can update the task's cumulative `spend` record with `kind` set to `measured`, `estimated`, or `unavailable` (missing charges are treated as unknown; session totals mixing unrelated work are unsuitable).
 
-With a ceiling, supply measured prior charges and the maximum still in flight at bind time. This example leaves **400 cents** available.
+When binding a task with a hard ceiling, supply measured prior charges and the maximum amount still in flight. This example leaves **400 cents** available:
 
 ```json
 {
   "limits": { "ceilingCents": 1000 },
   "spend": {
-    "kind": "measured", "provider": "subscription",
-    "spentCents": 400, "inFlightCents": 200
+    "kind": "measured",
+    "provider": "subscription",
+    "spentCents": 400,
+    "inFlightCents": 200
   }
 }
 ```
 
-Only personal settings can preapprove a provider. Set `hardCap` only for an adapter that can enforce the request maximum independently. No credentials belong in these files.
+Preapprove eligible providers only in your **personal** `$DESIGN_HOME/settings.json` (never put credentials in settings files), setting `hardCap: true` only for adapters that can independently enforce a per-request cap:
 
 ```json
 {
@@ -105,10 +133,12 @@ Only personal settings can preapprove a provider. Set `hardCap` only for an adap
 }
 ```
 
-For a capped task the service selects the requested provider if eligible, otherwise the first preapproved provider with a hard cap. Unknown prior or outstanding charges, estimates, no eligible provider or an exhausted allowance block new paid work. A capped task cannot replace its ledger with `policy.reportSpend`.
+### Reserve, dispatch, settle protocol
 
-1. Before paid work, the adapter calls `policy.reserveSpend` with `taskId`, a unique `requestId` and `maxCents`. Use the live `claimId` for a bound host.
-2. Dispatch only on `dispatch: true`, using the returned provider and an independently enforced cap no larger than `maxCents`. A retry returns `dispatch: false`. Reconcile a lost acknowledgment with the provider before settling.
-3. Report the measured charge with `policy.settleSpend` using the same task and request IDs and `actualCents`. A confirmed cancellation can settle at zero. Pending reservations and the starting in-flight amount stay counted. Repeating an identical settlement is safe. If a provider exceeds its cap, the ledger records the actual amount and blocks further paid work.
+For a capped task, the service chooses the requested provider if it is eligible, or otherwise falls back to the first preapproved provider with `hardCap: true`. Unknown prior or in-flight charges, estimates, no eligible provider, or an exhausted allowance pause new paid work automatically, and a capped task cannot overwrite its ledger via `policy.reportSpend`.
 
-The service enforces reservations and selects the provider. It does not issue model requests, measure external billing or validate an adapter's claim to support caps. The built-in Pi and T3 inboxes cannot enforce dollar limits. Automatic delivery to either pauses on every capped task, even if a separate capped adapter is eligible. A reservation is useful only with an adapter implementing this protocol. Local inspection and deterministic checks remain available.
+1. **Reserve (`policy.reserveSpend`):** Before paid work, the adapter supplies `taskId`, a unique `requestId`, `maxCents`, and the live `claimId` (for bound hosts).
+2. **Dispatch:** Proceed only when the service returns `dispatch: true`, using the returned provider with an independently enforced request cap no larger than `maxCents`. Retries return `dispatch: false`; reconcile lost acknowledgments with the provider before settling.
+3. **Settle (`policy.settleSpend`):** Report the measured `actualCents` using the same `taskId` and `requestId` (a confirmed cancellation can settle at `0`). Pending reservations and initial `inFlightCents` remain counted, identical settlements are idempotent, and any charge exceeding its cap is recorded while blocking further paid work.
+
+> **Important limitation:** The service enforces the reservation ledger and selects the provider, but does not issue model API calls, measure external billing, or verify an adapter's `hardCap` claim. Because the built-in **Pi** and **T3 Code** host bridges cannot enforce dollar caps, automatic delivery to both pauses on every capped task (even when another capped adapter is configured). Local inspection and deterministic checks remain available.

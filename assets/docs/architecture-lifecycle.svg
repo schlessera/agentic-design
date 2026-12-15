@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 326" width="1120" height="326" role="img" aria-labelledby="al-title al-desc">
+  <title id="al-title">Revision Isolation, Preview, Review, and Delivery Pipeline</title>
+  <desc id="al-desc">Four engineering stages in Agentic Design: S1-S4 source isolation, E1-E4 native separate-origin previews, L1-L6 visual review and lock state machine, and AP1-AP5 guarded patch delivery plus CI1-CI3 unsigned CI verification.</desc>
+  <defs>
+    <pattern id="alDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
+    </pattern>
+    <filter id="alShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <marker id="alArrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="alArrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#14825b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .k { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; fill: #606979; }
+      .t { font-size: 14px; font-weight: 700; fill: #1d2332; }
+      .s { font-size: 11.6px; fill: #515c71; }
+      .chip { font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="324" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="322" rx="17" fill="url(#alDots)"/>
+
+  <text x="30" y="32" class="f k">REVISION DATAFLOW · FROM DIRTY WORKING TREE TO VERIFIED MERGE</text>
+
+  <!-- Stage 1: Source Isolation -->
+  <g filter="url(#alShadow)">
+    <rect x="28" y="48" width="242" height="202" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="44" y="64" width="112" height="20" rx="5" fill="#edf2ff"/>
+  <text x="100" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">A5 · S1 TO S4</text>
+  <text x="44" y="106" class="f t">Source Isolation</text>
+  <text x="44" y="128" class="f s">• Observe HEAD, index, and</text>
+  <text x="52" y="144" class="f s">uncommitted files on disk</text>
+  <text x="44" y="164" class="f s">• Copy-on-write slot per</text>
+  <text x="52" y="180" class="f s">alternative; zero stashing</text>
+  <text x="44" y="200" class="f s">• Refresh rebuilds against</text>
+  <text x="52" y="216" class="f s">one snapshot (Awaiting review)</text>
+
+  <line x1="274" y1="149" x2="296" y2="149" stroke="#2f56d9" stroke-width="2" marker-end="url(#alArrB)"/>
+
+  <!-- Stage 2: Native Previews -->
+  <g filter="url(#alShadow)">
+    <rect x="300" y="48" width="242" height="202" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="316" y="64" width="112" height="20" rx="5" fill="#edf2ff"/>
+  <text x="372" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">A6 · E1 TO E4</text>
+  <text x="316" y="106" class="f t">Native Previews</text>
+  <text x="316" y="128" class="f s">• Storybook, Histoire, App, or</text>
+  <text x="324" y="144" class="f s">temporary Storybook</text>
+  <text x="316" y="164" class="f s">• Separate browser origin per</text>
+  <text x="324" y="180" class="f s">revision; no creds in frames</text>
+  <text x="316" y="200" class="f s">• Native or Docker builds;</text>
+  <text x="324" y="216" class="f s">synced interaction controller</text>
+
+  <line x1="546" y1="149" x2="570" y2="149" stroke="#2f56d9" stroke-width="2" marker-end="url(#alArrB)"/>
+
+  <!-- Stage 3: Review & Reconciliation -->
+  <g filter="url(#alShadow)">
+    <rect x="574" y="48" width="244" height="202" rx="14" fill="#ffffff" stroke="#2f56d9" stroke-width="1.4"/>
+  </g>
+  <rect x="590" y="64" width="112" height="20" rx="5" fill="#edf2ff"/>
+  <text x="646" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">A8 · L1 TO L6</text>
+  <text x="590" y="106" class="f t">Review &amp; Locks</text>
+  <text x="590" y="128" class="f s">• Visual self-review required</text>
+  <text x="598" y="144" class="f s">before revealing new slots</text>
+  <text x="590" y="164" class="f s">• Part locks stay open; full</text>
+  <text x="598" y="180" class="f s">lock opens State Canvas</text>
+  <text x="590" y="200" class="f s">• Parallel tasks reconcile to</text>
+  <text x="598" y="216" class="f s">one delivering task (D94)</text>
+
+  <line x1="822" y1="149" x2="846" y2="149" stroke="#14825b" stroke-width="2" marker-end="url(#alArrG)"/>
+
+  <!-- Stage 4: Verified Delivery & CI -->
+  <g filter="url(#alShadow)">
+    <rect x="850" y="48" width="242" height="202" rx="14" fill="#ffffff" stroke="#14825b" stroke-width="1.6"/>
+  </g>
+  <rect x="866" y="64" width="134" height="20" rx="5" fill="#e4f5ee"/>
+  <text x="933" y="78" text-anchor="middle" class="m chip" fill="#14825b">A9 · AP1–5 &amp; CI</text>
+  <text x="866" y="106" class="f t">Verified Delivery</text>
+  <text x="866" y="128" class="f s">• Replay patch on isolated copy</text>
+  <text x="874" y="144" class="f s">and run project checks</text>
+  <text x="866" y="164" class="f s">• Guarded atomic file writes</text>
+  <text x="874" y="180" class="f s">with before-image recovery</text>
+  <text x="866" y="200" class="f s">• Headless <tspan class="m" fill="#1d2332">design ci</tspan> verifies</text>
+  <text x="874" y="216" class="f s">unsigned records on merge</text>
+
+  <!-- Footer durability note -->
+  <rect x="28" y="266" width="1064" height="42" rx="10" fill="#1d2332"/>
+  <text x="48" y="291" class="f" font-size="12" fill="#eef2ff"><tspan font-weight="700" fill="#a7f3d0">A4 Durable State:</tspan> SQLite (WAL) commits decisions, receipts, and inbox notifications together; large blobs store by SHA-256 on disk.</text>
+</svg>

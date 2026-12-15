@@ -1,12 +1,16 @@
-# Agentic Design · Proposed architecture
+# Agentic Design architecture
 
-**For review · 15 December 2026** · [Product scope](product-spec.md#scope) · [Decision record](research/README.md#what-you-chose) · [Brain Kit evidence](research/11-brain-kit.md#observed-in-a-disposable-public-snapshot)
+**Reference architecture · Updated for v0.5.0** · [README](../README.md) · [Product specification](product-spec.md#scope) · [Private central Studio](../packaging/server.md) · [Decision record](research/README.md#what-you-chose) · [Brain Kit evidence](research/11-brain-kit.md#observed-in-a-disposable-public-snapshot)
 
-**Run one local service that a coding agent, the CLI and the canvas can all operate.** The agent authors the design in source and reviews its renders. The service keeps track of which source the reviewer saw, runs previews and checks, and makes decisions durable. A developer can close the browser, change agents or revisit a design months later without losing what “the footer of 1d” meant.
+> **Implementation status (`0.5.0`):** The local Rust service, CLI, Vue workspace, host adapters, SDK/embed, and CI verifier described in `A1` through `A10` are implemented in releases `0.1.0` through `0.5.0`. Releases `0.3.0` through `0.5.0` extend this foundation with a private central Studio gateway, idle-aware fleet updates, outbound worker checkouts, and optional Docker preview builds on the server (documented operationally in [packaging/server.md](../packaging/server.md)). The original engineering records (`T1–T9`, `D79–D96`, and `R1–R5`) remain preserved below for design traceability.
 
-D1–D96 record the agreed product decisions. [T1–T9](#engineering-choices-for-planning) set the engineering defaults for the [milestone plan](milestones.md). A1–A10 explain how they fit together. AC references point to [proposed acceptance checks](product-spec.md). The experiments at the end establish only the behaviors they exercised.
+**Run one Rust service that your coding agent, CLI, and visual canvas all operate.** The agent authors designs in real source and reviews its renders. The service tracks exactly which snapshot the reviewer saw, isolates previews and checks, and commits decisions durably so you can close the browser, switch agents, or revisit a feature months later without losing what "the footer of 1d" meant.
 
 **Read by concern** · [Runtime](#a1--local-runtime) · [Agent operations](#a2--one-operation-contract) · [Hosts](#a3--the-return-path-to-the-agent) · [Storage](#a4--durable-design-state) · [Source](#a5--source-isolation) · [Previews](#a6--native-previews) · [Canvas](#a7--live-comparison) · [Decisions](#a8--review-and-reconciliation) · [Delivery](#a9--verified-delivery) · [Portability](#a10--portable-work)
+
+<p align="center">
+  <img src="../assets/readme/architecture.svg" width="100%" alt="Agentic Design system architecture: Studio UI, coding agents, and CLI/MCP/SDK connect to one Rust service backed by SQLite, disposable source copies, separate-origin native or Docker previews, confirmation-gated patch delivery, and optional private central Studio plus outbound workers">
+</p>
 
 ## Follow one picker change
 
@@ -35,22 +39,9 @@ With no baseline, B1 starts from a runnable starter and **1a** occupies the firs
 
 **Related checks** · AC32, AC33, AC35, AC39–AC40, AC55–AC57, AC66–AC69
 
-```mermaid
-flowchart TB
-    Browser["Workspace in a local or tunneled browser"] -->|Commands and reads| Core["Rust service"]
-    CLI["Rust CLI"] --> Core
-    Agent["Existing coding agent"] -->|Tool calls| MCP["stdio MCP adapter"]
-    Agent -->|Shell calls| CLI
-    MCP --> Core
-    Core -->|Pending feedback| Host["T3 Code or Pi host connection"]
-    Host -->|Bound task| Agent
-    Core --> Store["SQLite and local files"]
-    Core --> Jobs["TypeScript adapters and project processes"]
-    Jobs --> Copies["Disposable source copies"]
-    Browser -->|Isolated frames| Previews["Revision-specific preview origins"]
-    Jobs --> Previews
-    Core -->|Authorized patch only| Source["Working checkout or standalone source"]
-```
+<p align="center">
+  <img src="../assets/docs/architecture-lifecycle.svg" width="100%" alt="Revision dataflow across A5 Source Isolation (S1-S4), A6 Native Previews (E1-E4), A8 Review and Locks (L1-L6), and A9 Verified Delivery (AP1-AP5 and headless CI verification), backed by A4 SQLite WAL state">
+</p>
 
 ### Engineering choices for planning
 

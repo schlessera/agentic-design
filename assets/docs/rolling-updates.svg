@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 264" width="1120" height="264" role="img" aria-labelledby="ru-title ru-desc">
+  <title id="ru-title">Idle-Aware Coordinated Rollout Order</title>
+  <desc id="ru-desc">Four sequential steps for updating an Agentic Design network: an admin approves the release in Studio, each automatic worker waits for idle and upgrades in pairing order, and the server restarts last while keeping open Studio tabs and unsent drafts intact.</desc>
+  <defs>
+    <pattern id="ruDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
+    </pattern>
+    <filter id="ruShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <marker id="ruArrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="ruArrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#14825b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .k { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; fill: #606979; }
+      .t { font-size: 14px; font-weight: 700; fill: #1d2332; }
+      .s { font-size: 11.8px; fill: #515c71; }
+      .chip { font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="262" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="260" rx="17" fill="url(#ruDots)"/>
+
+  <text x="30" y="32" class="f k">COORDINATED ROLLING UPDATES · ONE MACHINE AT A TIME</text>
+
+  <!-- Step 1 -->
+  <g filter="url(#ruShadow)">
+    <rect x="28" y="48" width="242" height="148" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="44" y="64" width="96" height="20" rx="5" fill="#edf2ff"/>
+  <text x="92" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">01 · APPROVE</text>
+  <text x="44" y="106" class="f t">Admin starts rollout</text>
+  <text x="44" y="126" class="f s">Review release notes in Studio</text>
+  <text x="44" y="143" class="f s">(with an <tspan class="m" fill="#1d2332">--admin</tspan> invite) or</text>
+  <text x="44" y="160" class="f s">run <tspan class="m" fill="#1d2332">upgrade --yes</tspan>. Server</text>
+  <text x="44" y="177" class="f s">pins one exact npm target.</text>
+
+  <line x1="274" y1="122" x2="296" y2="122" stroke="#2f56d9" stroke-width="2" marker-end="url(#ruArrB)"/>
+
+  <!-- Step 2 -->
+  <g filter="url(#ruShadow)">
+    <rect x="300" y="48" width="242" height="148" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="316" y="64" width="104" height="20" rx="5" fill="#edf2ff"/>
+  <text x="368" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">02 · WORKER 1</text>
+  <text x="316" y="106" class="f t">Wait for idle &amp; verify</text>
+  <text x="316" y="126" class="f s">Downloads official npm pair,</text>
+  <text x="316" y="143" class="f s">checks SHA-512 integrity, and</text>
+  <text x="316" y="160" class="f s">waits for builds, previews, and</text>
+  <text x="316" y="177" class="f s">active agent work to finish.</text>
+
+  <line x1="546" y1="122" x2="570" y2="122" stroke="#2f56d9" stroke-width="2" marker-end="url(#ruArrB)"/>
+
+  <!-- Step 3 -->
+  <g filter="url(#ruShadow)">
+    <rect x="574" y="48" width="244" height="148" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="590" y="64" width="108" height="20" rx="5" fill="#edf2ff"/>
+  <text x="644" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">03 · NEXT NODE</text>
+  <text x="590" y="106" class="f t">Advance in pairing order</text>
+  <text x="590" y="126" class="f s">Worker 1 must report back on</text>
+  <text x="590" y="143" class="f s">the target before Worker 2</text>
+  <text x="590" y="160" class="f s">starts. Manual workers wait</text>
+  <text x="590" y="177" class="f s">for local <tspan class="m" fill="#1d2332">sync --yes</tspan>.</text>
+
+  <line x1="822" y1="122" x2="846" y2="122" stroke="#14825b" stroke-width="2" marker-end="url(#ruArrG)"/>
+
+  <!-- Step 4 -->
+  <g filter="url(#ruShadow)">
+    <rect x="850" y="48" width="242" height="148" rx="14" fill="#ffffff" stroke="#14825b" stroke-width="1.6"/>
+  </g>
+  <rect x="866" y="64" width="114" height="20" rx="5" fill="#e4f5ee"/>
+  <text x="923" y="78" text-anchor="middle" class="m chip" fill="#14825b">04 · SERVER LAST</text>
+  <text x="866" y="106" class="f t">Restart without data loss</text>
+  <text x="866" y="126" class="f s">Server drains live requests and</text>
+  <text x="866" y="143" class="f s">restarts last. Open Studio tabs</text>
+  <text x="866" y="160" class="f s">reconnect with live previews</text>
+  <text x="866" y="177" class="f s">and unsent drafts preserved.</text>
+
+  <!-- Footer safety strip -->
+  <rect x="28" y="210" width="1064" height="36" rx="10" fill="#ffffff" stroke="#dde2ec"/>
+  <circle cx="48" cy="228" r="4.5" fill="#14a171"/>
+  <text x="62" y="232" class="f s">Staged in <tspan class="m" fill="#1d2332">DESIGN_HOME/network/releases</tspan> (never overwrites global npm). Set <tspan class="m" fill="#1d2332">DESIGN_SKIP_UPGRADE=1</tspan> anytime for instant fallback.</text>
+</svg>

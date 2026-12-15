@@ -1,90 +1,127 @@
-# Connecting a coding task
+# Connecting a coding agent
 
-Use a trusted checkout. For development, build Agentic Design first. Set
-`APP` to this repository's absolute path and put `$APP/target/debug` on
-`PATH` for the coding agent and any listener. The listener also accepts
-`DESIGN_BIN` with the full path to the executable. Use the same `DESIGN_HOME`
-everywhere. The host, CLI and checkout run on the same machine. For an
-installed package, put the directory containing `design` on `PATH` and run
-`export APP="$(design runtime)"`. The source and standalone archives use
-`.ts` entry points. For npm use `.js` as shown in the installed copy of
-`$APP/adapters/hosts/README.md`.
+Connect your coding agent so canvas feedback routes directly into the right coding session, carries exact revision and region references, and survives disconnects without losing work.
 
-Binding with `--trust` or `trusted: true` authorizes project execution.
-Sending a brief or feedback can start an agent turn using the host's model
-access. The bridge has no apply or publish operation.
+[Guided connection](#guided-connection) ·
+[Codex in T3 Code](#codex-in-t3-code) ·
+[Pi terminal](#pi-terminal) ·
+[Managed Pi](#managed-pi-process) ·
+[Switch agents](#continue-a-saved-design-with-another-agent) ·
+[Receipts and leases](#receipts-and-limits)
+
+<p align="center">
+  <img src="../../assets/docs/host-connections.svg" width="100%" alt="Host connections diagram: Studio and CLI write requests to a durable task inbox with 30-second renewable leases and saved-received-acted receipts, routing to Codex in T3 Code, Pi terminal, Managed Pi RPC, or Claude Code and MCP">
+</p>
+
+> **Trust and billing note:** The host, CLI, and checkout run on the same machine under the same OS user and `DESIGN_HOME`. Binding with `--trust` (or `trusted: true`) authorizes project code execution, and delivering canvas feedback can start paid model turns using your agent's own access. The host bridge never exposes checkout apply or Git publish operations.
+
+---
 
 ## Guided connection
 
-Run one of these commands **from the checkout root**. Use the same environment,
-OS user and design profile as the coding agent. For a standalone task, use the
-directory shown by **Connect agent**. If the project has a feedback preference
-from `design init`, running `design connect` selects that host.
+Run one of these commands **from the root of your checkout** (for a standalone project, use the directory shown inside the **Connect agent** dialog in Studio):
 
 ```sh
 design connect t3
 design connect pi
+design connect mcp
 ```
 
-Select an existing design by its name and brief, or choose **Start a new
-design here**. Creating a design asks permission to run project code and
-prints a private, single-use canvas link. If the link expires, run
-`design url TASK_ID`. A saved design can have pending requests. Connecting
-may start paid turns immediately. The default lifetime is temporary. Add
-`--persistent` to the first connection to remember the selection across
-sessions. A listener still has to run to deliver feedback.
+If you ran `design init` and chose a preferred feedback host, running `design connect` with no arguments selects that host automatically.
 
-To skip task selection, pass `--task TASK_ID` or `--new --trust`. The latter
-authorizes project execution. A saved binding reconnects to its original
-session. If it is gone, use the [handoff flow](#continue-a-saved-design-with-another-agent).
+<p align="center">
+  <img src="../../assets/docs/connect-agent-dialog.png" width="90%" alt="Studio Connect a coding agent dialog showing guided commands for Codex in T3 Code, Pi, manual CLI or MCP pickup, and temporary Pi launch">
+</p>
 
-For agents that pick up work when prompted, `design connect mcp` prints
-instructions for giving existing tasks to an MCP client. Registering those
-tools alone leaves saved feedback in the inbox until the agent checks it.
+**What the guided flow does:**
+- Pick an existing design by name and brief, or choose **Start a new design here** (asks permission to run project code and prints a private 5-minute canvas link; run `design url TASK_ID` later if it expires).
+- Skip interactive selection anytime with `--task TASK_ID` or `--new --trust`.
+- Connections default to **temporary** (ending with the session). Pass `--persistent` on the first connection to remember the binding across sessions. A listener still needs to run to route feedback.
+- Existing designs may already have queued requests; connecting can start paid turns right away. If a previously bound session is gone, use [session handoff](#continue-a-saved-design-with-another-agent).
+- For agents that pick up work on demand (such as Claude Code or other MCP clients), `design connect mcp` prints stdio registration details. Saved requests remain safely in the task inbox until the agent checks them.
+
+> **Building from source or running an installed package?** Put `design` on `PATH` and run `export APP="$(design runtime)"` (or set `APP` to the repository root and put `$APP/target/debug` on `PATH`; listeners also accept `DESIGN_BIN`). Source checkouts and standalone archives use `.ts` adapter entry points, while npm installs use `.js` (as shown in `$APP/adapters/hosts/README.md`).
+
+---
+
+## Codex in T3 Code
+
+Connect a writable Codex conversation in T3 Code so canvas feedback queues cleanly onto that thread and pauses automatically while T3 has an open question or approval waiting.
+
+1. **Open the thread and run the wizard.** Open a writable Codex conversation for this checkout in T3 Code, then run `design connect t3` from the checkout root and pick the design. Copy the environment's **MCP URL** from **Settings → Sharing & access** when prompted (use HTTPS or a loopback URL, with no credentials embedded in the URL).
+2. **Sign in through `mcp-remote`.** The listener uses your installed `mcp-remote` (or offers to run `mcp-remote@0.18.3` via `npx` after your approval in an interactive terminal). Follow the proxy's sign-in prompts to allow reading projects/threads and queuing turns at the thread's permission level.
+3. **Confirm pairing.** Verify the environment, project, and thread, then resolve any open questions or approvals in T3. Type `yes` to queue a short pairing message into the thread (which can start a paid turn), press `Enter` to paste the displayed marker yourself, or type `q` to cancel.
+4. **Keep the listener open.** Wait for the connected confirmation (if T3 takes more than 15 seconds, check whether the message is already queued before pasting manually). Leave the terminal open while reviewing on the canvas; press `Ctrl+C` to disconnect.
+
+**Flags for scripted or repeatable connections:**
+- Supply `--url URL` or set `T3_MCP_URL` to skip the URL prompt, or pass your own authorized stdio proxy executable and arguments after `--`.
+- Scripted runs can pass `--environment ID`, `--project ID`, `--thread ID`, and `--marker VALUE` (the marker must already appear on its own line in the thread as `[agentic-design:VALUE]`).
+- Reconnecting reuses the saved thread and marker automatically on the same endpoint and environment.
+
+<details>
+<summary><strong>Manual T3 Code setup (low-level adapter commands)</strong></summary>
+
+<br>
+
+Uses T3 Code's [outside-agent MCP interface](https://github.com/pingdotgg/t3code/blob/25673d88e3d1f98103ba8bc3e561832bb9e1203f/docs/user/outside-agents.md). Select a writable Codex thread owning this checkout (standard provider instance ID `codex`), its environment ID, and project ID.
+
+Generate a unique task marker (`node -p 'crypto.randomUUID()'`) and put `[agentic-design:YOUR_MARKER]` on its own line near the start of a message in that thread (the marker is a task identifier, never a secret). Set `THREAD` and `MARKER` without brackets.
+
+Attach to an existing task (`TASK`):
+
+```sh
+node "$APP/adapters/hosts/t3.ts" attach "$TASK" "$ENVIRONMENT" "$PROJECT" "$THREAD" "$MARKER" temporary -- mcp-remote "$T3_MCP_URL"
+```
+
+Or bind a new task first, keep the printed one-use URL private, and start the listener with its returned `id`:
+
+```sh
+node -e 'console.log(JSON.stringify({
+  checkout: process.cwd(), trusted: true, host: "t3",
+  sessionId: process.argv[1], marker: process.argv[2], mode: "temporary"
+}))' "$THREAD" "$MARKER" | design call task.bind -
+
+node "$APP/adapters/hosts/t3.ts" "$TASK" "$ENVIRONMENT" "$PROJECT" -- mcp-remote "$T3_MCP_URL"
+```
+
+The adapter calls `t3_project_read`, `t3_thread_read`, and `t3_thread_send` with explicit queue and stable client request IDs (it fails setup rather than falling back to generic sends that could answer an unrelated pending question). Replace `temporary` with `persistent` and run under your own process supervisor for long-lived tasks. The adapter installs no background service, changes no T3 settings, and never creates or unarchives threads.
+
+</details>
+
+---
 
 ## Pi terminal
 
-`design connect pi` starts the installed `pi` with the extension for this
-launch. It attaches your selection or resumes the bound session after
-checking its branch and task marker. Keep Pi running. An empty session
-may be unavailable after closing until Pi has recorded a conversation.
+`design connect pi` launches your installed `pi` with the Agentic Design extension loaded for that session, attaching your chosen design or resuming its bound session after verifying the branch and task marker. Keep Pi open while reviewing (note that an empty session cannot be resumed after closing until Pi records at least one message).
 
-### Manual Pi setup
+### In-session slash commands and manual setup
 
-Start Pi from the checkout root with the extension.
+Start Pi manually from the checkout root with the extension loaded:
 
 ```sh
 pi -e "$APP/adapters/hosts/pi.ts"
 ```
 
-If the canvas already exists, use `/design-attach TASK_ID temporary` or
-`/design-attach TASK_ID persistent` from its checkout. For a standalone
-project the Connect agent dialog shows the source directory. The dialog
-also offers to launch a temporary Pi process for that task. It uses Pi's
-configured tools and model access after your confirmation. Stop it through
-**Manage Pi** or shut down the service. Unfinished feedback stays saved.
+| Slash command | What it does |
+| :--- | :--- |
+| `/design-attach TASK_ID temporary` (or `persistent`) | Attach an existing canvas to this Pi session. |
+| `/design-bind temporary --trust` (or `persistent`) | Create a new design task on the active branch and print its `TASK_ID`. Append `verified` after `--trust` to require direct confirmation for delegated choices (default `reported`). |
+| `/design-disconnect` | Stop the listener and pause automatic delivery on this branch (watchers cannot override this pause). |
+| `/design-connect` | Explicitly reconnect on the active branch. |
 
-To create a new design inside Pi, enter `/design-bind temporary --trust` or
-`/design-bind persistent --trust`. The command records a unique task marker on
-the active branch and prints the task ID. In another terminal run
-`design browser TASK_ID`. Submit the brief on the canvas or from the coding
-task with `design call feedback.submit '{"taskId":"TASK_ID","requestId":"brief-1","text":"Try a more compact picker"}'`.
-Use a fresh request ID for each distinct request. Append `verified` after
-`--trust` at bind time to require direct confirmation of delegated design
-choices. The default `reported` policy accepts a reported instruction.
-The same options apply to managed Pi. Both leave checkout permissions unchanged.
+After `/design-bind`, open the canvas in another terminal with `design browser TASK_ID`, or submit a brief from the CLI using a fresh `requestId`:
 
-A temporary connection ends on session shutdown. Use `/design-connect` to
-explicitly reconnect on that branch. A persistent connection reconnects
-when the same branch opens with the extension loaded. The extension flag
-applies to this launch only. A regular Pi setup can also load the extension
-through Pi's extension configuration. `/design-disconnect` stops the
-listener and pauses automatic delivery on this branch. Use `/design-connect`
-or managed `resume` to reconnect explicitly. A watcher cannot undo the pause.
+```sh
+design call feedback.submit '{"taskId":"TASK_ID","requestId":"brief-1","text":"Try a more compact picker"}'
+```
+
+You can also launch a temporary Pi session directly from the **Connect agent** dialog inside Studio after confirming model/tool access; stop it via **Manage Pi** or by shutting down the service (unfinished feedback stays saved). Passing `-e` applies to that launch only, or you can load the extension permanently through Pi's own extension config.
+
+---
 
 ## Managed Pi process
 
-From the checkout root, choose one of the following commands.
+For headless supervision or persistent auto-wake watchers, run Pi in RPC mode from the checkout root:
 
 ```sh
 node "$APP/adapters/hosts/pi-rpc.ts" bind temporary --trust
@@ -93,160 +130,54 @@ node "$APP/adapters/hosts/pi-rpc.ts" resume TASK_ID
 node "$APP/adapters/hosts/pi-rpc.ts" watch TASK_ID
 ```
 
-The supervisor runs Pi in RPC mode with the same extension. It prints the
-task ID and the command for opening the canvas. Ctrl+C ends the managed
-process. Use `resume` for an explicitly selected saved session. Use `watch`
-to arm a listener for a **persistent** task. It waits for disconnected,
-unfinished work before starting Pi. It verifies the full session ID,
-checkout and saved marker on the active branch. A missing session or a
-different branch leaves feedback pending. Pi 1.10.0 writes a session file
-only after a conversation starts, so closing an empty session can leave
-nothing to resume. Stop the watcher to disarm it.
+- **`resume TASK_ID`** explicitly resumes a saved session.
+- **`watch TASK_ID`** arms a listener for a **persistent** task, waiting for disconnected unfinished work before launching Pi after verifying the full session ID, checkout, and active branch marker (if the session is missing, empty, or on a different branch, feedback stays safely pending). Stop with `Ctrl+C`.
+- The extension injects referenced PNGs directly and sends follow-ups when a session is busy. It never answers interactive Pi UI dialogs (RPC reports pending questions on `stderr`; use the interactive Pi terminal for tasks requiring dialogs).
 
-The extension injects a user message with the referenced PNG when available.
-Busy sessions get a follow-up. This never answers a Pi UI dialog. The RPC
-supervisor reports outstanding interactive questions on stderr. Use the
-terminal route for tasks requiring interactive dialogs.
-
-## Codex in T3 Code
-
-**A1** Open a writable Codex conversation for this checkout in T3 Code. Run
-`design connect t3` and choose the design. Copy the environment's **MCP URL**
-from **Settings → Sharing & access** into the terminal prompt. Use HTTPS
-or a loopback URL. Leave credentials out of the URL.
-
-**A2** The listener uses an installed `mcp-remote`. In an interactive terminal
-without that executable, the listener can offer to run `mcp-remote@0.18.3`
-via `npx` after your approval. The proxy handles sign-in and stores its own
-credentials. Follow its instructions and grant access to read projects and
-threads and queue new turns at the chosen thread's permission level.
-
-**A3** Check the environment, select the project if prompted, then choose the
-thread. Type `yes` to queue a short pairing message there. This can start a
-paid turn. The listener checks the worktree and outstanding questions before
-sending, then waits for the message to appear in that thread. Press Enter
-instead to paste the displayed message yourself. Use `q` to cancel. Resolve
-open questions or approvals in T3 before pairing.
-
-**A4** Wait for the connection message. If T3 takes longer than 15 seconds,
-check for a queued message before posting manually. You can cancel, wait
-for it to arrive, then retry with the same design and thread. Keep the
-terminal open for canvas feedback. Ctrl+C disconnects.
-
-For a fixed endpoint, supply `--url URL` or set `T3_MCP_URL`. To use your own
-authorized stdio proxy, supply its executable and arguments after `--` instead.
-Scripted connections can specify `--environment ID`, `--project ID`,
-`--thread ID` and `--marker VALUE`. The marker must already appear on its own
-line in that thread as `[agentic-design:VALUE]`. On reconnect the saved thread
-and marker are reused automatically. Use the same endpoint and environment.
-
-### Manual T3 setup
-
-Use T3's [outside-agent MCP interface](https://github.com/pingdotgg/t3code/blob/25673d88e3d1f98103ba8bc3e561832bb9e1203f/docs/user/outside-agents.md).
-Select a writable Codex thread, its environment ID and project ID. The
-thread must own this checkout. Connect with a stdio proxy authorized to
-read the project and thread and queue a new turn. For example, an installed
-`mcp-remote` can use the environment's OAuth MCP URL from T3. Sign-in and
-transport configuration belong to the proxy.
-
-Generate a unique marker with `node -p 'crypto.randomUUID()'`. Put
-`[agentic-design:YOUR_MARKER]` on a line of its own near the start of a
-message in that thread. The marker is a task identifier, never a secret.
-From the checkout root, set `THREAD` to the thread ID and `MARKER` to that
-same value without brackets or prefix. For an existing canvas, set
-`TASK` to its ID and attach the listener directly.
-
-```sh
-node "$APP/adapters/hosts/t3.ts" attach "$TASK" "$ENVIRONMENT" "$PROJECT" "$THREAD" "$MARKER" temporary -- mcp-remote "$T3_MCP_URL"
-```
-
-To create a new task from the conversation, bind it first.
-
-```sh
-node -e 'console.log(JSON.stringify({
-  checkout: process.cwd(), trusted: true, host: "t3",
-  sessionId: process.argv[1], marker: process.argv[2], mode: "temporary"
-}))' "$THREAD" "$MARKER" | design call task.bind -
-```
-
-Keep the returned one-use canvas URL private. Set `TASK` to the returned
-`id`, then run the listener with the chosen IDs and MCP proxy.
-
-```sh
-node "$APP/adapters/hosts/t3.ts" "$TASK" "$ENVIRONMENT" "$PROJECT" -- mcp-remote "$T3_MCP_URL"
-```
-
-The listener uses `t3_project_read`, `t3_thread_read` and
-`t3_thread_send` with an explicit queue and stable client request ID. It
-holds work while T3 reports a pending question or approval. A proxy without
-explicit queue and retry keys fails setup. The generic `t3 thread send`
-command can answer an unrelated question, so the listener never falls back
-to it. The target agent opens the verified image path with its image tool.
-
-Use Ctrl+C to disconnect. End a temporary listener with the coding session.
-For a persistent task, replace `temporary` with `persistent` at bind time
-and run the listener under the user's existing process supervisor. The
-adapter installs no background service and makes no T3 configuration
-changes. It can start a new turn on the bound idle thread. It cannot create
-a new thread or restore an archived one. The pinned host integration
-expects the standard provider instance ID `codex`.
+---
 
 ## Continue a saved design with another agent
 
-If the original conversation is gone, leave its saved design open. Once its
-listener disconnects or expires, the canvas offers **Choose another agent**
-for unfinished requests. Connect a Pi session or Codex thread in the same
-checkout using the steps above. It can offer to help from the CLI.
+If the original coding conversation closes or disappears, leave the saved design open. Once its listener disconnects or its lease expires, Studio shows **Choose another agent** for unfinished requests.
 
-```sh
-design offer CONNECTED_TASK_ID SAVED_TASK_ID
-```
+1. Connect a Pi session or Codex thread in the same checkout.
+2. Optionally flag it in the chooser from the CLI:
+   ```sh
+   design offer CONNECTED_TASK_ID SAVED_TASK_ID
+   ```
+3. Verify the host, full session ID, and lifetime, then click **Confirm transfer** in Studio (or run `design resume SAVED_TASK_ID` in a terminal, enter the session number, and type `yes`).
 
-An offer only flags the session in the chooser. You can also select a
-connected session directly. Check the host, full session ID and connection
-lifetime, then choose **Confirm transfer** on the saved canvas. From a
-terminal, run `design resume SAVED_TASK_ID`, enter the session number and
-type `yes`. If the task or connection changes, review the choices again.
+**What transfers and what stays bounded:**
+- The saved task keeps its ID, brief, images, reviewed work, and unfinished rounds, while the new agent's own task stays separate.
+- Control of the next decision returns to the reviewer until delegated again, the stricter delegation policy applies, and permitted operations stay scoped to preview and review.
+- If either connection is temporary, confirm again after that session ends; otherwise restart the chosen listener with its original binding.
 
-The saved task keeps its ID, brief, images, reviewed work and unfinished
-rounds. The recipient's own task stays separate. The reviewer holds the next
-choice until they delegate again. The stricter delegation policy applies
-and allowed operations remain preview and review. If either connection is
-temporary, select and confirm again after that session ends. Otherwise
-restart the chosen listener with its own original binding.
+---
 
 ## Receipts and limits
 
-Each listener polls its bound task and any tasks explicitly assigned to that
-session. Use the request's `taskId` for all work. A queued transport response leaves
-the request saved. The bridge acknowledges after seeing the event in the
-bound conversation. An agent reserving its round can also acknowledge it.
-Only a reviewed result establishes that the request was acted on. If a
-queue is cleared before a message reaches history, the request stays saved.
-Check the host before reconnecting.
+- **Receipt progression (`saved → received → acted on`):** A host transport queue leaves requests `saved`. The bridge marks a request `received` only after confirming it appeared in the bound conversation (or when the agent reserves the round), and `acted on` only after a reviewed result lands. If a host queue is cleared before reaching history, the request remains `saved`.
+- **Renewable 30-second leases:** Each listener renews a 30-second lease and passes the active `claimId` on `round.reserve`, `preview.build`, `job.cancel`, and `review.record`. When another agent takes over, expired claims can no longer publish results, and drafts are copied into a fresh directory so late saves cannot overwrite new work. Repeating a reservation recovers drafts or already-built evidence safely (a `ready` reservation means the request is already done).
 
-Each listener renews a 30-second lease. Use the event's `claimId` for
-`round.reserve`, `preview.build`, `job.cancel` and `review.record` on a bound
-task. A new connection can resume unfinished feedback. The previous claim
-can no longer publish a result. Repeat the reservation to recover a draft
-or the image and observation of an already built revision. Use the directory
-returned by the current reservation. On a change of agent the service copies
-the draft into a new directory so a late save cannot overwrite the new work.
-If an unreviewed image is lost, the reservation returns the original build
-inputs for another attempt. A `ready` reservation means the request is complete.
+<details>
+<summary><strong>Running host adapter tests and the Pi pilot (contributors)</strong></summary>
 
-Run `node --test adapters/hosts/*.test.ts` from the project root. The tests
-exercise an MCP stdio fixture and, when Pi is installed, an offline input
-hook in a disposable Pi profile. The hook consumes the prompt before
-inference.
+<br>
 
-With Pi, the compiled CLI and Playwright Chromium installed, the tests
-include two tool turns. An isolated Pi profile uses a scripted loopback
-provider and a small preview fixture. The provider checks the PNG hash and
-waits for the independent host receipt before directing Pi to edit, build,
-read the resulting PNG and record a fixture review. Retrying must return
-the same revision. Run `npm run pilot:pi -- CHECKOUT --trust` to use the
-real Brain Kit preview and canvas for this test. Append `replacement` to
-close Pi after 1a, connect a new Pi session and exercise an offer and CLI
-confirmation before continuing to 2a. Real T3 queue behavior,
-visual reasoning and autonomous code changes require separate live runs.
+From the repository root:
+
+```sh
+node --test adapters/hosts/*.test.ts
+```
+
+Tests exercise an MCP stdio fixture and, when Pi is installed, an offline input hook in a disposable Pi profile (consuming prompts before inference). With Pi, the compiled Rust CLI, and Playwright Chromium installed, tests also run a two-turn loopback provider checking PNG hashes, receipts, review recording, and idempotent retries.
+
+To run the real Brain Kit canvas test with Pi (append `replacement` to test closing Pi after `1a`, offering a replacement session, confirming via CLI, and continuing to `2a`):
+
+```sh
+npm run pilot:pi -- CHECKOUT --trust
+```
+
+Real T3 queue behavior, live visual reasoning, and autonomous edits require separate live runs.
+
+</details>

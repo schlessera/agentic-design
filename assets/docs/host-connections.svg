@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 398" width="1120" height="398" role="img" aria-labelledby="hc-title hc-desc">
+  <title id="hc-title">Coding Agent Host Connections and Durable Inbox</title>
+  <desc id="hc-desc">Studio and CLI write feedback into a durable task inbox with a 30-second renewable lease and receipt tracking (saved, received, acted on), routing safely to Codex in T3 Code, Pi terminal, Managed Pi RPC, or Claude Code and MCP agents.</desc>
+  <defs>
+    <pattern id="hcDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
+    </pattern>
+    <filter id="hcShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <marker id="hcArrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="hcArrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#14825b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .k { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; fill: #606979; }
+      .t { font-size: 13.8px; font-weight: 700; fill: #1d2332; }
+      .s { font-size: 11.6px; fill: #515c71; }
+      .chip { font-size: 10px; font-weight: 700; }
+      .lbl { font-size: 11px; font-weight: 600; fill: #475569; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="396" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="394" rx="17" fill="url(#hcDots)"/>
+
+  <text x="30" y="32" class="f k">FEEDBACK ORIGIN</text>
+  <text x="334" y="32" class="f k">DURABLE INBOX &amp; LEASES</text>
+  <text x="716" y="32" class="f k">CONNECTED AGENT HOSTS</text>
+
+  <!-- LEFT: Studio / CLI -->
+  <g filter="url(#hcShadow)">
+    <rect x="28" y="48" width="232" height="260" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="44" y="64" width="108" height="20" rx="5" fill="#edf2ff"/>
+  <text x="98" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">STUDIO OR CLI</text>
+  <text x="44" y="108" class="f t">Canvas feedback</text>
+  <text x="44" y="128" class="f s">Every request carries a stable</text>
+  <text x="44" y="145" class="f s"><tspan class="m" fill="#1d2332">requestId</tspan> plus the exact</text>
+  <text x="44" y="162" class="f s">revision, view, state, and</text>
+  <text x="44" y="179" class="f s">region reference.</text>
+
+  <rect x="44" y="200" width="200" height="90" rx="9" fill="#f8faff" stroke="#d5e0fd"/>
+  <text x="56" y="220" class="f" font-size="11.5" font-weight="700" fill="#2f56d9">Receipt lifecycle</text>
+  <rect x="56" y="232" width="52" height="20" rx="5" fill="#eef1f6"/>
+  <text x="82" y="245.5" text-anchor="middle" class="f" font-size="10" font-weight="600" fill="#475569">Saved</text>
+  <text x="114" y="245.5" class="f" font-size="11" fill="#64748b">→</text>
+  <rect x="124" y="232" width="60" height="20" rx="5" fill="#edf2ff"/>
+  <text x="154" y="245.5" text-anchor="middle" class="f" font-size="10" font-weight="600" fill="#2f56d9">Received</text>
+  <rect x="56" y="260" width="84" height="20" rx="5" fill="#e4f5ee"/>
+  <text x="98" y="273.5" text-anchor="middle" class="f" font-size="10" font-weight="600" fill="#14825b">✓ Acted on</text>
+  <text x="148" y="273.5" class="f" font-size="10" fill="#515c71">after review</text>
+
+  <!-- CENTER: Durable Inbox Hub -->
+  <g filter="url(#hcShadow)">
+    <rect x="334" y="48" width="296" height="260" rx="16" fill="#1d2332" stroke="#2f56d9" stroke-width="2"/>
+  </g>
+  <rect x="352" y="66" width="134" height="20" rx="5" fill="#2f56d9"/>
+  <text x="419" y="80" text-anchor="middle" class="m chip" fill="#ffffff">TASK INBOX</text>
+  <text x="352" y="108" class="f" font-size="15.5" font-weight="700" fill="#ffffff">Guaranteed Delivery</text>
+  <text x="352" y="126" class="f" font-size="11.5" fill="#a8b3c7">Persisted before any host wake-up</text>
+
+  <rect x="352" y="142" width="260" height="46" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="366" y="161" class="f" font-size="12" font-weight="600" fill="#eef2ff">30-second renewable claimId lease</text>
+  <text x="366" y="177" class="f" font-size="10.8" fill="#9fb0cc">Expired claims cannot publish stale results</text>
+
+  <rect x="352" y="198" width="260" height="46" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="366" y="217" class="f" font-size="12" font-weight="600" fill="#eef2ff">Temporary or persistent lifetime</text>
+  <text x="366" y="233" class="f" font-size="10.8" fill="#9fb0cc">Closing a tab keeps the listener connected</text>
+
+  <rect x="352" y="254" width="260" height="40" rx="9" fill="#173832" stroke="#1f6d55"/>
+  <text x="366" y="278" class="f" font-size="11.8" font-weight="600" fill="#a7f3d0">No checkout apply or publish via bridge</text>
+
+  <!-- RIGHT: 4 Host cards -->
+  <g filter="url(#hcShadow)">
+    <rect x="716" y="48" width="376" height="58" rx="11" fill="#ffffff" stroke="#2f56d9" stroke-width="1.3"/>
+  </g>
+  <text x="732" y="70" class="f t">Codex in T3 Code</text>
+  <rect x="938" y="57" width="140" height="19" rx="5" fill="#edf2ff"/>
+  <text x="1008" y="70" text-anchor="middle" class="m chip" fill="#2f56d9">design connect t3</text>
+  <text x="732" y="92" class="f s">Explicit queue via mcp-remote; holds during open questions.</text>
+
+  <g filter="url(#hcShadow)">
+    <rect x="716" y="116" width="376" height="58" rx="11" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <text x="732" y="138" class="f t">Pi Terminal</text>
+  <rect x="938" y="125" width="140" height="19" rx="5" fill="#edf2ff"/>
+  <text x="1008" y="138" text-anchor="middle" class="m chip" fill="#2f56d9">design connect pi</text>
+  <text x="732" y="160" class="f s">Loads extension, injects referenced PNG, handles interactive UI.</text>
+
+  <g filter="url(#hcShadow)">
+    <rect x="716" y="184" width="376" height="58" rx="11" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <text x="732" y="206" class="f t">Managed Pi (RPC)</text>
+  <rect x="938" y="193" width="140" height="19" rx="5" fill="#f1f5f9"/>
+  <text x="1008" y="206" text-anchor="middle" class="m chip" fill="#475569">Start Pi / watch</text>
+  <text x="732" y="228" class="f s">Studio-launched temporary session or persistent background watch.</text>
+
+  <g filter="url(#hcShadow)">
+    <rect x="716" y="252" width="376" height="56" rx="11" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <text x="732" y="274" class="f t">Claude Code, MCP &amp; CLI</text>
+  <rect x="938" y="261" width="140" height="19" rx="5" fill="#f1f5f9"/>
+  <text x="1008" y="274" text-anchor="middle" class="m chip" fill="#475569">design connect mcp</text>
+  <text x="732" y="295" class="f s">Skills and stdio MCP tools; unclaimed requests wait safely in inbox.</text>
+
+  <!-- Connectors -->
+  <line x1="262" y1="178" x2="330" y2="178" stroke="#2f56d9" stroke-width="2" marker-end="url(#hcArrB)"/>
+  <text x="296" y="169" text-anchor="middle" class="f lbl">Submit</text>
+
+  <path d="M 632 142 C 674 142, 672 77, 712 77" fill="none" stroke="#2f56d9" stroke-width="1.8" marker-end="url(#hcArrB)"/>
+  <path d="M 632 164 C 674 164, 672 145, 712 145" fill="none" stroke="#2f56d9" stroke-width="1.8" marker-end="url(#hcArrB)"/>
+  <path d="M 632 192 C 674 192, 672 213, 712 213" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#hcArrB)"/>
+  <path d="M 632 220 C 674 220, 672 280, 712 280" fill="none" stroke="#64748b" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#hcArrB)"/>
+
+  <!-- Bottom Handoff Bar -->
+  <g filter="url(#hcShadow)">
+    <rect x="28" y="326" width="1064" height="52" rx="12" fill="#ffffff" stroke="#c3e8d9" stroke-width="1.3"/>
+  </g>
+  <rect x="44" y="340" width="118" height="24" rx="6" fill="#e4f5ee"/>
+  <text x="103" y="356" text-anchor="middle" class="m chip" fill="#14825b">SESSION HANDOFF</text>
+  <text x="176" y="349" class="f" font-size="12.5" font-weight="700" fill="#1d2332">Switch coding agents mid-task without losing work</text>
+  <text x="176" y="366" class="f s">Run <tspan class="m" fill="#1d2332">design resume TASK_ID</tspan> or click Choose another agent in Studio. Drafts copy cleanly into a fresh slot; permissions stay bounded.</text>
+</svg>

@@ -1,18 +1,24 @@
-# Agentic Design · Research and product discussion
+# Agentic Design · Research and decision archive
 
-13–15 December 2026 · Research and product definition. Q91 · O1 approved implementation of [MS1](../milestones.md#ms1--feedback-reaches-the-original-task). Later milestones remain proposals.
+**Founding research and decisions (`D1–D96`) · December 2026** · [README](../../README.md) · [Product specification](../product-spec.md) · [Architecture](../architecture.md) · [Milestones](../milestones.md) · [Interactive walkthrough](brain-kit-walkthrough.html)
 
-**[Product specification](../product-spec.md)** · Q57 · O1. Read the workflows, acceptance criteria and open decisions together. The specification covers D1–D96, including dogfooding and reconciliation of competing design locks.
+> **Looking to get started?** Jump straight to [README.md](../../README.md), [installation and onboarding](../../packaging/README.md), or [private central Studio](../../packaging/server.md). This directory preserves the founding product research, competitive survey, Brain Kit observations, and decision log (`D1–D96`) that shaped `0.1.0` through `0.5.0`.
 
-**[Proposed architecture](../architecture.md)** · Q66 · O1. Follow the Brain Kit picker through the local service, agent connections, live previews and verified delivery. D79–D96 cover the runtime, local and remote development, host connections, embedding, launch options, visual review, delegation, delivery ownership and CI verification.
+[Decisions D1–D6](#what-you-chose) ·
+[Agent rules D7–D96](#how-the-design-agent-should-work) ·
+[Two-canvas walkthrough](#one-conversation-two-canvases) ·
+[What the research changed](#what-the-research-changed) ·
+[Report index (01–16)](#report-index)
 
-**[Implementation milestones](../milestones.md)** · Q82 · O3. Establish [engineering defaults](../architecture.md#engineering-choices-for-planning) and the evidence needed to keep them, then sequence the work. Start by proving that a canvas comment reaches the original coding task and results in one corrected picker.
+<p align="center">
+  <img src="../../assets/readme/hero.png" width="100%" alt="Agentic Design flow: source code and coding agent expand into live numbered UI alternatives (1a to 1d), combine selected parts into a locked direction (2b), and land as a verified Git patch">
+</p>
 
-**The design workspace can start from a brief or an existing coding task.** Start by asking your agent for alternatives, or open the canvas directly. Both entry points should lead to the same live designs, discussion and source changes. A standalone project can stay local until you decide to export or integrate it. For an existing checkout, the result is a reviewable patch for the app, relevant stories and tests. An issue can record a decision when the project requires it. Nobody should have to paste a design into an issue to get it to the coding agent.
+**The design workspace starts from a brief or an existing coding task.** Start by asking your agent for alternatives, or open the canvas directly. Both entry points lead to the same live designs, discussion, and source changes. A standalone project stays local until you decide to export or integrate it, and an existing checkout produces one reviewable patch for the app, stories, and tests without manual issue handoffs.
 
-**[Open the interactive Brain Kit walkthrough](brain-kit-walkthrough.html)** · Q49 · O1. Choose **Existing UI** or **From scratch** in Explore. Try the linked pickers, follow the header of 1b and footer of 1d into round 2, then lock 2b and refine S4 in place. Open **Session** for the conversation or switch to **Unattended** for the agent’s decisions. This offline concept uses scripted interactions and illustrative patch excerpts. It connects to no agent, repository or running Storybook.
+> **Try the offline concept walkthrough:** Open [brain-kit-walkthrough.html](brain-kit-walkthrough.html) to click through **Existing UI** or **From scratch**, follow the header of `1b` and footer of `1d` into round 2, lock `2b`, and refine `S4` in place. (This offline walkthrough uses scripted interactions and illustrative diffs; it connects to no agent, repository, or running Storybook.)
 
-For a short read, start with the example below and [what we verified in Brain Kit](11-brain-kit.md#observed-in-a-disposable-public-snapshot). The [report index](#report-index) covers the broader replacement.
+For a short read, start with [Brain Kit observations](11-brain-kit.md#observed-in-a-disposable-public-snapshot) or browse the [16 research reports](#report-index).
 
 ## What you chose
 

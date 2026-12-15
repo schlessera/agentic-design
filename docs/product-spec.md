@@ -1,20 +1,22 @@
-# Agentic Design
+# Agentic Design · Product specification
 
-**Product specification for review · 15 December 2026**
+**Behavioral specification · Updated for v0.5.0** · [README](../README.md) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Milestones](milestones.md) · [Decision record](research/README.md#what-you-chose) · [Brain Kit walkthrough](research/brain-kit-walkthrough.html)
 
-Ask a coding agent for five ways to improve a screen. Try them side by side, tell the agent which parts work, then choose a direction. The same task carries the design through edge cases, application code, stories and tests. Nobody has to paste a design into an issue or notify another agent to start implementation.
+Ask a coding agent for five ways to improve a screen. Try them side by side, tell the agent which parts work, then choose a direction. The same task carries the design through edge cases, application code, stories, and tests. Nobody has to paste a design into an issue or notify another agent to start implementation.
 
-Start from an existing checkout or a brief alone. Work entirely on the canvas, entirely in a coding conversation or move between them. Delegate decisions when useful and come back to inspect the result. By default the product uses the coding agent’s own model access. The project can move between agents and vision-capable models.
+Start from an existing checkout or a brief alone. Work entirely on the canvas, entirely in a coding conversation, or move between them. Delegate decisions when useful and come back to inspect the result. By default, Agentic Design uses your coding agent's own model access and can move between agents and vision-capable models.
 
-[Brain Kit walkthrough](research/brain-kit-walkthrough.html) · [Decision record](research/README.md#what-you-chose) · [Research reports](research/README.md#report-index) · [Proposed architecture](architecture.md) · [Milestones](milestones.md)
+> **Status (`0.5.0`):** Workflows `W1` through `W7` translate decisions `D1–D96` into observable acceptance criteria (`AC01–AC72`). Releases `0.1.0` through `0.5.0` implement the local workflows, guided onboarding (`design init`), private central Studio, hybrid worker checkouts, and optional Docker preview builds on the server ([packaging/server.md](../packaging/server.md)). See [milestones](milestones.md) for the release validation criteria and remaining later-release goals (`LT2–LT4`).
 
-**Status.** The workflows translate decisions D1–D96 into observable behavior. The [runtime and workspace stack](architecture.md#a1--local-runtime), [installation scope](architecture.md#installation-scope), [project execution modes](architecture.md#project-execution) and [embedding capabilities](#embedding-agentic-design) are decided. A [local release candidate](../README.md) implements the first-release workflows. The [milestones](milestones.md) describe the checks required to establish release readiness.
-
-**Follow the pilot** · [W1 Explore](#w1--explore-a-real-feature) → [W2 Combine](#w2--combine-ideas-and-lock-a-direction) → [W3 Complete states](#w3--complete-the-states) → [W4 Review code](#w4--review-and-land-usable-code)
+**Follow the core loop** · [W1 Explore](#w1--explore-a-real-feature) → [W2 Combine](#w2--combine-ideas-and-lock-a-direction) → [W3 Complete states](#w3--complete-the-states) → [W4 Review code](#w4--review-and-land-usable-code)
 
 **Other workflows** · [W5 Delegate](#w5--delegate-the-design) · [W6 Start from scratch](#w6--start-without-a-repository) · [W7 Return or work in parallel](#w7--return-to-a-feature-or-work-in-parallel)
 
-**Review the proposal** · [Compatibility](#proving-equivalent-support) · [Embedding](#embedding-agentic-design) · [Dogfooding](#using-agentic-design-on-itself) · [Potential contradictions](#where-decisions-interact) · [Open decisions](#open-decisions)
+**Reference** · [Compatibility](#proving-equivalent-support) · [Embedding](#embedding-agentic-design) · [Dogfooding](#using-agentic-design-on-itself) · [Where decisions interact](#where-decisions-interact) · [Open decisions](#open-decisions)
+
+<p align="center">
+  <img src="../assets/readme/workflow-loop.svg" width="100%" alt="Agentic Design four-stage workflow loop: Explore in Round 1, Combine in Round 2, Lock 2b and complete every state on Canvas 2, then verify and land one Git patch">
+</p>
 
 ## Scope
 
@@ -80,6 +82,10 @@ Users and agents can supply images, screenshots, repository assets and URLs. Whe
 
 The header is a preference. The footer is a constraint. The agent resolves both references from the conversation, including the locked-chat scenario where the handoff footer exists. It generates complete alternatives in the row below. A compact header can evolve while the footer stays fixed. The same request should work without clicking either preview.
 
+<p align="center">
+  <img src="../assets/readme/workspace-explore.png" width="100%" alt="Explore Canvas showing Current UI alongside Round 2 alternatives 2a, locked 2b, and 2c with lineage curves and header/footer conversation references">
+</p>
+
 | Check | Exercise and observable outcome | Decisions |
 | --- | --- | --- |
 | AC07 · Convergence | Ask for three variations. **2a–2c** preserve the required footer in the relevant state and offer different solutions for the middle. Show where **2b** came from. The canvas and agent identify the same original revisions and regions. Hiding connections keeps position and live state. | D4, D8, D9, D46 |
@@ -99,6 +105,10 @@ The agent inventories existing stories, tests, product decisions and the app’s
 > Make it easier to see why I can’t switch backends. Keep everything else as it is.
 
 Brain Kit already supplies a reason. The design challenge is to make it legible alongside the consequence of switching. The agent updates **handoff unavailable** in place, checks other uses of the same component and preserves the previous revision for comparison.
+
+<p align="center">
+  <img src="../assets/readme/workspace-states.png" width="100%" alt="State Canvas showing verified states of direction 2b across Dark Desktop, Pending Override, and Paper Phone Handoff Unavailable sheet">
+</p>
 
 | Check | Exercise and observable outcome | Decisions |
 | --- | --- | --- |
@@ -125,6 +135,10 @@ Use the [pinned public example](research/11-brain-kit.md) and its fictional fixt
 The coding task receives the selected revision and **one reviewable patch** covering the app or library, relevant stories and tests. The review identifies affected components and callers, assumptions, evidence, remaining gaps and any design-system changes. **Design changes** and **Full feature** describe the same result against different starting points. Changing views leaves staging and permissions untouched.
 
 In the first release, the existing coding agent can deliver the changes whether the user starts on the canvas or in the coding conversation. A later release will also support the same workflow through a direct model API. In both modes the task determines which actions are authorized, and repository rules still apply.
+
+<p align="center">
+  <img src="../assets/readme/workspace-review.png" width="100%" alt="Patch Review showing verified status, passing visual and project checks, Design changes versus Full feature diff toggle, and Apply patch confirmation">
+</p>
 
 | Check | Exercise and observable outcome | Decisions |
 | --- | --- | --- |

@@ -152,7 +152,7 @@
   <rect x="44" y="401" width="30" height="26" rx="7" fill="#edf2ff"/>
   <path d="M52 414 h14 M62 410 l4 4 -4 4" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
   <text x="86" y="409" class="f" font-size="13" font-weight="700" fill="#1d2332">Optional multi-machine mode · Private central Studio and outbound workers</text>
-  <text x="86" y="428" class="f sub">Share local checkout tasks over private HTTPS while keeping builds, Chromium, agents, and patch approval on their own machine.</text>
+  <text x="86" y="428" class="f sub">Share tasks and optional server Docker builds over private HTTPS while keeping code, agents, and patch approval local.</text>
 
   <rect x="836" y="400" width="116" height="28" rx="7" fill="#edf2ff"/>
   <text x="894" y="418" text-anchor="middle" class="f chip" fill="#2f56d9">Outbound worker</text>

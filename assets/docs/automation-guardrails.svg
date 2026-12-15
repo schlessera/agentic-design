@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 376" width="1120" height="376" role="img" aria-labelledby="ag-title ag-desc">
+  <title id="ag-title">Automation Policy Precedence and Budget Guardrails</title>
+  <desc id="ag-desc">Left panel shows settings precedence from project mandate down to personal defaults. Right panel shows default unattended exploration limits (3 rounds, 10 alternatives, 30 minutes) and the hard spending ceiling reserve-dispatch-settle protocol.</desc>
+  <defs>
+    <pattern id="agDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
+    </pattern>
+    <filter id="agShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <marker id="agArrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .k { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; fill: #606979; }
+      .t { font-size: 14px; font-weight: 700; fill: #1d2332; }
+      .s { font-size: 11.8px; fill: #515c71; }
+      .chip { font-size: 10px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="374" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="372" rx="17" fill="url(#agDots)"/>
+
+  <!-- LEFT HALF: Policy Precedence -->
+  <text x="30" y="34" class="f k">SETTING PRECEDENCE (HIGHEST TO LOWEST)</text>
+
+  <g filter="url(#agShadow)">
+    <rect x="28" y="48" width="516" height="300" rx="16" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+
+  <!-- 1. Project mandate -->
+  <rect x="46" y="66" width="480" height="50" rx="10" fill="#1d2332"/>
+  <rect x="60" y="81" width="84" height="20" rx="5" fill="#14825b"/>
+  <text x="102" y="95" text-anchor="middle" class="m chip" fill="#ffffff">1 · MANDATE</text>
+  <text x="158" y="88" class="f" font-size="13" font-weight="700" fill="#ffffff">Project mandate (mandatory: true)</text>
+  <text x="158" y="105" class="f" font-size="11.2" fill="#a8b3c7">Cannot be waived by task or personal settings; rechecked on delivery.</text>
+
+  <!-- 2. Task override -->
+  <rect x="46" y="126" width="480" height="46" rx="10" fill="#f8faff" stroke="#c7d7fe"/>
+  <rect x="60" y="139" width="84" height="20" rx="5" fill="#edf2ff"/>
+  <text x="102" y="153" text-anchor="middle" class="m chip" fill="#2f56d9">2 · TASK</text>
+  <text x="158" y="147" class="f" font-size="12.8" font-weight="700" fill="#1d2332">Per-task override</text>
+  <text x="158" y="163" class="f s">Explicitly overrides project and personal defaults for one task.</text>
+
+  <!-- 3. Project default -->
+  <rect x="46" y="182" width="480" height="46" rx="10" fill="#ffffff" stroke="#dde2ec"/>
+  <rect x="60" y="195" width="84" height="20" rx="5" fill="#eef1f6"/>
+  <text x="102" y="209" text-anchor="middle" class="m chip" fill="#475569">3 · PROJECT</text>
+  <text x="158" y="203" class="f" font-size="12.8" font-weight="700" fill="#1d2332">.agentic-design/project.json</text>
+  <text x="158" y="219" class="f s">Shared repo defaults for autoDesign, policy, execution, and limits.</text>
+
+  <!-- 4. Personal default -->
+  <rect x="46" y="238" width="480" height="46" rx="10" fill="#ffffff" stroke="#dde2ec"/>
+  <rect x="60" y="251" width="84" height="20" rx="5" fill="#eef1f6"/>
+  <text x="102" y="265" text-anchor="middle" class="m chip" fill="#475569">4 · PERSONAL</text>
+  <text x="158" y="259" class="f" font-size="12.8" font-weight="700" fill="#1d2332">$DESIGN_HOME/settings.json</text>
+  <text x="158" y="275" class="f s">Personal defaults and preapproved bounded-spend providers.</text>
+
+  <!-- Safety note -->
+  <rect x="46" y="296" width="480" height="36" rx="8" fill="#e4f5ee" stroke="#c3e8d9"/>
+  <text x="60" y="318" class="f" font-size="11.5" font-weight="600" fill="#14825b">Safety rule: A required check never delegates choices or authorizes checkout writes.</text>
+
+  <!-- RIGHT HALF: Budgets & Hard Ceiling -->
+  <text x="576" y="34" class="f k">UNATTENDED BUDGETS &amp; HARD SPENDING CEILING</text>
+
+  <!-- Card 1: Exploration Limits -->
+  <g filter="url(#agShadow)">
+    <rect x="574" y="48" width="518" height="128" rx="16" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <text x="594" y="74" class="f t">Default unattended exploration caps</text>
+  <text x="594" y="92" class="f s">Stops new unattended rounds on whichever limit hits first. State work stays separate.</text>
+
+  <!-- 3 metric boxes -->
+  <rect x="594" y="106" width="148" height="52" rx="10" fill="#edf2ff" stroke="#d5e0fd"/>
+  <text x="668" y="130" text-anchor="middle" class="f" font-size="18" font-weight="800" fill="#2f56d9">3</text>
+  <text x="668" y="147" text-anchor="middle" class="f" font-size="11" font-weight="600" fill="#475569">max rounds</text>
+
+  <rect x="758" y="106" width="148" height="52" rx="10" fill="#edf2ff" stroke="#d5e0fd"/>
+  <text x="832" y="130" text-anchor="middle" class="f" font-size="18" font-weight="800" fill="#2f56d9">10</text>
+  <text x="832" y="147" text-anchor="middle" class="f" font-size="11" font-weight="600" fill="#475569">total alternatives</text>
+
+  <rect x="922" y="106" width="150" height="52" rx="10" fill="#edf2ff" stroke="#d5e0fd"/>
+  <text x="997" y="130" text-anchor="middle" class="f" font-size="18" font-weight="800" fill="#2f56d9">30 min</text>
+  <text x="997" y="147" text-anchor="middle" class="f" font-size="11" font-weight="600" fill="#475569">wall-clock time</text>
+
+  <!-- Card 2: Hard Spending Ceiling -->
+  <g filter="url(#agShadow)">
+    <rect x="574" y="192" width="518" height="156" rx="16" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <text x="594" y="218" class="f t">Hard spending ceiling ledger (integer US cents)</text>
+  <text x="594" y="236" class="f s">Unknown prior spend, estimates, or uncapped providers pause paid work automatically.</text>
+
+  <!-- 3 protocol boxes -->
+  <rect x="594" y="252" width="144" height="52" rx="9" fill="#f8faff" stroke="#c7d7fe"/>
+  <text x="666" y="272" text-anchor="middle" class="m" font-size="10.5" font-weight="700" fill="#2f56d9">1. reserveSpend</text>
+  <text x="666" y="290" text-anchor="middle" class="f" font-size="10.5" fill="#515c71">Hold maxCents</text>
+
+  <line x1="740" y1="278" x2="758" y2="278" stroke="#2f56d9" stroke-width="1.8" marker-end="url(#agArrB)"/>
+
+  <rect x="762" y="252" width="144" height="52" rx="9" fill="#f8faff" stroke="#c7d7fe"/>
+  <text x="834" y="272" text-anchor="middle" class="m" font-size="10.5" font-weight="700" fill="#2f56d9">2. dispatch</text>
+  <text x="834" y="290" text-anchor="middle" class="f" font-size="10.5" fill="#515c71">Hard-cap provider</text>
+
+  <line x1="908" y1="278" x2="926" y2="278" stroke="#2f56d9" stroke-width="1.8" marker-end="url(#agArrB)"/>
+
+  <rect x="930" y="252" width="142" height="52" rx="9" fill="#e4f5ee" stroke="#b6e7d4"/>
+  <text x="1001" y="272" text-anchor="middle" class="m" font-size="10.5" font-weight="700" fill="#14825b">3. settleSpend</text>
+  <text x="1001" y="290" text-anchor="middle" class="f" font-size="10.5" fill="#14825b">Record actualCents</text>
+
+  <text x="594" y="330" class="f" font-size="11" fill="#64748b">Note: Built-in Pi and T3 inboxes cannot enforce dollar caps and pause on capped tasks.</text>
+</svg>

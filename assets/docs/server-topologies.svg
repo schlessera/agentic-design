@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 434" width="1120" height="434" role="img" aria-labelledby="st-title st-desc">
+  <title id="st-title">Private Central Studio Connection Topologies</title>
+  <desc id="st-desc">A central Studio server behind a private HTTPS reverse proxy supports three machine roles: paired laptop clients, browser-only tablets over wildcard HTTPS, and outbound hybrid workers that keep local Git checkouts, builds, agents, and patch approval on the originating machine.</desc>
+  <defs>
+    <pattern id="stDots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
+    </pattern>
+    <filter id="stShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <marker id="stArrB" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="stArrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#14825b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .f { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .k { font-size: 10.5px; font-weight: 700; letter-spacing: 0.08em; fill: #606979; }
+      .t { font-size: 14.5px; font-weight: 700; fill: #1d2332; }
+      .s { font-size: 12px; fill: #515c71; }
+      .chip { font-size: 10px; font-weight: 700; }
+      .lbl { font-size: 11px; font-weight: 600; fill: #475569; }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1118" height="432" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="430" rx="17" fill="url(#stDots)"/>
+
+  <text x="30" y="34" class="f k">CENTRAL SERVER (PRIVATE NETWORK ONLY)</text>
+  <text x="488" y="34" class="f k">THREE WAYS MACHINES CONNECT</text>
+
+  <!-- LEFT: Private Central Server Hub -->
+  <g filter="url(#stShadow)">
+    <rect x="28" y="50" width="334" height="356" rx="16" fill="#1d2332" stroke="#2f56d9" stroke-width="2"/>
+  </g>
+  <rect x="46" y="68" width="132" height="22" rx="6" fill="#2f56d9"/>
+  <text x="112" y="83" text-anchor="middle" class="m chip" fill="#ffffff">design server</text>
+  <text x="46" y="114" class="f" font-size="16.5" font-weight="700" fill="#ffffff">Private Central Studio</text>
+  <text x="46" y="133" class="f" font-size="12" fill="#a8b3c7">127.0.0.1:4545 behind HTTPS or Tailscale</text>
+
+  <rect x="46" y="152" width="298" height="50" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="60" y="173" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Shared Studio &amp; Project List</text>
+  <text x="60" y="190" class="f" font-size="11" fill="#9fb0cc">Hosts server checkouts and relays worker tasks</text>
+
+  <rect x="46" y="212" width="298" height="50" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="60" y="233" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Scoped Device Invitations</text>
+  <text x="60" y="250" class="f" font-size="11" fill="#9fb0cc">5-min codes · 30-day expiry · instant revoke</text>
+
+  <rect x="46" y="272" width="298" height="50" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="60" y="293" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Server Checkouts &amp; Docker Builds</text>
+  <text x="60" y="310" class="f" font-size="11" fill="#9fb0cc">Optional server toolchain &amp; worker Docker builds</text>
+
+  <rect x="46" y="332" width="298" height="54" rx="9" fill="#173832" stroke="#1f6d55"/>
+  <text x="60" y="354" class="f" font-size="12.5" font-weight="600" fill="#a7f3d0">Idle-Aware Fleet Updates</text>
+  <text x="60" y="372" class="f" font-size="11" fill="#7ddcc0">Checks npm · updates workers first, server last</text>
+
+  <!-- RIGHT: 3 Topology Cards -->
+  <!-- 1. Paired Client -->
+  <g filter="url(#stShadow)">
+    <rect x="488" y="50" width="604" height="108" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="506" y="64" width="128" height="20" rx="5" fill="#edf2ff"/>
+  <text x="570" y="78" text-anchor="middle" class="m chip" fill="#2f56d9">PAIRED CLIENT</text>
+  <rect x="642" y="64" width="142" height="20" rx="5" fill="#f1f5f9"/>
+  <text x="713" y="78" text-anchor="middle" class="m chip" fill="#475569">1 HTTPS HOSTNAME</text>
+  <text x="506" y="103" class="f t">Laptop or workstation reviewing server &amp; worker tasks</text>
+  <text x="506" y="123" class="f s">Runs <tspan class="m" fill="#1d2332">design client NAME studio</tspan>, remote CLI calls, and stdio MCP.</text>
+  <text x="506" y="140" class="f s">Uses local <tspan class="m" fill="#1d2332">*.localhost</tspan> preview origins; no checkout or Chromium needed here.</text>
+
+  <!-- 2. Browser-only Device -->
+  <g filter="url(#stShadow)">
+    <rect x="488" y="172" width="604" height="108" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="506" y="186" width="146" height="20" rx="5" fill="#edf2ff"/>
+  <text x="579" y="200" text-anchor="middle" class="m chip" fill="#2f56d9">PAIRED BROWSER</text>
+  <rect x="660" y="186" width="176" height="20" rx="5" fill="#f1f5f9"/>
+  <text x="748" y="200" text-anchor="middle" class="m chip" fill="#475569">WILDCARD *.previews.*</text>
+  <text x="506" y="225" class="f t">Tablet or browser-only device with zero CLI install</text>
+  <text x="506" y="245" class="f s">Visit <tspan class="m" fill="#1d2332">https://design.example.com</tspan> and paste a one-use browser code.</text>
+  <text x="506" y="262" class="f s">Each revision renders on its own HTTPS origin inside the wildcard preview zone.</text>
+
+  <!-- 3. Hybrid Outbound Worker -->
+  <g filter="url(#stShadow)">
+    <rect x="488" y="294" width="604" height="112" rx="14" fill="#ffffff" stroke="#14825b" stroke-width="1.6"/>
+  </g>
+  <rect x="506" y="308" width="176" height="20" rx="5" fill="#e4f5ee"/>
+  <text x="594" y="322" text-anchor="middle" class="m chip" fill="#14825b">HYBRID WORKER (0.4–0.5)</text>
+  <rect x="690" y="308" width="136" height="20" rx="5" fill="#edf2ff"/>
+  <text x="758" y="322" text-anchor="middle" class="m chip" fill="#2f56d9">OUTBOUND ONLY</text>
+  <rect x="834" y="308" width="184" height="20" rx="5" fill="#e4f5ee"/>
+  <text x="926" y="322" text-anchor="middle" class="m chip" fill="#14825b">OPT-IN SERVER BUILDS</text>
+  <text x="506" y="347" class="f t">Developer laptop sharing a live local checkout task</text>
+  <text x="506" y="367" class="f s">Initiates all HTTPS requests behind firewalls. Keeps Git checkout, Chromium, agent, and</text>
+  <text x="506" y="384" class="f s">patch confirmation local; optionally offloads preview builds to server Docker (<tspan class="m" fill="#1d2332">--builds</tspan>).</text>
+
+  <!-- Connectors -->
+  <path d="M 364 104 L 484 104" fill="none" stroke="#2f56d9" stroke-width="2" marker-start="url(#stArrB)" marker-end="url(#stArrB)"/>
+  <text x="424" y="96" text-anchor="middle" class="f lbl">HTTPS</text>
+
+  <path d="M 364 226 L 484 226" fill="none" stroke="#2f56d9" stroke-width="2" marker-start="url(#stArrB)" marker-end="url(#stArrB)"/>
+  <text x="424" y="218" text-anchor="middle" class="f lbl">HTTPS</text>
+
+  <path d="M 484 350 L 366 350" fill="none" stroke="#14825b" stroke-width="2.2" marker-end="url(#stArrG)"/>
+  <text x="425" y="341" text-anchor="middle" class="f lbl" fill="#14825b">Outbound HTTPS</text>
+</svg>

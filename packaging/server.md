@@ -1,18 +1,43 @@
-# A private central workspace
+# Private central Studio and workers
 
-Use one installation of `@schlessera/agentic-design` on each machine that needs the CLI. You can also use a browser alone with private wildcard HTTPS. T3 Connect is optional. No Agentic Design account or public endpoint is required.
+Run a private central Agentic Design workspace for your own machines or team without an Agentic Design account or a public internet endpoint. Every machine that uses the CLI runs the same `@schlessera/agentic-design` package, and browser-only devices like tablets can connect directly when you provide a private wildcard HTTPS preview zone.
 
-| Role | Runs here |
-| --- | --- |
-| Server | Studio, the shared project list and the full local workflow for server checkouts |
-| Client | A browser connection, CLI calls and optional stdio MCP for an agent |
-| Worker | Version reporting and updates, with optional task sharing and server builds for a local checkout |
+> Working on a single computer? You do not need a server. Run `design studio` directly instead.
 
-By default, open a checkout on the server and run the coding agent there. [A7](#a7--review-a-checkout-on-another-machine) describes the hybrid workflow for a checkout on another machine. To use a single computer independently, run `design studio`.
+[Connection topologies](#connection-topologies) ·
+[Start the server](#start-the-server) ·
+[Connect across a private network](#connect-across-a-private-network) ·
+[Share a local checkout](#share-a-local-checkout-from-a-worker) ·
+[Server preview builds](#build-worker-previews-on-the-server) ·
+[Connect T3 Code, Pi, or MCP](#connect-t3-code-pi-or-mcp) ·
+[Keep it running](#keep-it-running-on-linux) ·
+[Coordinate updates](#coordinate-updates-from-studio) ·
+[Manage access](#manage-device-access)
 
-## A1 · Start the server
+---
 
-Use Node.js 22.18+ and Git. Install the project toolchain and Chromium on the server. If upgrading from 0.2, finish active work, stop any listeners and run `design stop` before replacing the package.
+## Connection topologies
+
+<p align="center">
+  <img src="../assets/docs/server-topologies.svg" width="100%" alt="Private central Studio topologies: a central server behind private HTTPS connects to paired laptop clients, browser-only tablets over wildcard HTTPS, and outbound hybrid workers that keep local Git checkouts, Chromium, agents, and patch approval on the developer machine with optional Docker preview builds on the server">
+</p>
+
+| Role | Runs on that machine | Typical use |
+| :--- | :--- | :--- |
+| **Server** | Studio UI, shared project list, device invitations, optional Docker preview builder, and the full local workflow for server checkouts | Dedicated Linux box, Mac mini, or team dev host |
+| **Client** | Local browser relay (`*.localhost` previews), remote CLI calls, and optional stdio MCP | Laptop reviewing projects with no local checkout or Chromium |
+| **Browser** | Direct HTTPS Studio in a browser using a one-use pairing code | Tablet or browser-only machine over wildcard HTTPS |
+| **Worker** | Version reporting, idle-aware updates, optional outbound task sharing (`0.4.0+`), and optional server Docker preview builds (`0.5.0+`) | Developer laptop sharing a local branch while keeping code, Chromium, agents, and patch approval local |
+
+By default, checkouts and coding agents run on the server. When you want to review an active branch sitting on another machine, use a [hybrid worker](#share-a-local-checkout-from-a-worker) so the code and agent stay where they live, and optionally offload heavy preview builds to [Docker on the server](#build-worker-previews-on-the-server).
+
+---
+
+## Start the server
+
+Prerequisites on the server: **Node.js 22.18+**, **Git**, your project's own toolchain, and Playwright Chromium (plus a local Linux Docker engine if you plan to run [server preview builds](#build-worker-previews-on-the-server)).
+
+> Upgrading from `0.2.x`? Finish active work, stop any running host listeners, and run `design stop` before installing the newer package.
 
 ```sh
 npm install --global @schlessera/agentic-design
@@ -20,147 +45,101 @@ design setup
 design server
 ```
 
-Open the printed address on this computer. From another terminal under the same user, run `design server invite browser desktop`. Paste the one-use code into Studio within five minutes. Open a trusted checkout or start a project. Leave the foreground server running.
+Leave the foreground server running. By default it listens on `127.0.0.1:4545` and shares the local Rust service and data under the same `DESIGN_HOME` (use a separate private absolute `DESIGN_HOME` directory if you want completely independent installations).
 
-The server listens on `127.0.0.1:4545` by default. It shares the local Rust service and its data with other commands using the same `DESIGN_HOME`. Use a separate private absolute directory for each independent installation. Ctrl+C stops the foreground gateway. After stopping it, use `design stop` to stop the local service too.
-
-## A2 · Connect across a tailnet
-
-Use a private HTTPS reverse proxy approved for your network. Point it at `http://127.0.0.1:4545` and preserve the original HTTP Host, Origin and Authorization headers. Forward the entire origin, including POST requests, with at least 12 MiB request capacity. Allow 64 MiB on `/network/worker/result` for sharing and 161 MiB on `/network/build` for server builds. Allow at least 700 seconds for a build response. Disable caching and keep the service off the public internet. The CLI leaves DNS, TLS, firewall and Tailscale settings unchanged.
-
-**One HTTPS hostname** is sufficient for a paired client, including Studio, MCP and workers. For example, with a private Tailscale Serve route, replace the example hostname with its actual HTTPS name. Stop the foreground test before starting another gateway on the same port.
+To test it on the same machine, open the printed address in a browser, then generate a one-use browser code from a second terminal under the same OS user and paste it within five minutes:
 
 ```sh
-# On the server
+design server invite browser desktop
+```
+
+<p align="center">
+  <img src="../assets/docs/server-pair.png" width="84%" alt="Studio browser pairing screen showing the server invite command and one-use pairing code input">
+</p>
+
+Press `Ctrl+C` to stop the foreground gateway, then run `design stop` if you also want to stop the underlying local service.
+
+---
+
+## Connect across a private network
+
+Put an approved private HTTPS reverse proxy (such as Tailscale Serve, Caddy, or Nginx inside your VPN or tailnet) in front of `http://127.0.0.1:4545`. Keep the server off the public internet.
+
+**Reverse proxy checklist:**
+- Preserve the original `Host`, `Origin`, and `Authorization` headers.
+- Forward the entire origin, including `POST` requests, and disable response caching.
+- Allow at least **12 MiB** request bodies for ordinary Studio usage, **64 MiB** on `/network/worker/result` for task sharing, and **161 MiB** on `/network/build` for server preview builds.
+- Allow at least **700 seconds** for a server build response (and keep ordinary preview timeouts generous).
+- The CLI never modifies your DNS, TLS, firewall, or Tailscale configuration.
+
+### Option A: Paired laptop client (one HTTPS hostname)
+
+One private HTTPS hostname (such as a standard Tailscale Serve route) is all you need for paired clients, remote CLI/MCP, and outbound workers.
+
+On the server:
+
+```sh
 design server --origin https://design.example.ts.net
-# In another terminal on the server
+# In a second terminal on the server:
 design server invite client laptop
 ```
 
+On the reviewing laptop:
+
 ```sh
-# On the laptop
 npm install --global @schlessera/agentic-design
 design client pair office https://design.example.ts.net
 design client office studio
 ```
 
-Paste the code when pairing. Open the temporary link printed by the last command and keep that process running. The client handles local browser connections on a random loopback port and relays requests to the paired server over HTTPS. Each preview has its own `*.localhost` origin. The laptop needs no project checkout, browser automation installation or inbound network rule. On WSL2, the Windows browser needs localhost forwarding.
+Paste the invitation code when prompted, open the temporary link printed by `design client office studio`, and keep that process running. The client binds a local browser relay on a random loopback port and tunnels over HTTPS to the server. Each preview runs on its own `*.localhost` origin, so the laptop needs no Git checkout, no Chromium installation, and no inbound firewall rule. On WSL2, make sure Windows localhost forwarding is enabled.
 
-**Browser-only devices** need an additional private wildcard DNS name and matching TLS certificate. Route both the control hostname and wildcard hosts to the same loopback listener. Use a separate preview zone outside the control hostname. A certificate for a single Tailscale hostname does not cover this wildcard.
+### Option B: Browser-only devices such as tablets (wildcard HTTPS)
+
+To open Studio directly in a browser without installing the CLI on that device, configure a second private wildcard DNS zone and matching TLS certificate outside your control hostname (note that a single-host Tailscale certificate does not cover a wildcard). Route both the control hostname and wildcard preview hosts to `http://127.0.0.1:4545`:
 
 ```sh
 design server --origin https://design.example.com --previews 'https://*.previews.example.com'
-# In another server terminal
+# In a second terminal on the server:
 design server invite browser tablet
 ```
 
-Visit `https://design.example.com` and enter the browser invitation. Each revision has a separate HTTPS origin. Without the wildcard, the single HTTPS address displays instructions for the local client.
+Open `https://design.example.com` on the tablet and paste the browser code. Each revision renders on its own HTTPS origin inside the wildcard zone. Without `--previews`, opening the single HTTPS origin in an unpaired browser displays instructions for connecting via `design client`.
 
-## A3 · Use T3 Code, Pi or the CLI
+---
 
-For automatic feedback, start the listener on the machine that owns the checkout, using the same profile as that machine's design task. The coding conversation needs access to its checkout and task files.
+## Share a local checkout from a worker
 
-```sh
-design connect t3 --url http://127.0.0.1:3773/mcp --task TASK_ID
-```
+<a id="a7--review-a-checkout-on-another-machine"></a>
 
-Use the actual local MCP address or a private HTTPS MCP endpoint for your T3 instance. The listener uses the authorized T3 MCP connection. A Tailscale IP served over plain HTTP does not meet the OAuth transport requirement. See [guided connections](../adapters/hosts/README.md#guided-connection) for proxy setup and session selection. For Pi, use `design connect pi --task TASK_ID`. A connected listener can start paid model turns.
+Task sharing requires **0.4.0 or later** on the server, the worker machine, and any client running Studio. Existing `0.3.1` workers keep update-only permissions until re-paired with `--share`.
 
-For manual review from a paired computer, run `design client office call task.list`. Use `design client office call feedback.submit -` to read JSON from stdin. Register this stdio command in a trusted agent host on the client to expose the same server tasks.
+When you have a dirty branch on your laptop, you can share just that design task into central Studio without pushing unfinished commits or opening inbound network ports. The laptop initiates all HTTPS requests outbound to the server and continues to run Chromium, the coding agent, and patch verification locally. It also builds previews locally unless you explicitly opt a checkout into [server preview builds](#build-worker-previews-on-the-server).
 
-```json
-{"mcpServers":{"agentic-design":{"command":"design","args":["client","office","mcp"]}}}
-```
+<p align="center">
+  <img src="../assets/readme/studio-hybrid.png" width="96%" alt="Private central Studio showing server projects alongside live shared worker checkouts from macbook-pro and linux-dev, including remote preview build labels">
+</p>
 
-Remote agent tools support feedback, comparison, inline evidence, checks and delegated decisions. Draft editing, builds from working directories and host attachment require access on the checkout machine. The MCP tools cannot approve checkout writes. Use the paired Studio or a terminal on the checkout machine for reviewer decisions. Session imports and source ZIP exports stay local.
+### 1. Pair the worker once
 
-## A4 · Keep it running
-
-On Linux with a systemd user manager, preview the service definition, then repeat with `--yes` to enable it now and on user-manager startup. Use a persistent npm or standalone installation. Include the same origin and preview flags as in the foreground test.
-
-```sh
-design server install --origin https://design.example.ts.net --auto-update
-design server install --origin https://design.example.ts.net --auto-update --yes
-design server status
-```
-
-The service restarts on exit. Startup before login requires the OS to keep that user's manager running. The installer does not change lingering. To disable and remove only the managed unit, use `design server uninstall --yes`. Profiles and projects remain. On other platforms use foreground mode with your preferred supervisor.
-
-## A5 · Coordinate upgrades from Studio, the server or a worker
-
-In a paired Studio, hover over the arrow in the header or focus it with the keyboard. A blue dot means an update is available. The panel shows the release notes, a link to the full changelog and each worker and server version. The server checks the stable npm release while Studio is open, normally every 30 minutes. It fetches release notes from the project's public GitHub repository when a newer release is available.
-
-To let a trusted operator start updates, issue a new invitation on the server. Choose the command for the way that operator connects.
-
-```sh
-design server invite browser tablet --admin
-design server invite client laptop --admin
-```
-
-Existing and ordinary invitations can view update status. Only a browser or client paired with an administrator invitation can start an update in Studio. The grant belongs to the device and applies to its Studio sessions. CLI and MCP agent calls cannot start a Studio update.
-
-Click the arrow once to update to the displayed release. On a touchscreen, tap the arrow, then **Update network**. This approves that version on the server and queues connected workers with automatic updates enabled. The server verifies the release again before starting. You can close the tab after the request is accepted.
-
-A worker uses a separate invitation with permission to request an update and see versions. It cannot open server projects. Pair it on each machine that should follow releases, using the same profile directory as the local installation it will update. Choose a different profile name from the Studio client.
-
-```sh
-# On the server
-design server invite worker laptop-updates
-
-# On the laptop
-design worker pair updates https://design.example.ts.net
-design worker updates --auto-update
-```
-
-For a Linux background worker, replace the last command with `design worker install updates --auto-update --yes`. Use `design worker status` and `design worker uninstall --yes` to manage it.
-
-| Action | Server terminal | Worker terminal |
-| --- | --- | --- |
-| See the target, versions and last contact | `design server versions` | `design worker updates versions` |
-| Check npm without changing the target | `design server upgrade` | `design worker updates upgrade` |
-| Request the latest stable release | `design server upgrade --yes` | `design worker updates upgrade --yes` |
-| Accept the target once on this machine | `design server sync --yes` | `design worker updates sync --yes` |
-
-Alternatively, run **one** upgrade command. It sets the same shared target and queues the initiating node. If a worker requests the release and the server is in manual mode, approve it in Studio or run `design server sync --yes`. Keep the corresponding server or worker running to process its queue.
-
-Workers update one at a time in pairing order. Each must report back on the requested release before the next machine starts. The server restarts last. A participating worker that goes offline pauses the rollout until it reconnects. A worker already offline when the rollout starts can catch up afterwards. Manual workers need local approval with `design worker updates sync --yes`. A client without a worker can run `design client office sync --yes` after the server finishes. Reopen existing client Studio and MCP processes when convenient to load the new software.
-
-Each machine fetches the official npm CLI and matching native binary, checks SHA-512 integrity and version, and stages the pair in `DESIGN_HOME/network/releases`. No global installation is overwritten. Downloads require access to the public npm registry. Failed downloads retry and leave the installed release active.
-
-Activation waits for idle. The panel shows why a machine is waiting. Active requests, builds, refreshes and agent work can delay the restart. Finish and stop a workspace-managed Pi session when ready. Close any direct local workspace tabs opened with `design studio` or a local task link. Their polling keeps the local service busy for 30 seconds after the last request. CLI edits between commands have a 30-second grace period and draft files remain on disk.
-
-A network Studio tab can stay open. Recent editing pauses activation for 15 seconds. The tab reconnects to the same address after the server restarts, keeping the open project, live previews and unsent feedback in the tab. Leave the tab open to retain unsent changes. Saved work and rollout progress survive closing the tab.
-
-If an upgrade needs recovery, stop the managed processes and use `DESIGN_SKIP_UPGRADE=1 design --version` to check the original installer version. The same override works for other commands. Keep the original installation available. A launcher override does not revert project data. Use `design update` separately to refresh project skills.
-
-## A6 · Manage access
-
-Only issue browser and client codes to trusted operators. Both grant full Studio access to every project in the profile, including permission to authorize server-side builds, paid agent sessions and patch application. A paired client has Studio access even though its agent tools are narrower. Use a dedicated OS user and profile when appropriate.
-
-`design server devices` lists device IDs, roles and expiry. Credentials expire after 30 days. Run `design server revoke DEVICE_ID` to cut access, including previously issued preview links. To renew a client or worker, forget its old local profile and pair a fresh invitation. `design client forget office` and `design worker forget updates` remove only the local copy. **Forget this browser** clears its local session. For a lost device always revoke on the server.
-
-## A7 · Review a checkout on another machine
-
-Task sharing requires version 0.4.0 or later on the server, the checkout machine and any client running Studio. Existing 0.3.1 workers keep their update-only permissions. Pair a new worker with `--share` to enable task sharing.
-
-Suppose your laptop has a local branch with uncommitted changes. Pair the laptop as a worker and share just that design task. Review it beside server projects in the same Studio. The laptop runs Chromium, the coding agent and patch verification. It also builds the previews unless you enable [server builds](#a8--build-worker-previews-on-the-server). Each task has one authoritative checkout and one local design service. You can run the worker behind a firewall because it initiates all requests to the server. Allow up to 64 MiB per POST on `/network/worker/result` for large comparisons and exports. Individual worker preview files and downloads are limited to 32 MiB.
-
-**A7.1 · Pair once.** On the server, issue a separate worker invitation with permission to publish tasks.
+Issue a worker invitation with task-sharing permission on the server (add `--builds` too if you also want optional server Docker builds):
 
 ```sh
 design server invite worker laptop --share
 ```
 
-On the laptop, use the same private `DESIGN_HOME` for the worker and local coding commands. Paste the invitation at the pairing prompt. The worker can replace an update-only worker on this machine. Keep one running worker per profile.
+On the laptop, pair using the **same private `DESIGN_HOME`** as your local coding commands and keep one worker running per profile (a shared worker can replace an update-only worker on the same machine):
 
 ```sh
 design worker pair projects https://design.example.ts.net
 design worker projects --auto-update
 ```
 
-Leave that process running or use `design worker install projects --auto-update --yes` with a Linux user service. Omit `--auto-update` for manual activation. A separate client or browser pairing is needed for Studio access.
+Omit `--auto-update` if you prefer manual upgrade approval, or run `design worker install projects --auto-update --yes` on Linux for a background user service. Note that a worker pairing cannot open Studio itself; pair a separate client or browser for Studio access.
 
-**A7.2 · Select a task.** In another terminal on the laptop, open a trusted Git checkout or use an existing local task. Run `design setup` on this machine if you have not installed Chromium. Copy the local ID printed by `design open`.
+### 2. Share a local task
+
+In another terminal on the laptop, open a trusted Git checkout (run `design setup` first if Chromium is not installed on the laptop yet) and publish the local `TASK_ID`:
 
 ```sh
 design open . --trust
@@ -168,25 +147,39 @@ design worker projects share TASK_ID
 design worker projects shares
 ```
 
-Only share with a trusted server. All of its Studio reviewers can see the task, conversation, paths, preview assets, evidence and patch diffs, including uncommitted feature changes. They can request refreshes, make design decisions and run configured verification checks. Feedback can start paid turns when a local agent is connected. The checkout and Git index stay on the laptop.
+> **Trust boundary:** Only share with a trusted server. Every Studio reviewer on that server can see the shared task, conversation, file paths, previews, evidence, and patch diffs (including uncommitted changes), request refreshes, lock directions, and run configured verification checks. Feedback can trigger paid turns when a local agent is connected. Individual worker preview files and downloads are capped at **32 MiB**, and the proxy should allow up to **64 MiB** per `POST` on `/network/worker/result`.
 
-**A7.3 · Review and deliver.** Open Studio through [A2](#a2--connect-across-a-tailnet). Choose the project marked **Worker · laptop**. Use the shared `id` returned by `share` for paired CLI or MCP calls. On the laptop, keep using the original `taskId` for local calls, drafting and `design connect t3 --task TASK_ID` or `design connect pi --task TASK_ID`. Host attachment, cross-task operations and project administration stay local.
+### 3. Review centrally, approve writes locally
 
-Prepare and verify the patch in Studio. By default run `design apply TASK_ID PATCH_ID` on the laptop to review and approve the change. To allow Studio reviewers to confirm application and undo on the laptop, share with `--allow-apply`. Changing this permission requires unsharing and sharing again. The same source drift, review and delivery checks apply either way.
+In Studio, shared tasks appear labeled **`Worker · laptop`** beside server projects.
 
-**A7.4 · Disconnect or withdraw.** The server retains the last reviewer view under its private `DESIGN_HOME/network/shared`. While the worker is offline you can read the last synced conversation and keep drafting in the open tab. Live previews, sending and delivery require the worker. If a response is lost, inspect the task or patch on reconnect. Retrying the same feedback request returns the original receipt. Back up the worker profile and checkout separately.
+- **In central Studio / paired CLI or MCP:** use the shared network `id` returned by `share`.
+- **On the laptop:** keep using the local `TASK_ID` for drafting and for `design connect t3 --task TASK_ID` or `design connect pi --task TASK_ID`. Host attachment, cross-task operations, and project administration stay local.
+- **Applying patches:** Reviewers can prepare and verify the patch in Studio. By default, applying or undoing changes on disk requires local confirmation on the laptop (`design apply TASK_ID PATCH_ID`). To permit Studio reviewers to apply and undo directly, share with `--allow-apply` (changing this flag requires unsharing and sharing again).
+
+### 4. Disconnect or unshare
+
+While a worker is offline, the server keeps the last synced view under `DESIGN_HOME/network/shared` so reviewers can still read conversation history and draft feedback in an open tab; live previews, sending, and delivery wait until the worker returns. Retrying an interrupted feedback request returns the original receipt safely. Back up the worker profile and checkout separately.
+
+To revoke sharing immediately:
 
 ```sh
 design worker projects unshare TASK_ID
 ```
 
-Unsharing removes local permission immediately. Work already running may finish. If the server is unreachable, reconnect the worker to remove the cached view or revoke the worker on the server. Sharing again gives the task a new network ID. Old links stay invalid.
+If the server is unreachable when you unshare, reconnect later to purge the cached view or revoke the worker on the server. Sharing the task again later assigns a new network ID and leaves old links invalid.
 
-## A8 · Build worker previews on the server
+---
 
-Use version 0.5.0 or later on both machines. This is optional for trusted Git checkouts. Sharing a task and sending its source for a build require separate permissions. An existing worker keeps its original permissions.
+## Build worker previews on the server
 
-**A8.1 · Prepare the server.** Run the following as the account running the server, with a local Linux Docker engine. Rebuild the image when the packaged adapters change. Only grant build access to machines you trust to run code on this server. Project code has network access for dependency installation.
+<a id="a8--build-worker-previews-on-the-server"></a>
+
+Offloading worker preview builds to Docker on the central server requires **0.5.0 or later** on both machines and is strictly opt-in per trusted Git checkout. Task sharing (`--share`) and remote preview builds (`--builds`) are separate permissions; existing workers keep their original grants.
+
+### 1. Prepare Docker on the server
+
+Run this under the account running `design server` with a local Linux Docker engine (rebuild the image whenever packaged adapters change):
 
 ```sh
 APP="$(design runtime)"
@@ -194,9 +187,13 @@ docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:
 design server invite worker laptop --builds --share
 ```
 
-Omit `--share` for builds alone. For rootless Docker, set `DOCKER_HOST` to the local Unix socket before starting the server or running `design server install`. For example, use `export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"` if that is your engine's socket. The managed server unit records that setting at install time. Preview and reapply the same install command with your existing flags to update an older unit while idle.
+Omit `--share` if the worker should offload builds without sharing tasks into Studio.
 
-**A8.2 · Authorize one checkout.** On the laptop, pair under a fresh profile name. Use the same private `DESIGN_HOME` as the local task. Run these commands at the Git checkout root. The first `server` command previews the grant.
+> **Trust and rootless Docker notes:** Only grant `--builds` to machines you trust to execute code on the server; project build containers have network access for dependency installation. For rootless Docker, export `DOCKER_HOST` to your local Unix socket (for example `export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"`) before starting `design server` or running `design server install`. The `systemd` unit installer records `DOCKER_HOST` at install time (preview and reapply your install command while idle to update an older unit).
+
+### 2. Authorize a specific checkout on the laptop
+
+Pair the worker under a fresh profile name using the same private `DESIGN_HOME` as your local tasks, then authorize the Git checkout root (the first `server` command previews the grant without changing anything):
 
 ```sh
 design worker pair projects https://design.example.ts.net
@@ -205,17 +202,169 @@ design worker projects builds . server --yes
 design worker projects builds .
 ```
 
-This authorizes **all future preview builds for this checkout**, including automatic refreshes and agent drafts. Each sends a snapshot with tracked files, uncommitted changes, non-ignored untracked files, the draft and build settings. Git history and the index stay local. Relative links within the snapshot are supported when they point directly to regular files or directories. External or chained links and common private or generated paths such as `.npmrc`, `.env`, `*.pem` and `node_modules` block a build. There is no secret-content scan. Keep sensitive data out of preview inputs.
+Authorizing a checkout applies to **all future preview builds for that checkout**, including automatic refreshes and agent drafts.
 
-**A8.3 · Build and review.** Open a project normally with `design open . --trust` or build a draft from your coding conversation. The checkout service sends the build directly to the paired server. For shared review, also run the worker and share the task as in A7. The server returns the built site. The checkout machine runs Chromium and keeps the evidence. Studio shows the configured server and where each revision was built. Project checks, the agent and patch delivery still run on the checkout machine.
+**What gets sent (and what stays blocked):**
+- Each build sends a snapshot containing tracked files, uncommitted changes, non-ignored untracked files, the draft, and build settings. Git history and the staging index stay local.
+- Relative symlinks inside the snapshot are supported when they point directly to regular files or directories.
+- External or chained symlinks and common private or generated paths (`.npmrc`, `.env`, `*.pem`, `node_modules`) block the build automatically. There is no secret-content scanner, so keep sensitive files out of preview inputs.
 
-The server accepts two concurrent builds. Each container has a ten-minute deadline, two CPUs, 4 GiB of memory and a 512-process limit. Source snapshots allow 160 MiB compressed and 256 MiB unpacked. Built sites allow 32 MiB compressed and 128 MiB unpacked. Both allow 64 MiB per file and 50,000 entries. The gateway removes the temporary job after completion or cancellation and recovers interrupted jobs on restart. The shared reviewer view from A7 is stored separately.
+### 3. Build, review, and container limits
 
-**A8.4 · Retry or disable.** A busy or unreachable server, missing Docker image or expired permission interrupts the build. There is no automatic local fallback. Restore the connection or permission and retry the draft on the checkout machine. After an interrupted comparison refresh, the last comparison remains available. Choose **Retry refresh** in Studio. To switch future builds back to the checkout machine, run the last command below.
+Open the checkout normally with `design open . --trust` or build a draft from your coding agent. The local service sends the snapshot directly to the paired server, which runs the build inside Docker and returns the static preview bundle. **Chromium, visual evidence, the coding agent, patch verification, and patch delivery stay on the checkout machine.** Studio displays both the configured build server and where each individual revision was built.
+
+| Resource | Server build limit |
+| :--- | :--- |
+| **Concurrency** | 2 concurrent builds per server |
+| **Container bounds** | 10-minute deadline · 2 CPUs · 4 GiB RAM · 512 processes |
+| **Source snapshot** | 160 MiB compressed · 256 MiB unpacked |
+| **Built preview site** | 32 MiB compressed · 128 MiB unpacked |
+| **Per-file and entry caps** | 64 MiB per file · 50,000 entries (source and built output) |
+
+Temporary build jobs are cleaned up automatically after completion or cancellation and recovered on gateway restart. Shared reviewer views remain stored separately.
+
+### 4. Retry or switch back to local builds
+
+If the build server is busy or unreachable, the Docker image is missing, or the grant expired, the build stops cleanly with **no automatic local fallback**. Fix the connection or permission and retry on the checkout machine (after an interrupted comparison refresh, the previous comparison stays visible and you can click **Retry refresh** in Studio):
 
 ```sh
+# Retry an interrupted draft revision on the checkout machine
 design call preview.build '{"taskId":"TASK_ID","revisionId":"REVISION_ID"}'
+
+# Switch future builds for this checkout back to the local machine
 design worker projects builds . local
 ```
 
-Disabling builds cancels active transfers for this checkout. Unsharing a task affects Studio access only. To change the server or pairing, disable the existing grant first, then authorize the new profile. To withdraw a device's permissions on the server, use `design server revoke DEVICE_ID`.
+Switching back to `local` cancels active build transfers for that checkout immediately (unsharing a task only affects Studio access). To move a checkout to a different server or worker profile, run `builds . local` first and then authorize the new profile. To revoke a worker's build access from the server, run `design server revoke DEVICE_ID`.
+
+---
+
+## Connect T3 Code, Pi, or MCP
+
+Run automatic feedback listeners on the **machine that owns the checkout**, using the same profile as that machine's task so the coding conversation has direct access to the checkout and task files:
+
+```sh
+# Codex in T3 Code (use your local or private HTTPS T3 MCP URL; plain HTTP over Tailscale IP does not satisfy OAuth)
+design connect t3 --url http://127.0.0.1:3773/mcp --task TASK_ID
+
+# Pi terminal
+design connect pi --task TASK_ID
+```
+
+See the [host connection guide](../adapters/hosts/README.md#guided-connection) for OAuth proxy details and session selection.
+
+From any paired **client** machine, you can also inspect tasks, submit feedback, or expose the server's tasks to a local agent over stdio MCP:
+
+```sh
+design client office call task.list
+design client office call feedback.submit -
+```
+
+```json
+{
+  "mcpServers": {
+    "agentic-design": {
+      "command": "design",
+      "args": ["client", "office", "mcp"]
+    }
+  }
+}
+```
+
+Remote client MCP supports feedback, comparison, inline evidence, checks, and delegated decisions, while draft editing, working-directory builds, host attachment, session imports, and source ZIP exports stay on the checkout machine. MCP tools can never approve checkout writes.
+
+---
+
+## Keep it running on Linux
+
+On Linux with a `systemd` user manager, install a persistent user service from a global npm or standalone installation. Preview the generated unit file first, then pass `--yes` with the exact `--origin` and `--previews` flags you tested in foreground mode:
+
+```sh
+design server install --origin https://design.example.ts.net --auto-update
+design server install --origin https://design.example.ts.net --auto-update --yes
+design server status
+```
+
+To remove only the managed service unit while keeping all profiles and projects intact, run `design server uninstall --yes`. Note that starting before user login depends on your OS user-manager lingering settings, which the installer leaves untouched. On macOS or other platforms, run `design server` under your preferred supervisor.
+
+---
+
+## Coordinate updates from Studio
+
+<a id="a5--coordinate-upgrades-from-studio-the-server-or-a-worker"></a>
+
+Central Studio checks the stable npm release roughly every 30 minutes while open and fetches GitHub release notes when a newer version is available. Hover or focus the update arrow in the Studio header to see the changelog and live version status for the server and every paired worker.
+
+<p align="center">
+  <img src="../assets/docs/rolling-updates.svg" width="100%" alt="Coordinated rolling updates: an admin approves the release in Studio, each automatic worker waits for idle and verifies SHA-512 in pairing order, and the server restarts last without dropping open Studio tabs or unsent drafts">
+</p>
+
+### Enable Studio updates for trusted operators
+
+Every paired device can view update status, while starting an update from Studio requires an **`--admin`** invitation (CLI and MCP agent calls cannot start a Studio update):
+
+```sh
+design server invite browser tablet --admin
+design server invite client laptop --admin
+```
+
+Click the header update arrow (or tap the arrow and **Update network** on touchscreens) to approve the displayed release on the server and queue automatic workers.
+
+<p align="center">
+  <img src="../assets/readme/studio-worker-updates.png" width="100%" alt="Shared worker review in Studio showing remote preview build provenance, local approval command, and the v0.5.0 network update popover with Update network button">
+</p>
+
+### Pair an update-only worker
+
+If a machine should follow coordinated updates without sharing checkouts or building remotely, pair an update-only worker using a profile name distinct from any Studio client on that machine:
+
+```sh
+# On the server:
+design server invite worker laptop-updates
+
+# On the laptop (same DESIGN_HOME as the local installation it updates):
+design worker pair updates https://design.example.ts.net
+design worker updates --auto-update
+```
+
+For a Linux background worker, use `design worker install updates --auto-update --yes` (managed with `design worker status` and `design worker uninstall --yes`).
+
+### Terminal update commands
+
+| Action | Server terminal | Worker terminal |
+| :--- | :--- | :--- |
+| Check target, versions, and last contact | `design server versions` | `design worker updates versions` |
+| Check npm without starting a rollout | `design server upgrade` | `design worker updates upgrade` |
+| Start rollout to latest stable release | `design server upgrade --yes` | `design worker updates upgrade --yes` |
+| Approve target once in manual mode | `design server sync --yes` | `design worker updates sync --yes` |
+
+Running `upgrade --yes` on either the server or a worker sets the same shared target and queues the initiating machine.
+
+### How idle-aware activation and recovery work
+
+- **Sequential safety:** Connected automatic workers upgrade one at a time in pairing order and must report back on the target release before the next machine starts. Offline workers at rollout start catch up later; a participating worker that drops offline pauses the rollout until it reconnects. Manual workers wait for `sync --yes`. Clients without a worker can run `design client office sync --yes` after the server finishes and reopen client processes when convenient.
+- **No interrupted work:** Each machine stages the verified npm pair (checked with SHA-512) under `DESIGN_HOME/network/releases` without overwriting global npm installs. Activation waits for active requests, preview builds, refreshes, and agent work to settle. Close direct local tabs opened with `design studio` (their polling keeps the local service busy for 30 seconds after the last request), and stop any Studio-managed Pi session when ready. CLI edits have a 30-second grace period while keeping draft files on disk.
+- **Zero-disruption Studio tabs:** Network Studio tabs can stay open. Recent editing pauses server activation for 15 seconds, and once the server restarts, open tabs reconnect automatically with open projects, previews, and unsent drafts intact.
+- **Instant fallback:** If an upgrade ever needs recovery, stop managed processes and run commands with `DESIGN_SKIP_UPGRADE=1` (for example `DESIGN_SKIP_UPGRADE=1 design --version`) to bypass staged releases and fall back to the original installation. Keep your base installation in place, and run `design update` separately to refresh project skills.
+
+---
+
+## Manage device access
+
+Only issue **browser** and **client** invitations to trusted operators. Both grant full Studio access across every project in that profile, including starting builds, launching paid agent sessions, and applying patches on server checkouts. Use a dedicated OS user and `DESIGN_HOME` profile whenever you want stronger isolation.
+
+Device credentials expire automatically after **30 days**.
+
+```sh
+# List active device IDs, roles, and expiry on the server
+design server devices
+
+# Immediately revoke a device (invalidates preview links and build grants too)
+design server revoke DEVICE_ID
+
+# Remove only the local profile on a client or worker
+design client forget office
+design worker forget updates
+```
+
+To clear a browser session locally, click **Forget this browser** in the Studio header. For any lost or compromised device, always run `design server revoke DEVICE_ID` on the server.
