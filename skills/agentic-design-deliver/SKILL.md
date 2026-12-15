@@ -5,7 +5,7 @@ description: Prepare, inspect or verify a patch from a locked Agentic Design rev
 
 # Deliver the reviewed revision
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.5.0`. MCP exposes operations such as `patch.prepare` as `design_patch_prepare`. Custom verification commands require the trusted CLI. Design delegation alone grants no permission to write, stage, commit, push or publish.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.6.0`. MCP exposes operations such as `patch.prepare` as `design_patch_prepare`. Custom verification commands require the trusted CLI. Design delegation alone grants no permission to write, stage, commit, push or publish.
 
 ## Establish scope
 
