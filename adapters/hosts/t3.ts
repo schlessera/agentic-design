@@ -130,7 +130,7 @@ async function main(argv: string[]) {
     ? { ...task, host: "t3", mode: mode as Task["mode"], sessionId, marker }
     : { ...task, host: "t3" };
   if (attach) checkTask(target, "t3", sessionId, process.cwd());
-  const client = new Client({ name: "agentic-design", version: "0.1.0" });
+  const client = new Client({ name: "agentic-design", version: "0.1.1" });
   const ac = new AbortController();
   const stop = () => ac.abort();
   process.once("SIGINT", stop);

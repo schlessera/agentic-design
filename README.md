@@ -7,7 +7,7 @@
 **A local spatial design workspace driven by your coding agent.**  
 Explore real UI directions side by side, cover every state in place, and land one verified Git patch—without throwaway mockups or design handoffs.
 
-[![Version](https://img.shields.io/badge/version-0.1.0_RC-2f56d9?style=flat-square)](docs/milestones.md)
+[![Version](https://img.shields.io/badge/version-0.1.1-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
 [![License](https://img.shields.io/badge/license-Apache--2.0-14825b?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/React_%26_Vue-Storybook_%26_Histoire-334155?style=flat-square)](docs/product-spec.md)
 [![Platforms](https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_WSL2-local--first-64748b?style=flat-square)](packaging/README.md)
@@ -114,7 +114,7 @@ Once every required state passes visual review in both **Component** and **Scree
 
 ## Quick start
 
-> **Release status (`0.1.0` local release candidate):** Public npm packages are pending publication; try the full release candidate today from source (below) or [build a local archive](packaging/README.md#build-from-source). Linux x64 and WSL2 (including Windows Edge recovery after service restart) have been exercised; [native macOS validation](packaging/README.md#native-macos-release-check) and [WSL2 distribution-restart recovery](packaging/README.md#native-wsl2-release-check) remain pending. The workspace runs locally without a model provider; generating new designs requires a coding agent.
+> [Install via npm](#install-via-npm-or-github-releases), start from source or [build a local archive](packaging/README.md#build-from-source). The workspace runs locally without a model provider. Generating new designs requires a coding agent. [Native macOS validation](packaging/README.md#native-macos-release-check) and [WSL2 distribution-restart recovery](packaging/README.md#native-wsl2-release-check) remain pending.
 
 ### Start from source
 
@@ -140,7 +140,7 @@ Open the private one-use pairing link printed in your terminal to launch the loc
 - **Start from scratch** creates a persistent standalone project (HTML+CSS, React, Vue, React/Vue + [UI SDK](https://ui-sdk.dev/), or a trusted Git template) with no `Current` baseline tile by default. You can also turn off `Current` for greenfield features inside an existing repo. Personal defaults live in `$DESIGN_HOME/settings.json`, for example `{"newProject":{"starter":"react-ui-sdk","explorer":"storybook","execution":"native"}}`.
 - **Import** opens a portable Agentic Design session ZIP (standalone or paired with a matching checkout) or a downloaded **Claude Design** HTML/ZIP archive.
 
-### Install via npm or GitHub Releases *(once published)*
+### Install via npm or GitHub Releases
 
 Requires Node.js `22.18+` on macOS or glibc Linux (including WSL2). npm installs the prebuilt native Rust binary for your CPU without compiling locally:
 
@@ -155,7 +155,7 @@ design setup
 design studio
 ```
 
-Each [GitHub release](https://github.com/schlessera/agentic-design/releases) will also include a [standalone archive](packaging/README.md#install-from-an-archive) containing the same binary.
+Each [GitHub release](https://github.com/schlessera/agentic-design/releases) also includes a [standalone archive](packaging/README.md#install-from-an-archive) containing the same binary.
 
 ### From the CLI
 
