@@ -18,7 +18,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tower::ServiceExt;
@@ -28,6 +28,7 @@ pub struct Service {
     pub(crate) store: Arc<Store>,
     pub(crate) jobs: Jobs,
     hosts: crate::hosts::Hosts,
+    drain: RwLock<Option<Instant>>,
     host: String,
     secret: String,
     codes: Mutex<HashMap<String, (String, Instant)>>,
@@ -63,6 +64,33 @@ impl Service {
     }
 
     fn call(self: &Arc<Self>, op: &str, input: &Value, token: &str) -> Result<Value> {
+        // An opted-in update must not interrupt a build, a managed conversation
+        // or a write. Hold the read guard through the entire request, including
+        // delegated calls. Expire the pause if the updater itself dies.
+        if op == "service.drain" && token == self.secret {
+            let Ok(mut drain) = self.drain.try_write() else {
+                return Ok(json!({"ready":false}));
+            };
+            for id in self.store.ids()? {
+                let t = self.store.get(&id)?;
+                if t.workspace_pi
+                    || t.refresh["status"] == "building"
+                    || t.revisions.iter().any(|r| r.status == "building")
+                    || (t.host != "cli"
+                        && t.events.iter().any(|e| e.status == "received")
+                        && self.store.view(&t, false)?["connected"] == true)
+                {
+                    return Ok(json!({"ready":false}));
+                }
+            }
+            *drain = Some(Instant::now());
+            return Ok(json!({"ready":true}));
+        }
+        let drain = self.drain.read().unwrap();
+        ensure!(
+            op == "service.status" || drain.is_none_or(|t| t.elapsed() > Duration::from_secs(30)),
+            "Updating the service. Retry shortly."
+        );
         if op == "workspace.pair" {
             let (task, when) = self
                 .codes
@@ -533,6 +561,7 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
         store: Arc::new(Store::open(home.to_owned(), port)?),
         jobs: Jobs::default(),
         hosts: crate::hosts::Hosts::default(),
+        drain: RwLock::default(),
         host: format!("127.0.0.1:{port}"),
         secret: id(),
         codes: Mutex::default(),

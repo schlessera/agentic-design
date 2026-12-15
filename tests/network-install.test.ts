@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { test, type TestContext } from 'node:test'
+import { gunzipSync, gzipSync } from 'node:zlib'
+import { latest, newer, stage } from '../scripts/network-install.ts'
+
+const registry = 'https://registry.npmjs.org/'
+const cli = '@schlessera/agentic-design'
+const native = cli + '-' + process.platform + '-' + process.arch
+const version = '0.10.2'
+const script = `#!/bin/sh
+test "$1" = --version || exit 1
+test "$DESIGN_SKIP_UPGRADE" = 1 || exit 1
+test -z "$DESIGN_ROOT" || exit 1
+echo 'design ${version}'
+`
+
+function fixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), 'design release '))
+  t.after(() => rmSync(root, { force: true, recursive: true }))
+  const home = join(root, 'profile')
+  const releases = join(home, 'network/releases')
+  const target = join(releases, version)
+  const effects = join(root, 'lifecycle-script')
+  const responses = new Map<string, Buffer>()
+  const requests: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, opts: RequestInit) => {
+    assert.equal(opts.redirect, 'error')
+    assert.ok(url.startsWith(registry))
+    requests.push(url)
+    const bytes = responses.get(url)
+    return bytes ? new Response(new Uint8Array(bytes)) : new Response(null, { status: 404 })
+  })
+
+  function pack(name: string, changes: { record?: object; binary?: string; link?: boolean } = {}) {
+    const base = join(root, name)
+    const source = join(base, 'package')
+    const write = (path: string, text: string) => {
+      mkdirSync(dirname(join(source, path)), { recursive: true })
+      writeFileSync(join(source, path), text, { mode: path === 'design' ? 0o755 : 0o644 })
+    }
+    const pkg = {
+      name, version,
+      scripts: { postinstall: 'touch "' + effects + '"' },
+      ...(name === cli ? { type: 'module', optionalDependencies: { [native]: version } } :
+        { os: [process.platform], cpu: [process.arch], libc: ['glibc'] }),
+      ...changes.record,
+    }
+    write('package.json', JSON.stringify(pkg))
+    if (name === cli) {
+      write('scripts/network.js', 'export {}')
+      write('web/dist/index.html', '<p>Studio</p>')
+      write('node_modules/playwright/cli.js', '//'.repeat(170_000))
+      if (changes.link) symlinkSync(root, join(source, 'linked'))
+    } else write('design', changes.binary ?? script)
+    // Generate independent POSIX archives with the system tar, like npm's regular-file bundles.
+    const bytes = execFileSync('tar', ['--format=ustar', '-czf', '-', '-C', base, 'package'],
+      { env: { ...process.env, COPYFILE_DISABLE: '1' } })
+    return publish(name, bytes)
+  }
+
+  function publish(name: string, bytes: Buffer) {
+    const tarball = registry + name + '/-/' + name.split('/')[1] + '-' + version + '.tgz'
+    const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64')
+    const record = { name, version, dist: { tarball, integrity } }
+    responses.set(tarball, bytes)
+    responses.set(registry + name + '/' + version, Buffer.from(JSON.stringify(record)))
+    if (name === cli) responses.set(registry + name + '/latest', Buffer.from(JSON.stringify(record)))
+    return { bytes, record }
+  }
+  return { root, home, releases, target, effects, responses, requests, pack, publish }
+}
+
+test('update ordering uses the same canonical stable versions as the native launcher', () => {
+  assert.equal(newer('0.10.0', '0.9.9'), true)
+  assert.equal(newer('0.10.0', '0.10.0'), false)
+  assert.equal(newer('1.0.0', '0.99.99'), true)
+  assert.equal(newer('1.0.19', '1.0.20'), false)
+  assert.equal(newer('1.0.19', '1.0.9'), true)
+  for (const invalid of ['', '1.0', '1.2.3.4', '01.2.3', 'v1.2.3', '1.2.3-beta', '1.2.3+build',
+    '4294967296.0.0', '1.2.3/..', '../0.3.1', 'latest', ' 0.3.0', '1.2.3\n']) {
+    assert.throws(() => newer(invalid, version), /stable version/)
+    assert.throws(() => newer(version, invalid), /stable version/)
+  }
+})
+
+test('stages an official release once under concurrent updates without lifecycle scripts or activation', async t => {
+  const { home, releases, target, effects, requests, pack } = fixture(t)
+  pack(cli)
+  pack(native)
+  assert.equal(await latest(), version)
+  await Promise.all([stage(home, version), stage(home, version)])
+  assert.deepEqual(readdirSync(releases), [version])
+  assert.deepEqual(readdirSync(target).sort(), ['design', 'runtime'])
+  assert.equal(lstatSync(target).mode & 0o777, 0o700)
+  assert.equal(lstatSync(join(target, 'design')).mode & 0o777, 0o700)
+  assert.equal(readFileSync(join(target, 'design'), 'utf8'), script)
+  assert.equal(readFileSync(join(target, 'runtime/node_modules/playwright/cli.js'), 'utf8'), '//'.repeat(170_000))
+  assert.equal(readFileSync(join(target, 'runtime/scripts/network.js'), 'utf8'), 'export {}')
+  assert.equal(existsSync(effects), false)
+  assert.equal(existsSync(join(home, 'network/active')), false)
+  requests.length = 0
+  await stage(home, version)
+  rmSync(join(target, 'runtime/scripts/network.js'))
+  await assert.rejects(stage(home, version), /Missing Agentic Design runtime file/)
+  assert.deepEqual(requests, [])
+})
+
+test('refuses registry mismatches, missing native packages and incorrect hashes before publishing', async t => {
+  const { home, releases, responses, pack } = fixture(t)
+  const { record } = pack(cli)
+  const url = registry + cli + '/latest'
+  for (const invalid of [
+    { ...record, version: version + '-rc.1' },
+    { ...record, name: native },
+    { ...record, dist: { ...record.dist, tarball: 'https://example.com/cli.tgz' } },
+    { ...record, dist: { ...record.dist, integrity: 'sha1-fake' } },
+  ]) {
+    responses.set(url, Buffer.from(JSON.stringify(invalid)))
+    await assert.rejects(latest(), /stable version|Unexpected npm package|official npm tarball/)
+  }
+  await assert.rejects(stage(home, version), /404/)
+  const platform = pack(native)
+  for (const info of [record, platform.record]) {
+    const tarball = info.dist.tarball
+    const original = responses.get(tarball)!
+    responses.set(tarball, Buffer.from('unexpected content'))
+    await assert.rejects(stage(home, version), /Incorrect npm tarball integrity/)
+    responses.set(tarball, original)
+  }
+  assert.deepEqual(readdirSync(releases), [])
+})
+
+test('rejects incorrect extracted manifests and native version reports', async t => {
+  const { home, releases, pack } = fixture(t)
+  pack(cli, { record: { optionalDependencies: { [native]: '1.0.0' } } })
+  pack(native)
+  await assert.rejects(stage(home, version), /Incorrect package metadata/)
+  pack(cli)
+  pack(native, { record: { cpu: ['other'] } })
+  await assert.rejects(stage(home, version), /Incorrect package metadata/)
+  pack(native, { binary: script.replace(version, '0.0.0') })
+  await assert.rejects(stage(home, version), /Incorrect Agentic Design binary version/)
+  assert.deepEqual(readdirSync(releases), [])
+})
+
+test('constrained extraction rejects links, escaping names, incomplete data and corrupt headers', async t => {
+  const { home, releases, pack, publish } = fixture(t)
+  const { bytes } = pack(cli)
+  const tar = gunzipSync(bytes)
+  publish(cli, gzipSync(tar.subarray(0, 512)))
+  await assert.rejects(stage(home, version), /Incomplete npm tarball/)
+  const block = tar.subarray(0, 512)
+  block.fill(0, 0, 100)
+  block.write('package/../outside')
+  publish(cli, gzipSync(tar))
+  await assert.rejects(stage(home, version), /Invalid npm tar header/)
+  block.fill(32, 148, 156)
+  block.write(block.reduce((a, b) => a + b).toString(8).padStart(6, '0') + '\0 ', 148)
+  publish(cli, gzipSync(tar))
+  await assert.rejects(stage(home, version), /Invalid npm tar path/)
+  pack(cli, { link: true })
+  await assert.rejects(stage(home, version), /Unsupported npm tar entry/)
+  assert.deepEqual(readdirSync(releases), [])
+})
+
+test('rejects unsafe installation paths before downloading anything', async t => {
+  const { root, home, releases, requests } = fixture(t)
+  await assert.rejects(stage(home, '../0.3.0'), /stable version/)
+  assert.ok(!existsSync(home))
+  mkdirSync(home, { mode: 0o700 })
+  chmodSync(home, 0o755)
+  await assert.rejects(stage(home, version), /private release directory/)
+  chmodSync(home, 0o700)
+  mkdirSync(dirname(releases), { mode: 0o700 })
+  symlinkSync(root, releases)
+  await assert.rejects(stage(home, version), /private release directory/)
+  assert.deepEqual(requests, [])
+})

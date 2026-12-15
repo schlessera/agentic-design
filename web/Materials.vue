@@ -5,7 +5,7 @@ import type { DesignClient, Material, MaterialDetail, MaterialInput, Revision, T
 import { message } from './labels'
 import { settings } from './board'
 
-const props = defineProps<{ task: Task; client: DesignClient; selected?: Revision; disabled?: boolean }>()
+const props = defineProps<{ task: Task; client: DesignClient; selected?: Revision; disabled?: boolean; server?: boolean }>()
 const emit = defineEmits<{ refresh: []; cite: [item: Material]; visit: [id: string] }>()
 const modal = ref<HTMLDialogElement>()
 const busy = ref('')
@@ -161,7 +161,7 @@ function cite() {
     <form v-if="screen === 'add'" @submit.prevent="add">
       <nav>
         <button type="button" :aria-pressed="source === 'upload'" @click="source = 'upload'">Upload</button>
-        <button type="button" :aria-pressed="source === 'file'" @click="source = 'file'">Project file</button>
+        <button v-if="!server" type="button" :aria-pressed="source === 'file'" @click="source = 'file'">Project file</button>
         <button v-if="publicAllowed" type="button" :aria-pressed="source === 'url'" @click="source = 'url'">Web page</button>
       </nav>
       <label>Reference title<input v-model="title" placeholder="Optional" /></label>

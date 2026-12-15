@@ -22,4 +22,6 @@ design doctor
 
 Run `design studio` for the canvas and `design connect mcp` for optional MCP registration. Stop listeners and run `design stop` before upgrading the CLI. Use `design update` to refresh the selected skills and `design uninstall` to remove managed project setup. Add `--global` for the personal scope.
 
+For a central workspace, run `design server --help`. The [private server guide](https://github.com/schlessera/agentic-design/blob/main/packaging/server.md) covers pairing, HTTPS, Linux user services and updates initiated by the server or a worker.
+
 [Usage and examples](https://github.com/schlessera/agentic-design#readme) · [Installation](https://github.com/schlessera/agentic-design/blob/main/packaging/README.md)

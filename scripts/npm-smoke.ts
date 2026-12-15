@@ -8,6 +8,7 @@ import {createServer} from 'node:http'
 import {homedir, tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
 import {createRequire} from 'node:module'
+import {pathToFileURL} from 'node:url'
 import {promisify} from 'node:util'
 import {Client} from '@modelcontextprotocol/sdk/client/index.js'
 import {StdioClientTransport} from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -61,6 +62,39 @@ await once(registry,'listening')
 const address = registry.address()
 assert.ok(address && typeof address !== 'string')
 const origin = 'http://127.0.0.1:' + address.port + '/'
+
+// Exercise the installed updater against the actual unpublished packages.
+// Only this process intercepts registry requests. No alternate registry
+// setting or test-only download path exists in the shipped updater.
+async function checkStage(runtime:string, profile:string, run:(cmd:string,...args:string[])=>Promise<string>) {
+  const {stage} = await import(pathToFileURL(join(runtime,'scripts/network-install.js')).href)
+  const fetch = globalThis.fetch
+  const requested = new Set<string>()
+  try {
+    globalThis.fetch = async (input,options) => {
+      assert.equal(options?.redirect,'error')
+      for (const pkg of packages.slice(0,2)) {
+        const base = 'https://registry.npmjs.org/' + pkg.id
+        const tarball = base + '/-/' + pkg.id.split('/')[1] + '-' + version + '.tgz'
+        if (input === base + '/' + version)
+          return Response.json({...pkg.manifest,dist:{tarball,integrity:pkg.integrity}})
+        if (input === tarball) {
+          requested.add(pkg.id)
+          return new Response(new Uint8Array(pkg.tarball))
+        }
+      }
+      throw new Error('Unexpected updater request')
+    }
+    await stage(profile,version)
+  } finally { globalThis.fetch = fetch }
+  assert.deepEqual(requested,new Set([name,native]))
+  const dir = join(profile,'network/releases',version)
+  const binary = join(dir,'design')
+  assert.equal(await run(binary,'--version'), 'design ' + version)
+  assert.equal(await run(binary,'runtime'), join(dir,'runtime'))
+  assert.match(await run(binary,'server','--help'), /design server/)
+  assert.ok(!existsSync(join(profile,'network/active')))
+}
 
 async function check(mode:'global'|'npx'|'missing') {
   const home = realpathSync(mkdtempSync(join(tmpdir(),'design-npm-')))
@@ -128,6 +162,7 @@ async function check(mode:'global'|'npx'|'missing') {
       assert.ok(existsSync(join(runtime,'node_modules/playwright/cli.js')))
       assert.ok(existsSync(join(runtime,'adapters/hosts/pi.js')))
       assert.match(readFileSync(join(runtime,'adapters/hosts/pi-rpc.js'),'utf8'),/["']\.\/pi\.js["']/)
+      await checkStage(runtime,env.DESIGN_HOME,run)
       const client = new Client({name:'npm-install-test',version:'1'})
       try {
         await client.connect(new StdioClientTransport({command,args:['mcp'],cwd,env}))

@@ -4,7 +4,7 @@ import { ArrowRight, CircleAlert, FolderGit2, LoaderCircle } from '@lucide/vue'
 import type { DesignClient, Task } from '../sdk/client'
 import { message } from './labels'
 
-const props = defineProps<{ task: Task; client: DesignClient }>()
+const props = defineProps<{ task: Task; client: DesignClient; server?: boolean }>()
 const emit = defineEmits<{ open: [id: string, url?: string] }>()
 const dialog = ref<HTMLDialogElement>()
 const checkout = ref('')
@@ -57,7 +57,7 @@ async function go(create = false) {
     <form @submit.prevent="go(true)">
       <h2 id="adapt-title">Adapt to a checkout</h2>
       <p>Compare the locked design with the destination app. The original project stays available. You’ll review the changes before applying a patch.</p>
-      <label>Local checkout<input v-model="checkout" placeholder="/path/to/project" required @input="trusted = false" /></label>
+      <label>{{ server ? 'Server' : 'Local' }} checkout<input v-model="checkout" placeholder="/path/to/project" required @input="trusted = false" /></label>
       <details>
         <summary>Project settings</summary>
         <label>Package directory<input v-model="projectPackage" placeholder="Auto-detect, e.g. packages/ui" /></label>

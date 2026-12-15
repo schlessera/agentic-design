@@ -1,0 +1,122 @@
+import { createInterface } from 'node:readline'
+import { assertNewProfile, listProfiles, loadProfile, removeProfile, saveProfile, validateOrigin, type Role } from './network-auth.ts'
+import { listen } from './network-gateway.ts'
+import { serverOptions } from './network-options.ts'
+import { service } from './network-service.ts'
+import { Core, json, rpc } from './network-transport.ts'
+import { action, Fleet, follow, version } from './network-update.ts'
+
+const help = `Agentic Design ${version} · central workspace
+
+  design server [--port 4545] [--origin HTTPS_URL] [--previews https://*.preview.example.com] [--auto-update]
+  design server invite browser|client|worker DEVICE_NAME
+  design server devices
+  design server revoke DEVICE_ID
+  design client pair NAME URL             Read a client invitation from stdin
+  design client NAME studio               Local browser access through one HTTPS endpoint
+  design client NAME call OPERATION JSON|-  Work on existing server tasks
+  design client NAME mcp                  Stdio MCP tools for existing server tasks
+  design client profiles | forget NAME
+  design worker pair NAME URL             Read a worker invitation from stdin
+  design worker NAME [--auto-update]      Report version and follow network updates
+  design worker profiles | forget NAME
+
+  design server versions | upgrade [--yes] | sync [--yes]
+  design worker NAME versions | upgrade [--yes] | sync [--yes]
+  design client NAME versions | sync [--yes]
+  design server install [server flags] [--yes]
+  design worker install NAME [--auto-update] [--yes]
+  design server|worker status | uninstall [--yes]
+
+Server listens on 127.0.0.1. Terminate private HTTPS at a proxy that preserves
+Host. Direct HTTPS browser access needs a separate wildcard preview domain.
+Browser and client invitations grant Studio access to all projects on this
+server. Worker invitations grant version status and rollout requests only.
+Upgrade checks the official npm release. Add --yes to set the network target.
+Nodes opt in with --auto-update or sync --yes. Local design update refreshes
+skills. Use a separate DESIGN_HOME for each server or worker on one machine.`
+
+const home = process.env.DESIGN_HOME!
+const print = (value:unknown) => console.log(JSON.stringify(value))
+const usage = () => new Error('See design server --help for usage.')
+const reserved = ['install','status','uninstall','pair','profiles','forget']
+async function pair(role:Role,name:string,url:string) {
+  if (reserved.includes(name)) throw new Error('Choose a different profile name')
+  const origin = validateOrigin(url)
+  assertNewProfile(home,name)
+  if (process.stdin.isTTY) console.error('Paste the one-use ' + role + ' pairing code for ' + origin)
+  const input = createInterface({input:process.stdin,terminal:false})
+  let code = ''
+  for await (const line of input) { code = line.trim(); break }
+  if (!code) throw new Error('Expected a pairing code on stdin')
+  const paired = await rpc({origin},'/network/pair',{code,role},20_000)
+  if (paired?.device?.role !== role) throw new Error('Pairing returned a different role')
+  saveProfile(home,name,{origin,token:paired.token,device:paired.device})
+  print({name,origin,device:paired.device})
+}
+
+async function main(mode:string,args:string[]) {
+  const [first,second,third,fourth] = args
+  if (args.includes('--help') || args.includes('-h') || !args.length && mode !== 'server') return console.log(help)
+  if ((mode === 'server' || mode === 'worker') && ['install','status','uninstall'].includes(first)) return service(mode,args)
+  const abort = new AbortController()
+  const signals = (close?:()=>void) => {
+    const stop = () => { abort.abort(); close?.() }
+    process.once('SIGINT',stop)
+    process.once('SIGTERM',stop)
+  }
+  if (mode === 'server') {
+    const fleet = new Fleet(home)
+    if (first === 'invite' && args.length === 3) return console.log(fleet.devices.invite(second as Role,third))
+    if (first === 'devices' && args.length === 1) return print(fleet.devices.list())
+    if (first === 'revoke' && args.length === 2) { fleet.devices.revoke(second); return print({revoked:second}) }
+    if (['upgrade','versions','sync'].includes(first)) {
+      if (args.length !== 1 && !(args.length === 2 && first !== 'versions' && second === '--yes')) throw usage()
+      return print(await action(home,first,second === '--yes'))
+    }
+    const settings = serverOptions(args)
+    const core = new Core(home)
+    await core.start()
+    const {url,server} = await listen(settings,{core,devices:fleet.devices,fleet})
+    signals(() => server.close())
+    console.log(url)
+    return follow(home,settings.autoUpdate,abort.signal,fleet)
+  }
+  if (mode !== 'worker' && mode !== 'client') throw usage()
+  if (first === 'pair' && args.length === 3) return pair(mode,second,third)
+  if (first === 'profiles' && args.length === 1) return print(listProfiles(home).filter(p => p.device.role === mode))
+  const name = first === 'forget' ? second : first
+  const profile = loadProfile(home,name)
+  if (profile.device.role !== mode) throw new Error('Choose a ' + mode + ' profile')
+  if (first === 'forget' && args.length === 2) { removeProfile(home,name); return print({forgotten:name}) }
+  if (['versions','sync'].includes(second) || mode === 'worker' && second === 'upgrade') {
+    if (args.length !== 2 && !(args.length === 3 && second !== 'versions' && third === '--yes')) throw usage()
+    return print(await action(home,second,third === '--yes',profile))
+  }
+  if (mode === 'worker') {
+    if (args.length !== 1 && !(args.length === 2 && second === '--auto-update')) throw usage()
+    signals()
+    console.log('Following ' + profile.origin + ' from ' + profile.device.name)
+    return follow(home,second === '--auto-update',abort.signal,profile)
+  }
+  if (second === 'studio' && args.length === 2) {
+    await rpc(profile,'/network/studio',{op:'workspace.info',input:{}})
+    const {url,server} = await listen({port:0,autoUpdate:false,origin:undefined,previews:undefined},profile)
+    signals(() => server.close())
+    return console.log(url)
+  }
+  if (second === 'call' && third && args.length <= 4) {
+    const input = fourth === '-' ? await json(process.stdin,12 * 1024 * 1024) : JSON.parse(fourth ?? '{}')
+    return print(await rpc(profile,'/network/call',{op:third,input}))
+  }
+  if (second === 'mcp' && args.length === 2) {
+    const binary = process.env.DESIGN_BIN!
+    return process.execve!(binary,[binary,'mcp'],{...process.env,DESIGN_CLIENT_PROFILE:name} as Record<string,string>)
+  }
+  throw usage()
+}
+
+main(process.argv[2],process.argv.slice(3)).catch(error => {
+  console.error(error instanceof SyntaxError ? 'Expected valid JSON' : error.message)
+  process.exitCode = 1
+})

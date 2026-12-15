@@ -57,7 +57,7 @@ function compileWorkers(npm = false) {
     for (const file of readdirSync(dir,{recursive:true,withFileTypes:true})) {
       if (!file.isFile()) continue
       const path = join(file.parentPath,file.name)
-      if (dir === 'scripts' && !['browser.ts','portable.ts','reference.ts','render.ts','mcp.ts',
+      if (dir === 'scripts' && !file.name.startsWith('network') && !['browser.ts','portable.ts','reference.ts','render.ts','mcp.ts',
         'onboard.ts','onboard-files.ts','onboard-config.ts'].includes(file.name)) continue
       if (path.startsWith('adapters/hosts/fixtures/') || path.endsWith('.test.ts') ||
           path.split('/').includes('node_modules')) continue

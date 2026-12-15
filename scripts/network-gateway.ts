@@ -1,0 +1,224 @@
+import { randomBytes } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { join } from 'node:path'
+import { pipeline } from 'node:stream/promises'
+import { Devices, type Device, type Profile } from './network-auth.ts'
+import { agentCall } from './network-agent.ts'
+import { Core, HttpError, json, post, rpc } from './network-transport.ts'
+import type { Fleet } from './network-update.ts'
+import type { serverOptions } from './network-options.ts'
+
+type Settings = ReturnType<typeof serverOptions>
+type Asset = {key:string, path:string}
+type Grant = {device:string, attempt:string, download?:string, seen:number}
+const random = () => randomBytes(16).toString('hex')
+const denied = () => new HttpError(403,'Access denied')
+const unauthorized = () => new HttpError(401,'Pair again with a new code.')
+const localPreview = /^http:\/\/([a-f0-9]{32})\.localhost:(\d+)(\/.*)$/
+const virtual = 'https://*.preview.invalid'
+const downloadPath = /^\/downloads\/([a-f0-9]{32})\/([A-Za-z0-9_-]+\.[A-Za-z0-9]+)$/
+const operations = new Set([
+  'workspace.info','task.list','task.get','task.bind','task.changes','task.refresh','task.candidates','task.resume',
+  'project.defaults','project.discover','project.create','project.adapt','project.counterpart',
+  'host.status','host.launchPi','host.stopPi','feedback.submit','comparison.set','direction.lock','direction.unlock',
+  'decision.set','state.inventory','state.review','observation.record','evidence.read','policy.get',
+  'reference.add','reference.list','reference.read','reference.use','reference.save','reference.library','reference.import',
+  'patch.prepare','patch.inspect','patch.verify','patch.apply','patch.undo','artifact.export',
+  'feature.inspect','feature.borrow','reconciliation.propose','reconciliation.inspect','reconciliation.accept',
+])
+
+// Browser and CLI device credentials never appear in a preview. Each revision
+// gets an unguessable origin tied to one device, invalidated on revocation.
+class Assets {
+  routes = new Map<string, Grant>()
+  private ids = new Map<string,string>()
+  grant(device:string, attempt:string, download?:string) {
+    const id = device + ':' + (download ?? attempt)
+    const key = this.ids.get(id) ?? random()
+    this.ids.set(id,key)
+    this.routes.set(key,{device,attempt,download,seen:Date.now()})
+    return key
+  }
+  expire() {
+    for (const [key,g] of this.routes) if (g.seen < Date.now() - 3_600_000) {
+      this.routes.delete(key)
+      this.ids.delete(g.device + ':' + (g.download ?? g.attempt))
+    }
+  }
+  async serve(devices:Devices, core:Core, asset:Asset, owner?:string) {
+    const {key,path} = asset
+    const grant = this.routes.get(key)
+    if (!grant || (owner && grant.device !== owner) || !devices.active(grant.device)) throw denied()
+    if (typeof path !== 'string' || path.length > 8192 || !/^\/(?!\/)[!-~]*$/.test(path) || /[\\#]/.test(path)) throw denied()
+    if (grant.download) {
+      if (path !== grant.download.replace(downloadPath, '/downloads/' + key + '/$2')) throw denied()
+    } else if (downloadPath.test(path)) throw denied()
+    grant.seen = Date.now()
+    return core.asset(grant.attempt,grant.download ?? path)
+  }
+}
+
+function adapt(result:any, op:string, preview:string|undefined, origin:string, source?:{assets:Assets,device:Device,port:number}) {
+  const clean = (key:string,value:any) => {
+    if (['marker','listenerKey','imagePath','screenImagePath'].includes(key)) return undefined
+    if (typeof value !== 'string' || !['url','screenUrl','previewUrl'].includes(key)) return value
+    const match = source ? localPreview.exec(value) : /^https:\/\/([a-f0-9]{32})\.preview\.invalid()(\/.*)$/.exec(value)
+    if (match && (!source || Number(match[2]) === source.port)) {
+      if (!preview) return undefined
+      const route = source ? source.assets.grant(source.device.id, match[1]) : match[1]
+      return preview.replace('*',route) + match[3]
+    }
+    return value
+  }
+  if (source && result?.url && typeof result.url === 'string' && result.url.startsWith('http://127.0.0.1:' + source.port + '/?')) {
+    result.url = '/?studio=1&task=' + encodeURIComponent(result.id)
+  }
+  if (source && op === 'artifact.export') {
+    const match = downloadPath.exec(result.downloadUrl)
+    if (!match) throw new Error('Invalid download URL')
+    const key = source.assets.grant(source.device.id, '', result.downloadUrl)
+    result.downloadUrl = '/downloads/' + key + '/' + match[2]
+  }
+  if (result?.url?.startsWith?.('/?studio=1')) result.url = origin + result.url
+  return JSON.stringify(result,clean)
+}
+
+function authorize(devices:Devices, token:string, ...roles:string[]) {
+  let device:Device
+  try { device = devices.check(token) } catch { throw unauthorized() }
+  if (!roles.includes(device.role)) throw denied()
+  return device
+}
+
+async function stream(res:ServerResponse, file:IncomingMessage | Response, attachment:boolean) {
+  const native = file instanceof Response
+  const type = native ? file.headers.get('content-type') : file.headers['content-type']
+  res.statusCode = native ? file.status : file.statusCode ?? 502
+  res.setHeader('content-type',type || 'application/octet-stream')
+  if (attachment) res.setHeader('content-disposition','attachment')
+  await pipeline(native ? file.body! : file,res)
+}
+
+const extensions:Record<string,string> = {
+  js:'text/javascript', css:'text/css', svg:'image/svg+xml', woff2:'font/woff2', png:'image/png', ico:'image/x-icon',
+}
+
+async function studio(path:string, previews:string|undefined, res:ServerResponse, local:boolean) {
+  const root = join(process.env.DESIGN_ROOT!, 'web/dist')
+  res.setHeader('content-security-policy', "default-src 'self'; frame-src " + (previews || "'none'") +
+    "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'")
+  if (path === '/' || path === '/index.html') {
+    res.setHeader('content-type','text/html; charset=utf-8')
+    if (!previews) return res.end('<title>Agentic Design</title><h1>Agentic Design</h1><p>Use <code>design client NAME studio</code> for isolated previews on this single-host server. Direct browser access requires a separate private HTTPS wildcard for previews.</p>')
+    const page = await readFile(join(root,'index.html'),'utf8')
+    return res.end(page.replace('<head>', '<head><meta name="design-server" content="1">' + (local ? '<meta name="design-client" content="1">' : '')))
+  }
+  const match = /^\/assets\/[a-zA-Z0-9._-]+\.(\w+)$/.exec(path)
+  if (!match || !Object.hasOwn(extensions,match[1])) throw new HttpError(404,'File not found')
+  res.setHeader('content-type',extensions[match[1]])
+  res.end(await readFile(join(root,path)))
+}
+
+type Central = {core:Core, devices:Devices, fleet:Fleet}
+export async function listen(settings:Settings, backend:Central|Profile) {
+  const local = 'token' in backend
+  const assets = new Assets()
+  let origin = '', previews:string|undefined, authority:string, suffix:string|undefined
+  let code = random()
+  const expires = Date.now() + 300_000
+  const bearer = random()
+  const bridge = async (input:Asset) => post(backend as Profile,'/network/asset',input)
+
+  async function handle(req:IncomingMessage,res:ServerResponse) {
+    const raw = req.url ?? ''
+    const path = raw.split('?')[0]
+    const host = req.headers.host
+    res.setHeader('cache-control','no-store')
+    res.setHeader('referrer-policy','no-referrer')
+    res.setHeader('x-content-type-options','nosniff')
+    if (host !== authority) {
+      const key = host?.slice(0,32)
+      if (!key || !/^[a-f0-9]{32}$/.test(key) || !suffix || host !== key + suffix || req.method !== 'GET') throw denied()
+      const asset = {key,path:raw}
+      return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,asset),false)
+    }
+    if (req.method === 'GET') {
+      const download = downloadPath.exec(raw)
+      if (!download) return studio(path,previews,res,local)
+      const asset = {key:download[1],path:raw}
+      return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,asset),true)
+    }
+    if (req.method !== 'POST' || (req.headers.origin !== undefined && req.headers.origin !== origin)
+        || req.headers['content-type']?.split(';')[0] !== 'application/json') throw denied()
+    const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1] ?? ''
+    const body = await json(req,12 * 1024 * 1024)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400,'Expected an object')
+    res.setHeader('content-type','application/json')
+    const send = (data:unknown) => res.end(JSON.stringify(data))
+    const api = /^\/api\/([a-zA-Z.]+)$/.exec(path)?.[1]
+    if (api === 'workspace.pair') {
+      if (!previews) throw denied()
+      if (local) {
+        if (!code || body.code !== code || Date.now() >= expires) throw unauthorized()
+        code = ''
+        return send({token:bearer,temporary:true})
+      }
+      return send(backend.devices.pair(body.code,'browser'))
+    }
+    if (local) {
+      if (token !== bearer) throw unauthorized()
+      if (!api || !operations.has(api)) throw denied()
+      const result = await rpc(backend,'/network/studio',{op:api,input:body})
+      return res.end(adapt(result,api,previews,origin))
+    }
+    const {devices,core,fleet} = backend
+    if (path === '/network/pair' && ['client','worker'].includes(body.role)) return send(devices.pair(body.code,body.role))
+    if (path === '/network/versions' || path === '/network/upgrade' || path === '/network/heartbeat') {
+      const device = authorize(devices,token,...(path === '/network/versions' ? ['client','worker'] : ['worker']))
+      return send(await fleet.remote(device,path,body))
+    }
+    const device = authorize(devices,token,api ? 'browser' : 'client')
+    if (path === '/network/asset') {
+      // Only a paired local bridge may use this route. Keep preview content off the control origin.
+      res.setHeader('content-security-policy',"sandbox; default-src 'none'")
+      return stream(res,await assets.serve(devices,core,body,device.id),true)
+    }
+    const op = api ?? body.op
+    const input = api ? body : body.input
+    if (typeof op !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) throw denied()
+    let result:any
+    if (path === '/network/call') result = await agentCall(op,input,core.call.bind(core))
+    else {
+      if ((!api && path !== '/network/studio') || !operations.has(op)) throw denied()
+      if (op === 'reference.add' && input.path !== undefined) throw denied()
+      if (op === 'artifact.export' && !['png','pdf','html'].includes(input.format)) throw denied()
+      result = await core.call(op,input)
+    }
+    const relay = path === '/network/studio'
+    return res.end(adapt(result,op,relay ? virtual : previews,relay ? '' : origin,{assets,device,port:core.port}))
+  }
+
+  const server = createServer((req,res) => {
+    handle(req,res).catch(error => {
+      if (res.headersSent) return res.destroy()
+      res.writeHead(error instanceof HttpError ? error.status : 409,{'content-type':'application/json'})
+      res.end(JSON.stringify({error:error.message}))
+    })
+  })
+  await new Promise<void>((resolve,reject) => {
+    server.once('error',reject)
+    server.listen(settings.port,'127.0.0.1',() => {
+      const address = server.address()
+      if (!address || typeof address === 'string') return reject(new Error('Missing server address'))
+      origin = settings.origin || 'http://127.0.0.1:' + address.port
+      authority = new URL(origin).host
+      previews = settings.origin ? settings.previews : 'http://*.localhost:' + address.port
+      suffix = previews?.split('*')[1]
+      resolve()
+    })
+  })
+  const cleanup = setInterval(() => assets.expire(), 60_000).unref()
+  server.once('close',() => clearInterval(cleanup))
+  return {server,origin,url:origin + '/?studio=1' + (local ? '#pair=' + code : '')}
+}
