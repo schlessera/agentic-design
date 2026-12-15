@@ -77,7 +77,7 @@ export class Core {
     const {port,token} = await this.ensure()
     const origin = 'http://127.0.0.1:' + port
     const reviewer = async () => {
-      const {url} = await rpc({origin,token},'/api/studio.url',{})
+      const {url} = await rpc({origin,token},'/api/studio.url',{network:true})
       const code = new URLSearchParams(new URL(url).hash.slice(1)).get('pair')
       return (await rpc({origin},'/api/workspace.pair',{code})).token
     }

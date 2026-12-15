@@ -253,9 +253,10 @@ fn running(home: &Path) -> Option<(Endpoint, Value)> {
 // The endpoint is removed before the service drops its store and releases
 // the single-instance lock. An immediate restart needs both to be gone.
 fn shutdown_complete(home: &Path) -> io::Result<bool> {
-    if home.join("service.json").try_exists()? {
-        return Ok(false);
-    }
+    Ok(!home.join("service.json").try_exists()? && service_unlocked(home)?)
+}
+
+fn service_unlocked(home: &Path) -> io::Result<bool> {
     let lock = match fs::File::open(home.join("service.lock")) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
@@ -266,6 +267,27 @@ fn shutdown_complete(home: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+// Never auto-start a service just to drain it. A launcher may already be
+// between taking startup.lock and publishing service.json. Foreground serve
+// takes only service.lock, so check both before reporting an idle machine.
+fn drain_service(home: &Path) -> Result<Value> {
+    let startup = fs::File::create(home.join("startup.lock"))?;
+    match fs2::FileExt::try_lock_exclusive(&startup) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return Ok(json!({"ready":false,"reason":"Service is starting"}));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    if let Some(ep) = compatible_service(home)? {
+        return ep.request("service.drain", &json!({}));
+    }
+    if service_unlocked(home)? {
+        return Ok(json!({"ready":true}));
+    }
+    Ok(json!({"ready":false,"reason":"Service is starting or stopping"}))
 }
 
 fn compatible_service(home: &Path) -> Result<Option<Endpoint>> {
@@ -295,6 +317,7 @@ fn start(home: &Path) -> Result<Endpoint> {
     if let Some(ep) = compatible_service(home)? {
         return Ok(ep);
     }
+    network::check_start(home)?;
     let log = fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -449,6 +472,11 @@ fn main() -> Result<()> {
                     );
                     std::thread::sleep(Duration::from_millis(30));
                 }
+            } else if home.join("network/switching").try_exists()? {
+                ensure!(
+                    service_unlocked(&home)?,
+                    "Service did not respond. Retry shortly."
+                );
             }
         }
         "studio" => {
@@ -671,7 +699,12 @@ fn main() -> Result<()> {
                 input["checkout"] =
                     json!(Path::new(model::arg(&input, "checkout")?).canonicalize()?);
             }
-            println!("{}", start(&home)?.request(op, &input)?);
+            let reply = if op == "service.drain" {
+                drain_service(&home)?
+            } else {
+                start(&home)?.request(op, &input)?
+            };
+            println!("{reply}");
         }
         _ => bail!("{HELP}"),
     }
@@ -688,4 +721,18 @@ fn reviewer_action(action: &str) -> bool {
             | "host.launchPi"
             | "host.stopPi"
     )
+}
+
+#[test]
+fn updater_checks_both_startup_paths_before_an_endpoint_exists() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    for name in ["startup.lock", "service.lock"] {
+        let lock = fs::File::create(home.path().join(name))?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        assert_eq!(drain_service(home.path())?["ready"], false);
+        fs2::FileExt::unlock(&lock)?;
+    }
+    assert_eq!(drain_service(home.path())?["ready"], true);
+    assert!(!home.path().join("service.json").exists());
+    Ok(())
 }

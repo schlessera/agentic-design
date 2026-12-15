@@ -133,7 +133,7 @@ struct Poll {
 
 // An open workspace polls task.get. Coalesce polls across tabs and perform
 // Git work off the request path. Closed projects need no timer.
-pub fn watch(service: Arc<Service>, task: &Task) {
+pub fn watch(service: &Arc<Service>, task: &Task) {
     if task.standalone
         || task.options["archive"].is_object()
         || task.baseline && matches!(task.revisions[0].status.as_str(), "draft" | "building")
@@ -160,10 +160,11 @@ pub fn watch(service: Arc<Service>, task: &Task) {
         )
         .and_then(|p| p.hint);
     let task = task.clone();
-    std::thread::spawn(move || {
+    let worker = service.clone();
+    service.refreshes.spawn(move || {
         let current = hint(&task);
         if (previous.is_none() || current != previous || task.refresh["stale"] == true)
-            && let Err(e) = refresh(&service.store, &service.jobs, &task, None, true)
+            && let Err(e) = refresh(&worker.store, &worker.jobs, &task, None, true)
         {
             eprintln!("Source refresh failed: {e:#}");
             return;
