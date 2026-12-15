@@ -18,7 +18,7 @@ const help = `Connect a design in the current checkout to a coding session.
 
   design connect t3 [--task ID | --new --trust] [--persistent]
                     [--url URL | -- PROXY ARGS...]
-                    [--environment ID] [--project ID] [--thread ID] [--marker VALUE]
+                    [--environment ID] [--project ID] [--thread ID] [--marker VALUE | --pair]
   design connect pi [--task ID | --new --trust] [--persistent]
 
 Choose a design interactively or supply --task. --new --trust authorizes
@@ -26,12 +26,15 @@ project code for a new design. Connections default to temporary. A saved
 task reconnects only to the same coding session with its original mode.
 Canvas requests can start model turns and incur charges.
 
-T3 uses the installed mcp-remote with T3_MCP_URL, --url or a prompted URL.
-The URL must use HTTPS, or HTTP on loopback or a Tailscale address.
+T3 uses the installed mcp-remote with --url, T3_MCP_URL, a T3 Code server on
+loopback running this terminal or a prompted URL. Inside a T3 Code thread the
+listener also defaults to that thread. Sign-in needs HTTPS or loopback. Serve a
+T3 server reached over Tailscale with HTTPS, for example through Tailscale Serve.
 If missing, a terminal can offer to run a pinned proxy via npx after approval.
 Alternatively, supply an authorized stdio proxy after --. Select a writable
 Codex or Claude conversation and approve a pairing message, paste one yourself
-or use --marker with an existing value. Ctrl+C disconnects the listener.
+or use --marker with an existing value. --pair queues the pairing message
+without asking. Ctrl+C disconnects the listener.
 Pi opens a terminal with the design extension and connects the selected task.`;
 
 const checkout = realpathSync(process.cwd());
@@ -45,12 +48,13 @@ function argumentsFor(argv: string[]) {
       task: { type: "string" }, new: { type: "boolean" }, trust: { type: "boolean" },
       persistent: { type: "boolean" }, url: { type: "string" }, environment: { type: "string" },
       project: { type: "string" }, thread: { type: "string" }, marker: { type: "string" },
+      pair: { type: "boolean" },
     },
   });
   const proxy = sep === -1 ? [] : rest.slice(sep + 1);
   if (!["t3", "pi"].includes(host) || (values.new && values.task) || (values.trust && !values.new) ||
-      (sep !== -1 && (!proxy[0] || values.url)) ||
-      (host === "pi" && (proxy.length || values.url || values.environment || values.project || values.thread || values.marker)) ||
+      (sep !== -1 && (!proxy[0] || values.url)) || (values.pair && values.marker) ||
+      (host === "pi" && (proxy.length || values.url || values.environment || values.project || values.thread || values.marker || values.pair)) ||
       Object.values(values).some(value => typeof value === "string" && (!value.trim() || /[\r\n]/.test(value)))) {
     throw new Error(help);
   }
@@ -179,26 +183,36 @@ function agentName(thread: Pick<Thread, "providerInstanceId">) {
   return thread.providerInstanceId === "codex" ? "Codex" : "Claude";
 }
 
-// A T3 server reached over its Tailscale address is often plain HTTP. The
-// tailnet's WireGuard tunnel encrypts that traffic, unlike other networks.
-function tailnet(hostname: string) {
-  const v4 = /^100\.(\d+)\.\d+\.\d+$/.exec(hostname);
-  return (!!v4 && Number(v4[1]) >= 64 && Number(v4[1]) <= 127) ||
-    /^\[fd7a:115c:a1e0:/i.test(hostname) || /^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/i.test(hostname);
+const loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
+
+// T3 Code sets these variables in the shells of its threads and terminals.
+// mcp-remote signs in over plain HTTP only on loopback, so a server bound to
+// another address needs an HTTPS URL instead.
+function hereUrl() {
+  const { T3CODE_HOST: host = "", T3CODE_PORT: port = "" } = process.env;
+  if (!/^\d{1,5}$/.test(port)) return undefined;
+  const name = ["", "0.0.0.0", "::", "::1"].includes(host) ? "127.0.0.1" : host;
+  return loopbackHosts.includes(name) ? `http://${name}:${port}/mcp` : undefined;
+}
+
+function hereThread(options: Options) {
+  return options.url || options.project ? undefined : process.env.T3CODE_THREAD_ID?.trim() || undefined;
 }
 
 async function proxyCommand(options: Options) {
   if (options.proxy.length) return options.proxy;
-  const raw = options.url || process.env.T3_MCP_URL ||
+  const here = options.url || process.env.T3_MCP_URL ? undefined : hereUrl();
+  if (here) console.error("Using the T3 Code server running this terminal · " + here);
+  const raw = options.url || process.env.T3_MCP_URL || here ||
     await ask("Paste the MCP URL from T3 Settings → Sharing & access.");
   const url = URL.parse(raw);
-  const loopback = !!url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (!url || url.username || url.password || url.search || url.hash ||
-      (url.protocol !== "https:" && !(url.protocol === "http:" && (loopback || tailnet(url.hostname))))) {
-    throw new Error("Use an HTTPS, loopback or Tailscale T3 MCP URL without credentials, query or fragment.");
+      (url.protocol !== "https:" && !(url.protocol === "http:" && loopbackHosts.includes(url.hostname)))) {
+    // mcp-remote refuses to request sign-in tokens over plain HTTP beyond loopback.
+    throw new Error("Use an HTTPS or loopback T3 MCP URL without credentials, query or fragment. " +
+      "For a T3 server on another machine, serve it over HTTPS, for example with Tailscale Serve.");
   }
-  // mcp-remote refuses plain HTTP beyond loopback unless told it is a private network.
-  const target = url.protocol === "http:" && !loopback ? [url.href, "--allow-http"] : [url.href];
+  const target = [url.href];
   if (available("mcp-remote")) return ["mcp-remote", ...target];
   if (!process.stdin.isTTY || !available("npx")) {
     throw new Error("Install mcp-remote on PATH or supply an authorized stdio proxy after --.");
@@ -215,10 +229,11 @@ function allowPairing(thread: ThreadPage["thread"]) {
 }
 
 async function pairThread(
-  tools: Tools, task: DesignTask, target: { environmentId: string; threadId: string },
+  tools: Tools, options: Options, task: DesignTask, target: { environmentId: string; threadId: string },
   read: (signal: AbortSignal) => Promise<ThreadPage>, signal: AbortSignal,
 ) {
-  const answer = await ask("Send a pairing message to this thread? This may start a paid turn. Type yes to queue, Enter to paste manually or q to cancel.");
+  const answer = options.pair ? "yes"
+    : await ask("Send a pairing message to this thread? This may start a paid turn. Type yes to queue, Enter to paste manually or q to cancel.");
   if (signal.aborted || !["", "yes", "no"].includes(answer)) throw new Error("Canceled.");
   // Keep the pairing request stable across retries, even when the queue reply is lost.
   const digest = createHash("sha256").update(JSON.stringify([task.id, task.marker, target.environmentId, target.threadId])).digest("hex");
@@ -236,7 +251,10 @@ async function pairThread(
     const page = await read(signal);
     if (seen(page)) return marker;
     allowPairing(page.thread);
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    // A thread pairing itself is busy with the turn that started this listener.
+    // T3 starts the queued message only after that turn ends.
+    const self = target.threadId === process.env.T3CODE_THREAD_ID;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(self ? 30 * 60_000 : 15_000)]);
     try {
       const sent = await tools<{ threadId: string; delivery: string }>("t3_thread_send", {
         ...target, clientRequestId: "design-pair-" + digest, mode: "queue", message,
@@ -244,7 +262,8 @@ async function pairThread(
       if (sent.threadId !== target.threadId || !["queued", "started"].includes(sent.delivery)) {
         throw new BindingError("Unexpected T3 response. Check the original thread.");
       }
-      console.error("Waiting for T3 to confirm the pairing message…");
+      console.error("Waiting for T3 to confirm the pairing message…" +
+        (self ? " It starts after the current turn in this thread ends." : ""));
       for (;;) {
         const next = await read(deadline);
         if (seen(next)) return marker;
@@ -273,7 +292,7 @@ async function t3(options: Options, task: DesignTask) {
     console.error(`T3 environment · ${label(env.label || environmentId)} · ${label(environmentId)}`);
 
     const resume = task.host === "t3";
-    const selected = options.thread || (resume ? task.sessionId : undefined);
+    const selected = options.thread || (resume ? task.sessionId : hereThread(options));
     const choice = selected ? undefined : await chooseThread(tools, environmentId, options.project);
     const sessionId = selected ?? choice!.threadId;
     const target = { environmentId, threadId: sessionId };
@@ -291,7 +310,7 @@ async function t3(options: Options, task: DesignTask) {
     let marker = options.marker ?? task.marker;
     if (!resume && !options.marker) {
       allowPairing(thread);
-      marker = await pairThread(tools, task, target, async abort => {
+      marker = await pairThread(tools, options, task, target, async abort => {
         const project = await tools<Project>("t3_project_read", { environmentId, projectId }, abort);
         const page = await tools<ThreadPage>("t3_thread_read", { ...target, limit: 100, maxCharsPerItem: 4000 }, abort);
         if (project.id !== projectId || project.archivedAt || project.deletedAt ||
