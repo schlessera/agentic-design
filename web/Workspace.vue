@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowUp, Check, CheckCheck, ChevronDown, CircleAlert, CornerDownRight, Image as ImageIcon, ImageOff,
   Info, LoaderCircle, MessageSquare, RefreshCw, ScanLine, Sparkles, X, Plus, LockKeyhole,
-  Download, FileDiff, LayoutGrid, PanelsTopLeft, Link2, LockKeyholeOpen, Images,
+  Download, FileDiff, LayoutGrid, PanelsTopLeft, Link2, LockKeyholeOpen, Images, Unplug,
 } from '@lucide/vue'
 import type { AgentCandidate, Artifact, ComparisonSettings, DesignClient, ExportInput, Feedback, Material, Observation, ObservationContext, Reference, Revision, Task } from '../sdk/client'
 import Comparison from './Comparison.vue'
@@ -15,7 +15,8 @@ import StatePanel from './StatePanel.vue'
 import { activeRevisions, groups, settings, stepUrl, type Tile } from './board'
 import { current, evidenceLabels, hostNames, message } from './labels'
 
-const props = defineProps<{ task: Task; client: DesignClient; server?: boolean }>()
+const props = defineProps<{ task: Task; client: DesignClient; server?: boolean; interrupted?: boolean }>()
+const offline = computed(() => props.task.worker?.online === false)
 const panelOpen = defineModel<boolean>('panelOpen', { required: true })
 const emit = defineEmits<{ refresh: []; open: [id: string, url?: string] }>()
 const board = ref<InstanceType<typeof Comparison>>()
@@ -62,7 +63,10 @@ const historyDialog = ref<HTMLDialogElement>()
 const earlier = shallowRef<Revision>()
 const earlierView = ref<'component' | 'screen'>('component')
 const earlierStep = ref('')
-const earlierUrl = computed(() => earlier.value && stepUrl(earlier.value, earlierView.value, earlierStep.value))
+const earlierUrl = computed(() => {
+  const active = earlier.value && revision(earlier.value.id)
+  return !offline.value && active && stepUrl(active, earlierView.value, earlierStep.value)
+})
 const refreshing = ref(false)
 const preview = ref('')
 const text = ref('')
@@ -90,7 +94,10 @@ const describeRevision = (r?: Revision) => r?.superseded ? r.label + ' · earlie
 const describe = (ref: Reference) => {
   const r = revision(ref.revisionId)
   const step = ref.step && (r?.catalog?.find(item => item.id === ref.step)?.title || ref.step)
-  return [ref.taskId && ref.taskId !== props.task.id ? ref.taskId.slice(0, 6) : '', describeRevision(r) ?? ref.label, step, ref.region].filter(Boolean).join(' · ')
+  return [external(ref) ? ref.taskId?.slice(0, 6) : '', describeRevision(r) ?? ref.label, step, ref.region].filter(Boolean).join(' · ')
+}
+function external(ref: Reference) {
+  return ref.taskId && ref.taskId !== props.task.id && ref.taskId !== props.task.worker?.taskId
 }
 const alternatives = computed(() => revisions.value.filter(r => !current(r)))
 const selected = computed(() => revision(revisionId.value))
@@ -221,7 +228,7 @@ onMounted(async () => {
   board.value?.chooseRow(row)
 })
 async function revisit(ref: Reference, comparison?: ComparisonSettings) {
-  if (ref.taskId && ref.taskId !== props.task.id) { related.value?.open(ref); return }
+  if (external(ref)) { related.value?.open(ref); return }
   const observation = revision(ref.revisionId)?.observations.find(o => o.id === ref.observationId)
   const view = observation?.view ?? ref.view
   const step = observation?.step ?? ref.step ?? comparison?.step ?? ''
@@ -290,7 +297,7 @@ function askLock() {
 }
 async function lock() {
   const target = lockTarget.value
-  if (!target || saving.value) return
+  if (!target || saving.value || offline.value) return
   saving.value = true
   try {
     const result = await props.client.lock(props.task.id, target.id, lockRegion.value.trim() || undefined)
@@ -319,7 +326,7 @@ function openExport() {
   exportDialog.value?.showModal()
 }
 async function createExport() {
-  if (exporting.value) return
+  if (exporting.value || offline.value) return
   const { width, height, theme, step } = settings(props.task,revisionId.value)
   const input: ExportInput = { format: format.value }
   if (format.value === 'source') {
@@ -452,7 +459,7 @@ async function decide(decision: Task['decision']) {
 }
 
 async function send() {
-  if (!text.value.trim() || sending.value || capturing.value) return
+  if (offline.value || !text.value.trim() || sending.value || capturing.value) return
   const payload = retry.value ?? {
     requestId: crypto.randomUUID(),
     text: [text.value.trim(), ...citations.value.map(item => '[reference ' + item.id + ']')].join('\n'),
@@ -490,7 +497,15 @@ function edit() {
 
 <template>
   <main class="workspace">
-    <div class="work-area">
+    <div v-if="offline" class="welcome dots" role="status">
+      <section>
+        <Unplug />
+        <h1>{{ task.worker?.name }} is {{ interrupted ? 'unavailable' : 'offline' }}</h1>
+        <p>Showing the last synced conversation. Live previews and review will resume when this task reconnects.</p>
+        <button class="secondary" @click="emit('refresh')"><RefreshCw /> Check again</button>
+      </section>
+    </div>
+    <div v-show="!offline" :inert="offline" class="work-area">
       <nav class="boards" aria-label="Workspace views">
         <template v-if="archive">
           <strong>Recovered pages</strong>
@@ -511,13 +526,13 @@ function edit() {
           <button v-else-if="locked" class="lock-button" title="Return to the locked direction" @click="visit(locked.id, true)">
             <LockKeyhole /> {{ locked.label }}
           </button>
-          <button class="icon" aria-label="References" title="Reference images, web pages and saved library" @click="materials?.open()"><Images /></button>
+          <button class="icon" aria-label="References" :title="task.worker ? 'Reference images' : 'Reference images, web pages and saved library'" @click="materials?.open()"><Images /></button>
           <button class="icon" aria-label="Export" title="Export" :disabled="!revisions.length" @click="openExport"><Download /></button>
         </div>
         </template>
       </nav>
-      <Adaptation :task="task" :client="client" :server="server" @open="(id, url) => emit('open', id, url)" />
-      <div v-if="task.reconciliation?.status" class="part-locks">
+      <Adaptation v-if="!task.worker" :task="task" :client="client" :server="server" @open="(id, url) => emit('open', id, url)" />
+      <div v-if="!task.worker && task.reconciliation?.status" class="part-locks">
         {{ task.reconciliation.supersededBy ? 'A related task owns the accepted patch.' : 'Combined design · ' + task.reconciliation.status }}
         <button class="secondary" @click="related?.open()">Compare locks</button>
       </div>
@@ -541,19 +556,19 @@ function edit() {
           <button :aria-label="'Unlock ' + part.region" :disabled="saving" @click="unlock(part.region)"><X /></button>
         </span>
       </div>
-      <Comparison ref="board" v-show="mode === 'explore'" :active="mode === 'explore'" :task="task"
+      <Comparison ref="board" v-show="mode === 'explore'" :active="!offline && mode === 'explore'" :task="task"
         :capturing="capturing" :reference="revisionId" @capture="capture" @activate="activate" @configure="configure" />
       <template v-if="locked">
         <StatePanel v-if="mode === 'states'" :task="task" :client="client" :selected="selectedCase" :observation="observation"
           @visit="visitCase" @refresh="emit('refresh')" />
-        <Comparison v-if="cases.length" ref="stateBoard" v-show="mode === 'states'" :active="mode === 'states'"
+        <Comparison v-if="cases.length" ref="stateBoard" v-show="mode === 'states'" :active="!offline && mode === 'states'"
           :task="task" state-mode :case-id="caseId" :capturing="capturing" @capture="capture" @activate="activate" />
         <PatchReview v-if="mode === 'review'" :key="locked.id" :task="task" :revision="locked" :client="client" :server="server"
           @states="mode = 'states'" @refresh="emit('refresh')" />
       </template>
     </div>
     <button v-if="!panelOpen" class="open-chat primary" @click="panelOpen = true">
-      <MessageSquare /> {{ archive ? 'Recovered pages' : alternatives.length ? 'Give feedback' : 'Send brief' }}
+      <MessageSquare /> {{ offline ? 'View conversation' : archive ? 'Recovered pages' : alternatives.length ? 'Give feedback' : 'Send brief' }}
     </button>
     <aside v-if="archive" v-show="panelOpen" aria-label="Recovered pages">
       <header class="panel-top">
@@ -588,18 +603,22 @@ function edit() {
         <summary>
           <i :class="{ online: task.connected }"></i>
           Task details
-          <small>{{ task.host === 'cli' ? 'Task inbox' : task.connected ? task.mode : 'Disconnected' }}</small>
+          <small>{{ offline ? 'Disconnected' : task.host === 'cli' ? 'Task inbox' : task.connected ? task.mode : 'Disconnected' }}</small>
           <ChevronDown />
         </summary>
         <dl>
           <dt>Task</dt><dd>{{ task.id }}</dd>
-          <template v-if="!task.standalone"><dt>Feature</dt><dd><button class="unlock" @click="related?.open()">Related design tasks</button></dd></template>
+          <template v-if="task.worker">
+            <dt>Worker</dt><dd>{{ task.worker.name }} · {{ task.worker.online ? 'Online' : 'Offline' }}</dd>
+            <dt>Local task</dt><dd>{{ task.worker.taskId }}</dd>
+          </template>
+          <template v-else-if="!task.standalone"><dt>Feature</dt><dd><button class="unlock" @click="related?.open()">Related design tasks</button></dd></template>
           <template v-if="task.framework || task.explorer"><dt>Stack</dt><dd>{{ [task.framework,task.explorer].filter(Boolean).join(' · ') }}</dd></template>
           <template v-if="task.execution"><dt>Execution</dt><dd>{{ task.execution }}</dd></template>
           <template v-if="locked"><dt>Direction</dt><dd>{{ locked.label }}
-            <button class="unlock" :disabled="saving" @click="unlock()"><LockKeyholeOpen /> Unlock</button></dd></template>
+            <button class="unlock" :disabled="saving || offline" @click="unlock()"><LockKeyholeOpen /> Unlock</button></dd></template>
           <dt>Session</dt><dd>{{ task.sessionId }}</dd>
-          <dt>{{ server ? 'Server checkout' : 'Checkout' }}</dt><dd>{{ task.checkout }}</dd>
+          <dt>{{ task.worker ? 'Worker checkout' : server ? 'Server checkout' : 'Checkout' }}</dt><dd>{{ task.checkout }}</dd>
           <dt>Policy</dt><dd>{{ task.policy === 'verified' ? 'Confirmation required' : 'Agent report accepted' }}</dd>
           <template v-if="task.automation">
             <dt>Auto design</dt><dd>{{ task.automation.active ? 'On' : 'Off' }} · {{ task.automation.source }}</dd>
@@ -632,22 +651,22 @@ function edit() {
           <article class="request">
             <div class="byline">
               {{ event.kind === 'brief' ? 'Your brief' : ['verify','recheck'].includes(event.kind) ? 'Verification' : 'You' }}
-              <button v-if="event.source" class="tag" @click="revisit({revisionId:event.source.id,observationId:event.observationId,view:event.view}, event.comparison)">
+              <button v-if="event.source" class="tag" :disabled="offline" @click="revisit({revisionId:event.source.id,observationId:event.observationId,view:event.view}, event.comparison)">
                 {{ describeRevision(event.source) }} {{ event.region }}
               </button>
               <button v-if="event.image" class="attachment" :title="event.image.id"
-                :disabled="event.image.kind === 'unavailable'" @click="openImage(event.image)">
+                :disabled="offline || event.image.kind === 'unavailable'" @click="openImage(event.image)">
                 {{ evidenceLabels[event.image.kind] }}
               </button>
             </div>
             <div v-if="event.references?.length" class="ref-list">
               <button v-for="(ref, i) in event.references" :key="i" class="tag"
-                @click="revisit(ref)">
+                :disabled="offline || !!task.worker && !!external(ref)" @click="revisit(ref)">
                 <LockKeyhole v-if="ref.role === 'constraint'" />{{ describe(ref) }}
               </button>
             </div>
             <p>{{ event.displayText }}</p>
-            <button v-for="item in event.materials" :key="item.id" class="attachment" @click="materials?.open(item.id)"><Images /> {{ item.title }}</button>
+            <button v-for="item in event.materials" :key="item.id" class="attachment" :disabled="offline" @click="materials?.open(item.id)"><Images /> {{ item.title }}</button>
             <small class="delivery" :title="event.id">
               <CheckCheck v-if="event.status === 'acted'" /><Check v-else />
               {{ delivery[event.status] }}
@@ -660,7 +679,7 @@ function edit() {
           <article v-for="response in event.responses" :key="response.id" class="response">
             <div class="byline"><Sparkles /> {{ hostNames[response.host ?? task.host] }}</div>
             <p>{{ response.note }}</p>
-            <button class="result" @click="visit(response.id)">
+            <button class="result" :disabled="offline" @click="visit(response.id)">
               <CornerDownRight /> View {{ describeRevision(response) }}
             </button>
           </article>
@@ -668,7 +687,7 @@ function edit() {
         <article v-for="item in unlinked" :key="item.id" class="response">
           <div class="byline"><Sparkles /> {{ hostNames[item.host ?? task.host] }}</div>
           <p v-if="item.note">{{ item.note }}</p>
-          <button class="result" @click="visit(item.id)">
+          <button class="result" :disabled="offline" @click="visit(item.id)">
             <CornerDownRight /> View {{ item.label }}
           </button>
         </article>
@@ -676,10 +695,13 @@ function edit() {
 
       <div class="composer-area">
         <p v-if="paused" class="notice warning" role="status"><CircleAlert /> {{ paused }} <button @click="showSession">Task details</button></p>
-        <p v-if="observation?.kind === 'unavailable'" class="notice">
-          This reference has no image. To capture a live view, run <code>design browser {{ task.id }}</code>.
+        <p v-if="!offline && observation?.kind === 'unavailable'" class="notice">
+          This reference has no image. To capture a live view, run <code>design browser {{ task.worker?.taskId ?? task.id }}</code>{{ task.worker ? ' on ' + task.worker.name : '' }}.
         </p>
-        <p v-if="task.nextAction === 'host.reconnect'" role="status" class="notice">
+        <p v-if="offline" role="status" class="notice warning">
+          <Unplug /> Waiting for {{ task.worker?.name }}. Keep this tab open to retain your draft. Send it after reconnecting.
+        </p>
+        <p v-else-if="task.nextAction === 'host.reconnect'" role="status" class="notice">
           <Info /> Feedback saved.
           <template v-if="task.transferred && task.mode === 'temporary'">
             The temporary connection ended. Reconnect a session, then select and confirm it again.
@@ -692,8 +714,11 @@ function edit() {
             Restart the listener for the
             <button type="button" @click="showSession">{{ task.transferred ? 'chosen' : 'original' }} Codex thread</button> to continue.
           </template>
-          <strong v-if="task.offerCount">{{ task.offerCount }} {{ task.offerCount === 1 ? 'agent' : 'agents' }} offered to help.</strong>
-          <button type="button" class="choose-agent" aria-haspopup="dialog" @click="loadAgents">Choose another agent</button>
+          <template v-if="task.worker">Manage the connection on {{ task.worker.name }}.</template>
+          <template v-else>
+            <strong v-if="task.offerCount">{{ task.offerCount }} {{ task.offerCount === 1 ? 'agent' : 'agents' }} offered to help.</strong>
+            <button type="button" class="choose-agent" aria-haspopup="dialog" @click="loadAgents">Choose another agent</button>
+          </template>
         </p>
         <p v-else-if="task.host === 'cli' || !task.connected" class="notice">
           <Info /> {{ task.host === 'cli' ? 'CLI mode. Your agent can collect saved requests from the task inbox.' : 'Requests stay saved until this task reconnects.' }}
@@ -711,12 +736,12 @@ function edit() {
               <LockKeyhole v-if="ref.role === 'constraint'" />{{ describe(ref) }} <X />
             </button>
           </div>
-          <div v-if="mode === 'states' && selectedCase" class="references">
+          <div v-if="mode === 'states' && selectedCase" class="references" :inert="offline">
             <span class="tag">{{ selectedCase.title }}</span><small>{{ selected?.superseded ? 'Earlier revision' : 'Refine in place' }}</small>
             <button v-if="observation && observation.kind !== 'unavailable'" type="button" class="thumbnail"
               aria-label="View attachment" @click="openImage(observation)"><ImageIcon /></button>
           </div>
-          <div v-else-if="revisionId || alternatives.length" class="references">
+          <div v-else-if="revisionId || alternatives.length" class="references" :inert="offline">
             <label class="picker tag">
               {{ describeRevision(selected) ?? 'Task' }} <ChevronDown />
               <select aria-label="Reference design" :value="revisionId" :disabled="!!retry || !!capturing" @change="chooseRevision">
@@ -767,21 +792,21 @@ function edit() {
             </template>
             <small v-else>{{ mode === 'states' && selectedCase ? 'Shift + Enter for a new line' : 'Explore a new round' }}</small>
             <button type="submit" class="primary icon" aria-label="Send message" title="Send message"
-              :disabled="sending || !!capturing || !text.trim()">
+              :disabled="offline || sending || !!capturing || !text.trim()">
               <LoaderCircle v-if="sending" class="spin" /><ArrowUp v-else />
             </button>
           </div>
         </form>
         <div class="decision" role="group" aria-label="Who chooses next">
           <span>Next choice</span>
-          <button :disabled="deciding" :aria-pressed="task.decision === 'reviewer'" @click="decide('reviewer')">Me</button>
-          <button :disabled="deciding" :aria-pressed="task.decision === 'agent'" @click="decide('agent')">Agent</button>
+          <button :disabled="deciding || offline" :aria-pressed="task.decision === 'reviewer'" @click="decide('reviewer')">Me</button>
+          <button :disabled="deciding || offline" :aria-pressed="task.decision === 'agent'" @click="decide('agent')">Agent</button>
         </div>
       </div>
     </aside>
     <Materials ref="materials" :task="task" :client="client" :selected="selected" :disabled="!!retry" :server="server"
       @refresh="emit('refresh')" @cite="cite" @visit="visit" />
-    <FeatureTasks v-if="!task.standalone" ref="related" :task="task" :client="client" @refresh="emit('refresh')" />
+    <FeatureTasks v-if="!task.worker && !task.standalone" ref="related" :task="task" :client="client" @refresh="emit('refresh')" />
     <dialog ref="referenceDialog" class="agent-dialog options" aria-labelledby="reference-title">
       <form @submit.prevent="addReference">
         <h2 id="reference-title">Reference {{ selected?.label }}</h2>
@@ -804,9 +829,10 @@ function edit() {
         <label>Lock only a part <input v-model="lockRegion" placeholder="Optional, e.g. header" /></label>
         <p v-if="lockRegion.trim()">The agent will keep this part while you explore other options.</p>
         <p v-if="lockError" role="alert" class="error">{{ lockError }}</p>
+        <p v-if="offline" role="status" class="warning">Waiting for {{ task.worker?.name }} to reconnect.</p>
         <footer>
           <button type="button" :disabled="saving" @click="lockDialog?.close()">Cancel</button>
-          <button class="primary" :disabled="saving"><LockKeyhole /> {{ lockRegion.trim() ? 'Lock part' : 'Lock direction' }}</button>
+          <button class="primary" :disabled="saving || offline"><LockKeyhole /> {{ lockRegion.trim() ? 'Lock part' : 'Lock direction' }}</button>
         </footer>
       </form>
     </dialog>
@@ -832,7 +858,8 @@ function edit() {
         <p v-for="warning in artifact?.warnings" :key="warning" class="warning">{{ warning }}</p>
         <footer>
           <button type="button" @click="exportDialog?.close()">Close</button>
-          <a v-if="artifact" :href="artifact.downloadUrl" :download="artifact.filename">Download {{ artifact.filename }}</a>
+          <span v-if="offline" role="status" class="warning">Waiting for {{ task.worker?.name }} to reconnect.</span>
+          <a v-else-if="artifact" :href="artifact.downloadUrl" :download="artifact.filename">Download {{ artifact.filename }}</a>
           <button v-else class="primary" :disabled="exporting"><LoaderCircle v-if="exporting" class="spin" /> Export</button>
         </footer>
       </form>

@@ -4,9 +4,10 @@ import {
   readdirSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { dirname, isAbsolute, join } from 'node:path'
+import type { LocalShare } from './network-origin.ts'
 
 export type Role = 'browser' | 'client' | 'worker'
-export type Device = { id: string; name: string; role: Role; admin?: true; createdAt: number; expiresAt: number }
+export type Device = { id: string; name: string; role: Role; admin?: true; share?: true; createdAt: number; expiresAt: number }
 export type Profile = { origin: string; token: string; device: Device }
 
 const inviteLifetime = 5 * 60_000
@@ -33,13 +34,15 @@ export function validateOrigin(raw: string): string {
   return url.origin
 }
 
-function identity({ name, role, admin }: Pick<Device, 'name' | 'role'> & { admin?: boolean }) {
+function identity({ name, role, admin, share }: Pick<Device, 'name' | 'role'> & { admin?: boolean; share?: boolean }) {
   if (role !== 'browser' && role !== 'client' && role !== 'worker') throw new Error('Invalid device role')
   if (typeof name !== 'string' || !name.trim() || name.length > 100 || /[\p{Cc}\p{Cf}]/u.test(name))
     throw new Error('Use a device name of 1–100 printable characters')
   if (admin !== undefined && typeof admin !== 'boolean') throw new Error('Invalid administrator permission')
   if (admin === true && role === 'worker') throw new Error('Only browsers and clients can be administrators')
-  return { name: name.trim(), role, ...(admin === true ? { admin } : {}) }
+  if (share !== undefined && typeof share !== 'boolean') throw new Error('Invalid sharing permission')
+  if (share && role !== 'worker') throw new Error('Only workers can share tasks')
+  return { name: name.trim(), role, ...(admin === true ? { admin } : {}), ...(share === true ? { share } : {}) }
 }
 
 function device(record: Device): Device {
@@ -50,7 +53,7 @@ function device(record: Device): Device {
   return { id, ...identity(record), createdAt, expiresAt }
 }
 
-function directory(home: string, kind: 'invites' | 'devices' | 'profiles') {
+function directory(home: string, kind: 'invites' | 'devices' | 'profiles' | 'shares') {
   if (!isAbsolute(home)) throw new Error('Set DESIGN_HOME to an absolute directory')
   const root = join(home, 'network')
   const target = join(root, kind)
@@ -101,7 +104,7 @@ function read<T>(path: string): T | undefined {
   }
 }
 
-type Invite = Pick<Device, 'name' | 'role' | 'admin' | 'expiresAt'>
+type Invite = Pick<Device, 'name' | 'role' | 'admin' | 'share' | 'expiresAt'>
 type Credential = Device & { digest: string }
 
 export class Devices {
@@ -113,9 +116,9 @@ export class Devices {
     this.devices = directory(home, 'devices')
   }
 
-  invite(role: Role, name: string, admin = false): string {
+  invite(role: Role, name: string, admin = false, share = false): string {
     const code = random()
-    publish(join(this.invites, digest(code)), { ...identity({ role, name, admin }), expiresAt: Date.now() + inviteLifetime })
+    publish(join(this.invites, digest(code)), { ...identity({ role, name, admin, share }), expiresAt: Date.now() + inviteLifetime })
     return code
   }
 
@@ -225,4 +228,50 @@ export function listProfiles(home: string): { name: string; origin: string; devi
     result.push({ name, origin, device })
   }
   return result
+}
+
+// Each pairing and each new grant gets a distinct identity. Neither a copied
+// task ID nor reuse of a profile name will silently restore an old grant.
+export class Shares {
+  private readonly dir:string
+  private readonly prefix:string
+
+  constructor(home:string, worker:Device) {
+    if (device(worker).role !== 'worker' || !worker.share)
+      throw new Error('Pair with a worker invitation created with --share to share tasks')
+    this.dir = directory(home, 'shares')
+    this.prefix = 'w-' + worker.id + '-'
+  }
+  private path(taskId:string) {
+    if (!idPattern.test(taskId)) throw new Error('Expected a local task ID')
+    return join(this.dir, this.prefix + taskId)
+  }
+  get(taskId:string) {
+    const grant = read<LocalShare>(this.path(taskId))
+    if (grant && (grant.taskId !== taskId || typeof grant.allowApply !== 'boolean'
+        || !grant.id.startsWith(this.prefix) || !idPattern.test(grant.id.slice(this.prefix.length))))
+      throw new Error('Invalid sharing record')
+    return grant
+  }
+  list() {
+    return readdirSync(this.dir).filter(file => file.startsWith(this.prefix)).sort()
+      .flatMap(file => this.get(file.slice(this.prefix.length)) ?? [])
+  }
+  add(taskId:string, allowApply:boolean) {
+    const existing = this.get(taskId)
+    if (existing) {
+      if (existing.allowApply !== allowApply) throw new Error('Unshare the task before changing its write permission')
+      return existing
+    }
+    if (this.list().length >= 64) throw new Error('This worker can share up to 64 tasks')
+    const grant = {id:this.prefix + random(16),taskId,allowApply}
+    publish(this.path(taskId),grant)
+    return grant
+  }
+  remove(taskId:string) {
+    const existing = this.get(taskId)
+    if (!existing) throw new Error('This task is not shared')
+    unlinkSync(this.path(taskId))
+    return existing
+  }
 }

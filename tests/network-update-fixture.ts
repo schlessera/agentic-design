@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { cpSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { TestContext } from 'node:test'
@@ -71,20 +71,28 @@ export function updatePilot(t:TestContext) {
   const pause = join(p.state,'pause')
   const server = {...p.env,...offlineRegistry(p.state,future),
     DESIGN_TEST_RESTARTS:restarts,DESIGN_TEST_PAUSE:pause}
-  const node = (name:string) => ({...server,DESIGN_HOME:join(p.state,name)})
+  const nodes = new Set<typeof server>()
+  const node = (name:string) => {
+    const env = {...server,DESIGN_HOME:join(p.state,name)}
+    nodes.add(env)
+    return env
+  }
   const binary = p.env.DESIGN_BIN
   const cli = (env:typeof server,args:string[],input?:string) =>
     execFileSync(binary,args,{env,encoding:'utf8',input,timeout:15_000,stdio:'pipe'}).trim()
   const children:Array<ReturnType<typeof spawn>> = []
   let log = ''
   t.after(async () => {
+    rmSync(pause,{force:true})
     await Promise.all(children.map(async child => {
       if (child.exitCode !== null || child.signalCode !== null) return
       const stopped = once(child,'close')
       child.kill()
       await stopped
     }))
-    p.cleanup()
+    try {
+      for (const env of nodes) cli(env,['stop'])
+    } finally { p.cleanup() }
   })
   async function start(env:typeof server,...args:string[]) {
     const child = spawn(binary,args,{env,stdio:['ignore','pipe','pipe']})

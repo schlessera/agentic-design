@@ -4,18 +4,20 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Devices, type Device, type Profile } from './network-auth.ts'
-import { agentCall } from './network-agent.ts'
-import { Core, HttpError, json, post, rpc } from './network-transport.ts'
+import { agentCall, agentTools } from './network-agent.ts'
+import { Relay } from './network-relay.ts'
+import { Core, HttpError, json, limit, post, rpc } from './network-transport.ts'
 import type { Fleet } from './network-update.ts'
 import type { serverOptions } from './network-options.ts'
 
 type Settings = ReturnType<typeof serverOptions>
 type Asset = {key:string, path:string}
-type Grant = {device:string, attempt:string, download?:string, seen:number}
+type Grant = {device:string, attempt:string, download?:string, share?:string, seen:number}
 const random = () => randomBytes(16).toString('hex')
 const denied = () => new HttpError(403,'Access denied')
 const unauthorized = () => new HttpError(401,'Pair again with a new code.')
 const localPreview = /^http:\/\/([a-f0-9]{32})\.localhost:(\d+)(\/.*)$/
+const workerPreview = /^https:\/\/([a-f0-9]{32})\.worker\.invalid()(\/.*)$/
 const virtual = 'https://*.preview.invalid'
 const downloadPath = /^\/downloads\/([a-f0-9]{32})\/([A-Za-z0-9_-]+\.[A-Za-z0-9]+)$/
 const operations = new Set([
@@ -37,24 +39,26 @@ class Assets {
   restore(entries:[string,Grant][]) {
     for (const [key,grant] of entries) {
       this.routes.set(key,grant)
-      this.ids.set(grant.device + ':' + (grant.download ?? grant.attempt),key)
+      this.ids.set(this.id(grant),key)
     }
     this.expire()
   }
-  grant(device:string, attempt:string, download?:string) {
-    const id = device + ':' + (download ?? attempt)
+  private id(g:Grant) { return [g.device,g.share ?? '',g.download ?? g.attempt].join(':') }
+  grant(device:string, attempt:string, download?:string,share?:string) {
+    const grant = {device,attempt,download,share,seen:Date.now()}
+    const id = this.id(grant)
     const key = this.ids.get(id) ?? random()
     this.ids.set(id,key)
-    this.routes.set(key,{device,attempt,download,seen:Date.now()})
+    this.routes.set(key,grant)
     return key
   }
   expire() {
     for (const [key,g] of this.routes) if (g.seen < Date.now() - 3_600_000) {
       this.routes.delete(key)
-      this.ids.delete(g.device + ':' + (g.download ?? g.attempt))
+      this.ids.delete(this.id(g))
     }
   }
-  async serve(devices:Devices, core:Core, asset:Asset, owner?:string) {
+  async serve(devices:Devices, core:Core, relay:Relay, asset:Asset, owner?:string) {
     const {key,path} = asset
     const grant = this.routes.get(key)
     if (!grant || (owner && grant.device !== owner) || !devices.active(grant.device)) throw denied()
@@ -63,18 +67,28 @@ class Assets {
       if (path !== grant.download.replace(downloadPath, '/downloads/' + key + '/$2')) throw denied()
     } else if (downloadPath.test(path)) throw denied()
     grant.seen = Date.now()
+    if (grant.share) {
+      const {status,type,body} = await relay.call(grant.share,{
+        kind:'asset',key:grant.attempt,path:grant.download ?? path,
+      },grant.device)
+      if (!Number.isInteger(status) || status < 200 || status > 599 || typeof type !== 'string'
+          || typeof body !== 'string' || /[\r\n]/.test(type)) throw denied()
+      return new Response(Buffer.from(body,'base64'),{status,headers:{'content-type':type}})
+    }
     return core.asset(grant.attempt,grant.download ?? path)
   }
 }
 
-function adapt(result:any, op:string, preview:string|undefined, origin:string, source?:{assets:Assets,device:Device,port:number}) {
+function adapt(result:any, op:string, preview:string|undefined, origin:string,
+  source?:{assets:Assets,device:Device,port:number}, share?:string) {
   const clean = (key:string,value:any) => {
     if (['marker','listenerKey','imagePath','screenImagePath'].includes(key)) return undefined
     if (typeof value !== 'string' || !['url','screenUrl','previewUrl'].includes(key)) return value
-    const match = source ? localPreview.exec(value) : /^https:\/\/([a-f0-9]{32})\.preview\.invalid()(\/.*)$/.exec(value)
-    if (match && (!source || Number(match[2]) === source.port)) {
+    const match = share ? workerPreview.exec(value) : source ? localPreview.exec(value) : /^https:\/\/([a-f0-9]{32})\.preview\.invalid()(\/.*)$/.exec(value)
+    if (share && (!match || result.worker?.online === false)) return undefined
+    if (match && (!source || share || Number(match[2]) === source.port)) {
       if (!preview) return undefined
-      const route = source ? source.assets.grant(source.device.id, match[1]) : match[1]
+      const route = source ? source.assets.grant(source.device.id, match[1],undefined,share) : match[1]
       return preview.replace('*',route) + match[3]
     }
     return value
@@ -85,7 +99,7 @@ function adapt(result:any, op:string, preview:string|undefined, origin:string, s
   if (source && op === 'artifact.export') {
     const match = downloadPath.exec(result.downloadUrl)
     if (!match) throw new Error('Invalid download URL')
-    const key = source.assets.grant(source.device.id, '', result.downloadUrl)
+    const key = source.assets.grant(source.device.id, share ? match[1] : '', result.downloadUrl,share)
     result.downloadUrl = '/downloads/' + key + '/' + match[2]
   }
   if (result?.url?.startsWith?.('/?studio=1')) result.url = origin + result.url
@@ -132,7 +146,9 @@ type Central = {core:Core, devices:Devices, fleet:Fleet}
 export async function listen(settings:Settings, backend:Central|Profile) {
   const local = 'token' in backend
   const assets = new Assets()
+  const relay = local ? undefined : new Relay(backend.core.home,backend.devices)
   if (!local) {
+    backend.fleet.gateway.busy = () => relay!.busy()
     assets.restore(backend.fleet.resume() ?? [])
     backend.fleet.gateway.beforeRestart = () => backend.fleet.handoff([...assets.routes])
   }
@@ -143,7 +159,9 @@ export async function listen(settings:Settings, backend:Central|Profile) {
   const bridge = async (input:Asset) => post(backend as Profile,'/network/asset',input)
 
   async function handle(req:IncomingMessage,res:ServerResponse) {
-    if (!local) await backend.fleet.gateway.enter(res)
+    // Idle outbound worker polls carry no writes. The waiting caller and
+    // dispatched work hold the restart barrier instead of the poll itself.
+    if (!local && req.url !== '/network/worker/poll') await backend.fleet.gateway.enter(res)
     if (res.destroyed) return
     const raw = req.url ?? ''
     const path = raw.split('?')[0]
@@ -155,17 +173,29 @@ export async function listen(settings:Settings, backend:Central|Profile) {
       const key = host?.slice(0,32)
       if (!key || !/^[a-f0-9]{32}$/.test(key) || !suffix || host !== key + suffix || req.method !== 'GET') throw denied()
       const asset = {key,path:raw}
-      return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,asset),false)
+      return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,relay!,asset),false)
     }
     if (req.method === 'GET') {
       const download = downloadPath.exec(raw)
       if (!download) return studio(path,previews,res,local)
       const asset = {key:download[1],path:raw}
-      return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,asset),true)
+      return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,relay!,asset),true)
     }
     if (req.method !== 'POST' || (req.headers.origin !== undefined && req.headers.origin !== origin)
         || req.headers['content-type']?.split(';')[0] !== 'application/json') throw denied()
     const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1] ?? ''
+    const workerRoute = /^\/network\/worker\/(poll|result|remove|drain|leave)$/.exec(path)
+    if (!local && workerRoute) {
+      const device = authorize(backend.devices,token,'worker')
+      if (!device.share) throw denied()
+      const abort = new AbortController()
+      res.once('close',()=>abort.abort())
+      const data = await json(req,workerRoute[1] === 'result' ? limit : 32 * 1024)
+      const current = authorize(backend.devices,token,'worker')
+      const result = await relay!.worker(current,workerRoute[1],data,abort.signal)
+      res.setHeader('content-type','application/json')
+      return res.end(JSON.stringify(result))
+    }
     const body = await json(req,12 * 1024 * 1024)
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400,'Expected an object')
     res.setHeader('content-type','application/json')
@@ -196,22 +226,33 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     if (path === '/network/asset') {
       // Only a paired local bridge may use this route. Keep preview content off the control origin.
       res.setHeader('content-security-policy',"sandbox; default-src 'none'")
-      return stream(res,await assets.serve(devices,core,body,device.id),true)
+      return stream(res,await assets.serve(devices,core,relay!,body,device.id),true)
     }
     const op = api ?? body.op
     const input = api ? body : body.input
     if (typeof op !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) throw denied()
-    let result:any
-    if (path === '/network/call') result = await agentCall(op,input,core.call.bind(core))
-    else {
+    const agent = path === '/network/call'
+    if (agent) {
+      if (!agentTools.has(op)) throw new Error('Operation unavailable to remote agents')
+    } else {
       if ((!api && path !== '/network/studio') || !operations.has(op)) throw denied()
       if (op === 'updates.status' || op === 'updates.start') return send(await fleet.studio(device,op,input))
       if (op === 'reference.add' && input.path !== undefined) throw denied()
       if (op === 'artifact.export' && !['png','pdf','html'].includes(input.format)) throw denied()
-      result = await core.call(op,input)
     }
-    const relay = path === '/network/studio'
-    return res.end(adapt(result,op,relay ? virtual : previews,relay ? '' : origin,{assets,device,port:core.port}))
+    const shared = typeof input.taskId === 'string' && input.taskId.startsWith('w-') ? input.taskId : undefined
+    // A cached task.get can complete without reaching the worker's agentCall.
+    if (shared && agent) agentTools.get(op)!.inputSchema.parse(input)
+    const result = shared ? await relay!.call(shared,{kind:agent?'agent':'studio',op,input},device.id)
+      : agent ? await agentCall(op,input,core.call.bind(core)) : await core.call(op,input)
+    const bridgeCall = path === '/network/studio'
+    const encode = (value:any,share?:string) =>
+      adapt(value,op,bridgeCall ? virtual : previews,bridgeCall ? '' : origin,{assets,device,port:core.port},share)
+    if (op === 'task.list' && !shared) {
+      const remote = relay!.list().map(task=>encode(task,task.id))
+      if (remote.length) return res.end('[' + [...result.map((task:any)=>encode(task)),...remote].join(',') + ']')
+    }
+    return res.end(encode(result,shared))
   }
 
   const server = createServer((req,res) => {
@@ -234,6 +275,6 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     })
   })
   const cleanup = setInterval(() => assets.expire(), 60_000).unref()
-  server.once('close',() => clearInterval(cleanup))
+  server.once('close',() => {clearInterval(cleanup); relay?.close()})
   return {server,origin,url:origin + '/?studio=1' + (local ? '#pair=' + code : '')}
 }

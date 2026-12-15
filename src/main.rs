@@ -65,6 +65,7 @@ const HELP: &str = r#"Agentic Design
   design client NAME studio        Open a paired server over a local browser connection
   design client NAME mcp           Connect an agent to a paired server
   design worker NAME               Report versions and follow server updates
+  design worker NAME share TASK_ID  Review a local task through the paired server
   design serve [PORT]              Run the loopback service in the foreground
   design stop                      Stop this user's local service
 
