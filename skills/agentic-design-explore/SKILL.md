@@ -5,7 +5,7 @@ description: Generate and compare distinct UI directions for an Agentic Design t
 
 # Explore alternatives
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.4.0`. MCP exposes `round.reserve` as `design_round_reserve` and other operations by the same naming rule. Replace example IDs with actual values. Add the current host `claimId` to reserve, build and review calls for a bound task. Omit it for CLI tasks.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.5.0`. MCP exposes `round.reserve` as `design_round_reserve` and other operations by the same naming rule. Replace example IDs with actual values. Add the current host `claimId` to reserve, build and review calls for a bound task. Omit it for CLI tasks.
 
 ## Reserve once
 

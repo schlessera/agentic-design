@@ -6,7 +6,7 @@ Use one installation of `@schlessera/agentic-design` on each machine that needs 
 | --- | --- |
 | Server | Studio, the shared project list and the full local workflow for server checkouts |
 | Client | A browser connection, CLI calls and optional stdio MCP for an agent |
-| Worker | Version reporting and updates, with optional task sharing for a local checkout |
+| Worker | Version reporting and updates, with optional task sharing and server builds for a local checkout |
 
 By default, open a checkout on the server and run the coding agent there. [A7](#a7--review-a-checkout-on-another-machine) describes the hybrid workflow for a checkout on another machine. To use a single computer independently, run `design studio`.
 
@@ -26,7 +26,7 @@ The server listens on `127.0.0.1:4545` by default. It shares the local Rust serv
 
 ## A2 · Connect across a tailnet
 
-Use a private HTTPS reverse proxy approved for your network. Point it at `http://127.0.0.1:4545` and preserve the original HTTP Host, Origin and Authorization headers. Forward the entire origin, including POST requests, with at least 12 MiB request capacity and timeouts long enough for previews. Disable caching and keep the service off the public internet. The CLI leaves DNS, TLS, firewall and Tailscale settings unchanged.
+Use a private HTTPS reverse proxy approved for your network. Point it at `http://127.0.0.1:4545` and preserve the original HTTP Host, Origin and Authorization headers. Forward the entire origin, including POST requests, with at least 12 MiB request capacity. Allow 64 MiB on `/network/worker/result` for sharing and 161 MiB on `/network/build` for server builds. Allow at least 700 seconds for a build response. Disable caching and keep the service off the public internet. The CLI leaves DNS, TLS, firewall and Tailscale settings unchanged.
 
 **One HTTPS hostname** is sufficient for a paired client, including Studio, MCP and workers. For example, with a private Tailscale Serve route, replace the example hostname with its actual HTTPS name. Stop the foreground test before starting another gateway on the same port.
 
@@ -143,7 +143,7 @@ Only issue browser and client codes to trusted operators. Both grant full Studio
 
 Task sharing requires version 0.4.0 or later on the server, the checkout machine and any client running Studio. Existing 0.3.1 workers keep their update-only permissions. Pair a new worker with `--share` to enable task sharing.
 
-Suppose your laptop has a local branch with uncommitted changes. Pair the laptop as a worker and share just that design task. Review it beside server projects in the same Studio. The laptop runs the builds, Chromium, the coding agent and patch verification. Each task has one authoritative checkout and one local design service. You can run the worker behind a firewall because it initiates all requests to the server. Allow up to 64 MiB per POST on `/network/worker/result` for large comparisons and exports. Individual worker preview files and downloads are limited to 32 MiB.
+Suppose your laptop has a local branch with uncommitted changes. Pair the laptop as a worker and share just that design task. Review it beside server projects in the same Studio. The laptop runs Chromium, the coding agent and patch verification. It also builds the previews unless you enable [server builds](#a8--build-worker-previews-on-the-server). Each task has one authoritative checkout and one local design service. You can run the worker behind a firewall because it initiates all requests to the server. Allow up to 64 MiB per POST on `/network/worker/result` for large comparisons and exports. Individual worker preview files and downloads are limited to 32 MiB.
 
 **A7.1 · Pair once.** On the server, issue a separate worker invitation with permission to publish tasks.
 
@@ -181,3 +181,41 @@ design worker projects unshare TASK_ID
 ```
 
 Unsharing removes local permission immediately. Work already running may finish. If the server is unreachable, reconnect the worker to remove the cached view or revoke the worker on the server. Sharing again gives the task a new network ID. Old links stay invalid.
+
+## A8 · Build worker previews on the server
+
+Use version 0.5.0 or later on both machines. This is optional for trusted Git checkouts. Sharing a task and sending its source for a build require separate permissions. An existing worker keeps its original permissions.
+
+**A8.1 · Prepare the server.** Run the following as the account running the server, with a local Linux Docker engine. Rebuild the image when the packaged adapters change. Only grant build access to machines you trust to run code on this server. Project code has network access for dependency installation.
+
+```sh
+APP="$(design runtime)"
+docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:1 "$APP"
+design server invite worker laptop --builds --share
+```
+
+Omit `--share` for builds alone. For rootless Docker, set `DOCKER_HOST` to the local Unix socket before starting the server or running `design server install`. For example, use `export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"` if that is your engine's socket. The managed server unit records that setting at install time. Preview and reapply the same install command with your existing flags to update an older unit while idle.
+
+**A8.2 · Authorize one checkout.** On the laptop, pair under a fresh profile name. Use the same private `DESIGN_HOME` as the local task. Run these commands at the Git checkout root. The first `server` command previews the grant.
+
+```sh
+design worker pair projects https://design.example.ts.net
+design worker projects builds . server
+design worker projects builds . server --yes
+design worker projects builds .
+```
+
+This authorizes **all future preview builds for this checkout**, including automatic refreshes and agent drafts. Each sends a snapshot with tracked files, uncommitted changes, non-ignored untracked files, the draft and build settings. Git history and the index stay local. Relative links within the snapshot are supported when they point directly to regular files or directories. External or chained links and common private or generated paths such as `.npmrc`, `.env`, `*.pem` and `node_modules` block a build. There is no secret-content scan. Keep sensitive data out of preview inputs.
+
+**A8.3 · Build and review.** Open a project normally with `design open . --trust` or build a draft from your coding conversation. The checkout service sends the build directly to the paired server. For shared review, also run the worker and share the task as in A7. The server returns the built site. The checkout machine runs Chromium and keeps the evidence. Studio shows the configured server and where each revision was built. Project checks, the agent and patch delivery still run on the checkout machine.
+
+The server accepts two concurrent builds. Each container has a ten-minute deadline, two CPUs, 4 GiB of memory and a 512-process limit. Source snapshots allow 160 MiB compressed and 256 MiB unpacked. Built sites allow 32 MiB compressed and 128 MiB unpacked. Both allow 64 MiB per file and 50,000 entries. The gateway removes the temporary job after completion or cancellation and recovers interrupted jobs on restart. The shared reviewer view from A7 is stored separately.
+
+**A8.4 · Retry or disable.** A busy or unreachable server, missing Docker image or expired permission interrupts the build. There is no automatic local fallback. Restore the connection or permission and retry the draft on the checkout machine. After an interrupted comparison refresh, the last comparison remains available. Choose **Retry refresh** in Studio. To switch future builds back to the checkout machine, run the last command below.
+
+```sh
+design call preview.build '{"taskId":"TASK_ID","revisionId":"REVISION_ID"}'
+design worker projects builds . local
+```
+
+Disabling builds cancels active transfers for this checkout. Unsharing a task affects Studio access only. To change the server or pairing, disable the existing grant first, then authorize the new profile. To withdraw a device's permissions on the server, use `design server revoke DEVICE_ID`.

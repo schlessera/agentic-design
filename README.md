@@ -7,7 +7,7 @@
 **A spatial design workspace driven by your coding agent.**  
 Compare live UI directions built from your real components, work through every state in place, and land one verified Git patch.
 
-[![Version](https://img.shields.io/badge/version-0.4.0-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
+[![Version](https://img.shields.io/badge/version-0.5.0-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
 [![License](https://img.shields.io/badge/license-Apache--2.0-14825b?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/React_%26_Vue-Storybook_%26_Histoire-334155?style=flat-square)](docs/product-spec.md)
 [![Platforms](https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_WSL2-local_or_private_server-64748b?style=flat-square)](packaging/README.md)
@@ -109,6 +109,8 @@ Agentic Design runs cleanly on one machine out of the box with `design studio`. 
 <p align="center">
   <img src="assets/readme/studio-hybrid.png" width="100%" alt="Private central Studio showing server projects alongside live shared worker checkouts from macbook-pro and linux-dev, plus task-sharing commands">
 </p>
+
+- **Build previews on the server when you choose.** Builds stay local by default. With a `--builds` invitation and [permission for a specific checkout](packaging/server.md#a8--build-worker-previews-on-the-server), the worker sends source snapshots, including uncommitted changes and drafts, to Docker on the server. Chromium, the coding agent, patch verification and delivery stay on the checkout machine.
 
 - **Local approval by default and idle-aware rolling updates.** Central reviewers can inspect live previews, leave feedback, lock directions, and verify patches on a shared worker task, while applying or undoing changes on disk still requires explicit confirmation on the originating machine by default (unless you opt in with `--allow-apply`). From the same Studio header, paired administrators can inspect new releases and roll out updates across connected workers one at a time while busy preview builds and agent turns finish; the server restarts last without dropping open tabs or unsent drafts:
 
