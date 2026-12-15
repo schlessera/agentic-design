@@ -147,7 +147,7 @@ test('AC27, AC28 and AC42 · application, verification, restart and reversal pre
 test('AC24 · defaults, explicit overrides and Git templates create independent projects',async t=>{
   const p=pilot()
   t.after(()=>p.cleanup())
-  mkdirSync(p.env.DESIGN_HOME,{recursive:true})
+  mkdirSync(p.env.DESIGN_HOME,{recursive:true,mode:0o700})
   const configured={starter:'react-ui-sdk',explorer:'histoire',execution:'container'}
   writeFileSync(join(p.env.DESIGN_HOME,'settings.json'),JSON.stringify({newProject:configured}))
   assert.deepEqual(await p.call('project.defaults'),configured)
@@ -172,7 +172,7 @@ test('T4 · relocated backups keep standalone and imported sources, settings and
   const p=pilot()
   t.after(()=>p.cleanup())
   const home=p.env.DESIGN_HOME
-  mkdirSync(home,{recursive:true})
+  mkdirSync(home,{recursive:true,mode:0o700})
   const defaults={starter:'static',explorer:'app',execution:'native'}
   writeFileSync(join(home,'settings.json'),JSON.stringify({newProject:defaults}))
   const project=await p.call('project.create',{trusted:true,brief:'Journal'})

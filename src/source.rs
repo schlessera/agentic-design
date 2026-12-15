@@ -33,6 +33,52 @@ pub struct Manifest {
     files: BTreeMap<PathBuf, String>,
 }
 
+impl Manifest {
+    // Git recreates patched files under the service's private umask. Keep the
+    // new baseline's permissions except for explicit Git executable changes.
+    pub fn restore_replay_modes(&self, dest: &Path, numstat: &[u8]) -> Result<()> {
+        for row in numstat.split(|b| *b == 0).filter(|row| !row.is_empty()) {
+            let name = std::str::from_utf8(row)?
+                .splitn(3, '\t')
+                .nth(2)
+                .context("Invalid Git numstat")?;
+            let Some(stamp) = self.files.get(Path::new(name)) else {
+                continue;
+            };
+            let (mode, _) = stamp.split_once(':').context("Missing file mode")?;
+            if mode == "link" {
+                continue;
+            }
+            let path = dest.join(name);
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(path.canonicalize()? == path, "Unexpected link in replay");
+            let original = u32::from_str_radix(mode, 8)?;
+            let current = meta.permissions().mode() & 0o777;
+            let restored = if (original ^ current) & 0o100 == 0 {
+                original
+            } else {
+                (original & 0o666) | (current & 0o111)
+            };
+            if restored != current {
+                fs::set_permissions(path, fs::Permissions::from_mode(restored))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn stamp(root: &Path) -> Result<(String, String)> {
     let head = String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?;
     let staged = git(root, &["ls-files", "--stage", "-z"])?;
@@ -263,6 +309,29 @@ mod tests {
                 "fixture",
             ],
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_keeps_access_bits_and_respects_executable_changes() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path().canonicalize()?;
+        let executable = root.join("run\tme");
+        let regular = root.join("picker button");
+        fs::write(&executable, "run")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o644))?;
+        let manifest = inspect(&root)?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o700))?;
+        fs::remove_file(root.join("old"))?;
+        manifest.restore_replay_modes(&root, b"0\t1\told\0-\t-\tpicker button\0-\t-\trun\tme\0")?;
+        assert_eq!(
+            fs::metadata(executable)?.permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(fs::metadata(regular)?.permissions().mode() & 0o777, 0o744);
+        assert!(!root.join("old").exists());
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -165,6 +165,8 @@ test('D96 · refresh while offline, resume quietly, require both views and lock 
   t.after(() => p.cleanup())
   const { call, checkout } = p
   const identity = { host: 'pi', sessionId: 'original', marker: 'bound' }
+  // The checkout's read bits survive patch replay under the service's 0077 umask.
+  chmodSync(join(checkout, 'picker.txt'), 0o644)
   const task = await call('task.bind', { checkout, ...identity, trusted: true, baseline: false, brief: 'A new picker' })
   const taskId = task.id
   const sdk = await pair(task.url)

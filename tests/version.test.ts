@@ -47,6 +47,47 @@ test('matching CLI and service releases reuse the running service', async t => {
   assert.deepEqual(await p.call('service.status'), status)
 })
 
+test('stop waits for the service lock before an immediate restart', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'design-restart-'))
+  const env = {...process.env, DESIGN_HOME:home}
+  // Hold the same flock as serve throughout a deliberately slow final cleanup.
+  const helper = spawn('python3', ['-I', '-c', `
+import fcntl, os, signal, time
+def shutdown(*args):
+    os.unlink('service.json')
+    time.sleep(0.35)
+    open('cleaned', 'w').close()
+    raise SystemExit
+with open('service.lock', 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    signal.signal(signal.SIGTERM, shutdown)
+    print('ready', flush=True)
+    signal.pause()
+`], {cwd:home})
+  const exited = once(helper, 'exit')
+  const server = createServer((_, res) => {
+    res.setHeader('content-type', 'application/json')
+    res.end(JSON.stringify({pid:helper.pid, version:1, releaseVersion:version}))
+  })
+  t.after(async () => {
+    server.close()
+    if (helper.exitCode === null) helper.kill('SIGKILL')
+    await exited
+    if (existsSync(join(home,'service.json'))) await run(binary, ['stop'], {env})
+    rmSync(home, {recursive:true, force:true})
+  })
+  await Promise.race([once(helper.stdout, 'data'), exited.then(() => assert.fail('Lock fixture exited early'))])
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  writeFileSync(join(home, 'service.json'), JSON.stringify({port:address.port, token:'fixture'}), {mode:0o600})
+  await run(binary, ['stop'], {env})
+  assert.ok(existsSync(join(home, 'cleaned')), 'stop returned during service cleanup')
+  const {stdout} = await run(binary, ['call', 'service.status', '{}'], {env})
+  assert.equal(JSON.parse(stdout).releaseVersion, version)
+})
+
 test('a different or unversioned service stays untouched until explicit stop', async t => {
   const home = mkdtempSync(join(tmpdir(), 'design-version-'))
   const env = {...process.env, DESIGN_HOME:home}

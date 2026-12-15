@@ -292,7 +292,13 @@ fn active(task: &Task) -> Vec<&Revision> {
         .collect()
 }
 
-fn replay(store: &Store, task: &Task, old: &Revision, new: &Revision) -> Result<()> {
+fn replay(
+    store: &Store,
+    task: &Task,
+    old: &Revision,
+    new: &Revision,
+    manifest: &source::Manifest,
+) -> Result<()> {
     // When the previous refresh failed, try the last working design against
     // this snapshot. Never treat a failed or partial replay as the design.
     let mut design = old;
@@ -324,7 +330,15 @@ fn replay(store: &Store, task: &Task, old: &Revision, new: &Revision) -> Result<
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_CEILING_DIRECTORIES", dest.parent().unwrap())
-        .args(["apply", "--no-index", "--whitespace=nowarn", "--"])
+        .args([
+            "apply",
+            "--no-index",
+            "--whitespace=nowarn",
+            "--numstat",
+            "-z",
+            "--apply",
+            "--",
+        ])
         .arg(patch)
         .output()?;
     ensure!(
@@ -333,7 +347,7 @@ fn replay(store: &Store, task: &Task, old: &Revision, new: &Revision) -> Result<
         old.label,
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    Ok(())
+    manifest.restore_replay_modes(&dest, &out.stdout)
 }
 
 fn rebuild(
@@ -374,7 +388,8 @@ fn rebuild(
     for r in next.iter_mut() {
         let result = if r.refreshed {
             let old = task.revision(r.previous_id.as_ref().unwrap())?;
-            replay(store, &staged, old, r).and_then(|_| jobs.build_refresh(store, &staged, r))
+            replay(store, &staged, old, r, &manifest)
+                .and_then(|_| jobs.build_refresh(store, &staged, r))
         } else if task.baseline {
             jobs.build_refresh(store, &staged, r)
         } else {

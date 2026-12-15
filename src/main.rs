@@ -238,6 +238,24 @@ fn running(home: &Path) -> Option<(Endpoint, Value)> {
     Some((ep, status))
 }
 
+// The endpoint is removed before the service drops its store and releases
+// the single-instance lock. An immediate restart needs both to be gone.
+fn shutdown_complete(home: &Path) -> io::Result<bool> {
+    if home.join("service.json").try_exists()? {
+        return Ok(false);
+    }
+    let lock = match fs::File::open(home.join("service.lock")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    match fs2::FileExt::try_lock_shared(&lock) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn compatible_service(home: &Path) -> Result<Option<Endpoint>> {
     let Some((ep, status)) = running(home) else {
         return Ok(None);
@@ -376,15 +394,13 @@ fn main() -> Result<()> {
                     libc::kill(pid, libc::SIGTERM);
                 }
                 let since = Instant::now();
-                while home.join("service.json").exists()
-                    && since.elapsed() < Duration::from_secs(12)
-                {
+                while !shutdown_complete(&home)? {
+                    ensure!(
+                        since.elapsed() < Duration::from_secs(12),
+                        "Service still shutting down"
+                    );
                     std::thread::sleep(Duration::from_millis(30));
                 }
-                ensure!(
-                    !home.join("service.json").exists(),
-                    "Service still shutting down"
-                );
             }
         }
         "studio" => {
