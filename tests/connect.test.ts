@@ -16,7 +16,10 @@ const exec = promisify(execFile);
 function setup(t: TestContext) {
   const p = pilot();
   t.after(() => p.cleanup());
-  const env = { ...p.env, PATH: p.state + ":" + process.env.PATH };
+  // Tests may run inside a T3 Code terminal. Only the T3 test below sets these.
+  const env: Record<string, string | undefined> = { ...p.env, PATH: p.state + ":" + process.env.PATH,
+    T3_MCP_URL: undefined, T3CODE_HOST: undefined, T3CODE_PORT: undefined, T3CODE_THREAD_ID: undefined };
+  for (const key of Object.keys(env)) if (env[key] === undefined) delete env[key];
   const open = async (checkout = p.checkout) =>
     (await p.call("task.bind", { trusted: true, checkout, baseline: false, brief: "Picker" })).id as string;
   function launch(args: string[], cwd = p.checkout) {
@@ -156,8 +159,9 @@ test("T3 can use installed mcp-remote. Wrong checkout, marker, host and invalid 
   await assert.rejects(run(p.state, "--marker", "marker", ...proxy), /in this checkout/);
   await assert.rejects(run(p.checkout, "--marker", "other", ...proxy), /Missing design marker/);
   await assert.rejects(run(p.checkout, "--marker", "marker", ...proxy, "readonly"), /writable Codex or Claude/);
-  for (const url of ["http://example.test/mcp", "http://192.168.1.4:3773/mcp", "http://100.128.0.1/mcp", "http://evil.ts.net.example/mcp"]) {
-    await assert.rejects(run(p.checkout, "--url", url), /HTTPS, loopback or Tailscale/);
+  // mcp-remote cannot finish sign-in over plain HTTP beyond loopback, even on a tailnet.
+  for (const url of ["http://example.test/mcp", "http://192.168.1.4:3773/mcp", "http://100.105.104.36:3773/mcp", "http://box.example.ts.net/mcp"]) {
+    await assert.rejects(run(p.checkout, "--url", url), /HTTPS or loopback/);
   }
   symlinkSync(process.execPath, join(p.state, "node"));
   writeFileSync(join(p.state, "npx"), '#!/bin/sh\necho attempted > "$DESIGN_HOME/downloaded"\n', { mode: 0o700 });
@@ -179,12 +183,12 @@ exec "${process.execPath}" "${fixture}"
   assert.equal(await listener.stop(), 0);
 });
 
-test("T3 connects a Claude thread over a Tailscale HTTP URL with mcp-remote's private-network flag", { timeout: 25_000 }, async t => {
+test("T3 connects a Claude thread over a Tailscale Serve HTTPS URL", { timeout: 25_000 }, async t => {
   const p = setup(t);
   const taskId = await p.open();
-  const url = "http://100.105.104.36:3773/mcp";
+  const url = "https://box.example.ts.net/mcp";
   writeFileSync(join(p.state, "mcp-remote"), `#!/bin/sh
-test "$1" = ${url} && test "$2" = --allow-http && test $# = 2 || exit 1
+test "$1" = ${url} && test $# = 1 || exit 1
 exec "${process.execPath}" "${fixture}" claude
 `, { mode: 0o700 });
   const listener = p.launch(["t3", "--environment", "env", "--project", "project", "--thread", "thread",
@@ -195,7 +199,36 @@ exec "${process.execPath}" "${fixture}" claude
   assert.equal(await listener.stop(), 0);
   const logs = await p.call("logs.query", { taskId, source: "host", event: "host.connection" });
   assert.ok(logs.events.some((row: {provider?: string}) => row.provider === "claudeAgent"));
-  assert.doesNotMatch(JSON.stringify(logs), /codex|100\.105\.104\.36/);
+  assert.doesNotMatch(JSON.stringify(logs), /codex|box\.example/);
+});
+
+test("Inside a T3 thread, connect uses its server and thread and --pair queues pairing without prompts", { timeout: 25_000 }, async t => {
+  const p = setup(t);
+  const taskId = await p.open();
+  const message = join(p.state, "pair");
+  const url = "http://127.0.0.1:3773/mcp";
+  writeFileSync(join(p.state, "mcp-remote"), `#!/bin/sh
+test "$1" = ${url} && test $# = 1 || exit 1
+exec "${process.execPath}" "${fixture}" auto "${p.checkout}" "${message}"
+`, { mode: 0o700 });
+  Object.assign(p.env, { T3CODE_HOST: "0.0.0.0", T3CODE_PORT: "3773", T3CODE_THREAD_ID: "thread" });
+  const listener = p.launch(["t3", "--task", taskId, "--pair"]);
+  await listener.waitFor(/after the current turn in this thread ends/);
+  const sent = JSON.parse(readFileSync(message + ".queue", "utf8"));
+  assert.partialDeepStrictEqual(sent, { threadId: "thread", mode: "queue", environmentId: "env" });
+  writeFileSync(message, sent.message);
+  await listener.waitFor(/Connected to the bound T3/);
+  assert.match(listener.log(), /Using the T3 Code server running this terminal · http:\/\/127\.0\.0\.1:3773\/mcp/);
+  assert.doesNotMatch(listener.log(), /Enter a number|Type yes|Paste the MCP URL/);
+  assert.partialDeepStrictEqual(await p.call("task.get", { taskId }), { connected: true, host: "t3", sessionId: "thread" });
+  assert.equal(await listener.stop(), 0);
+  await assert.rejects(exec(binary, ["connect", "t3", "--task", taskId, "--pair", "--marker", "m"], { cwd: p.checkout, env: p.env }));
+  // A T3 server bound to its Tailscale address cannot sign in over HTTP, so the URL is not guessed.
+  const guessed = exec(binary, ["connect", "t3", "--task", taskId, "--pair"], {
+    cwd: p.checkout, env: { ...p.env, T3CODE_HOST: "100.105.104.36" }, timeout: 8000,
+  });
+  guessed.child.stdin!.end();
+  await assert.rejects(guessed, /Paste the MCP URL[\s\S]*No answer/);
 });
 
 test("connect creates a trusted design only after explicit consent, and cancellation leaves no binding", { timeout: 20_000 }, async t => {
