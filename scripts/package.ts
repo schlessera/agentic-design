@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { build } from 'vite'
 import { cargoMetadata, packageDependencies } from './package-notices.ts'
+import { checkNative, packNpm } from './package-npm.ts'
 import { releaseName, smoke } from './package-smoke.ts'
 
 const output = resolve(process.argv[2] ?? 'target/package')
@@ -49,9 +50,9 @@ function compileSDK() {
   }, null, 2))
 }
 
-function compileWorkers() {
-  // Retain CLI/host entry point names and relative imports. The distributed
-  // .ts workers contain ES modules with type syntax already compiled away.
+function compileWorkers(npm = false) {
+  // Node refuses .ts entry points under node_modules even for compiled code.
+  // The standalone archive retains the paths used by existing host commands.
   for (const dir of ['adapters','scripts','starters']) {
     for (const file of readdirSync(dir,{recursive:true,withFileTypes:true})) {
       if (!file.isFile()) continue
@@ -62,16 +63,28 @@ function compileWorkers() {
       if (!/\.(?:ts|tsx|js|mjs|md|patch|jsx|vue|css|svg)$/.test(path) && path !== 'adapters/explorers/histoire-controls.html') continue
       const target = join(runtime,path)
       mkdirSync(dirname(target), {recursive:true})
-      if (!path.endsWith('.ts')) {
-        cpSync(path,target)
+      if (!path.endsWith('.ts') || path === 'adapters/storybook/fixtures/handoff.ts') {
+        if (!npm) cpSync(path,target)
         continue
       }
       const result = ts.transpileModule(readFileSync(path,'utf8'), {
         fileName:path, reportDiagnostics:true,
-        compilerOptions:{target:ts.ScriptTarget.ES2023, module:ts.ModuleKind.ESNext},
+        compilerOptions:{target:ts.ScriptTarget.ES2023, module:ts.ModuleKind.ESNext,
+          rewriteRelativeImportExtensions:npm},
       })
       if (result.diagnostics?.length) throw new Error(path + ' ' + result.diagnostics[0].messageText)
-      writeFileSync(target,result.outputText.replaceAll('../sdk/explorer.ts','../sdk/explorer.js'))
+      let js = result.outputText.replaceAll('../sdk/explorer.ts','../sdk/explorer.js')
+      if (npm) {
+        rmSync(target)
+        if (path === 'adapters/hosts/pi-rpc.ts') js = js.replace('"./pi.ts"', '"./pi.js"')
+      }
+      writeFileSync(npm ? target.replace(/\.ts$/,'.js') : target,js)
+    }
+  }
+  if (npm) {
+    for (const file of ['packaging/container/Dockerfile','packaging/container/Dockerfile.dockerignore','adapters/hosts/README.md']) {
+      const path = join(runtime,file)
+      writeFileSync(path,readFileSync(path,'utf8').replace(/(adapters\/\w+\/[\w-]+)\.ts\b/g,'$1.js'))
     }
   }
 }
@@ -81,6 +94,7 @@ try {
   const binary = join(dest,'design')
   cpSync(join(metadata.target_directory,'release/design'),binary)
   chmodSync(binary,0o755)
+  checkNative(binary)
   cpSync('LICENSE', join(dest,'LICENSE'))
   for (const file of ['README.md','install.mjs']) cpSync(join('packaging',file), join(dest,file))
   writeFileSync(join(runtime,'package.json'), JSON.stringify({
@@ -95,9 +109,12 @@ try {
   const archive = join(stage,releaseName + '.tar.gz')
   execFileSync('tar', ['-czf',archive,'-C',stage,releaseName], {stdio:'inherit'})
   await smoke(archive)
-  const target = join(output,basename(archive))
-  renameSync(archive,target)
-  console.log(target)
+  compileWorkers(true)
+  for (const file of [archive,...packNpm(dest)]) {
+    const target = join(output,basename(file))
+    renameSync(file,target)
+    console.log(target)
+  }
 } finally {
   rmSync(stage, {recursive:true, force:true})
 }

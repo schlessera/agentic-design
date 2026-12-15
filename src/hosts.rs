@@ -198,7 +198,7 @@ impl Hosts {
         let marker = id();
         let mut child = Command::new("node")
             .arg("--experimental-strip-types")
-            .arg(crate::root().join("adapters/hosts/pi-rpc.ts"))
+            .arg(crate::worker("adapters/hosts/pi-rpc.ts"))
             .args(["workspace", key])
             .current_dir(&task.checkout)
             .env("DESIGN_HOME", &store.home)

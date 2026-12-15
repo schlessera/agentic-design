@@ -10,7 +10,7 @@ pub fn discover(input: &Value) -> Result<Value> {
     let root = Path::new(arg(input, "checkout")?).canonicalize()?;
     let out = Command::new("node")
         .arg("--experimental-strip-types")
-        .arg(crate::root().join("adapters/explorers/discover.ts"))
+        .arg(crate::worker("adapters/explorers/discover.ts"))
         .arg(&root)
         .output()?;
     ensure!(
@@ -101,7 +101,7 @@ pub fn create(store: &Store, input: &Value) -> Result<Value> {
     } else {
         let out = Command::new("node")
             .arg("--experimental-strip-types")
-            .arg(crate::root().join("starters/create.ts"))
+            .arg(crate::worker("starters/create.ts"))
             .arg(&dir)
             .arg(starter)
             .arg(serde_json::to_string(&options)?)

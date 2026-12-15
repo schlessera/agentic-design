@@ -115,6 +115,7 @@ function check() {
       execFileSync(process.execPath,['scripts/package-smoke.ts'],{env,stdio:'inherit'})
     } else {
       execFileSync(process.execPath,['scripts/package.ts',work],{env,stdio:'inherit'})
+      execFileSync(process.execPath,['scripts/npm-smoke.ts',work],{env,stdio:'inherit'})
     }
     const dir = rehearsal ? resolve('target/package') : work
     const release = readdirSync(dir).find(f=>f.endsWith('-linux-'+process.arch+'.tar.gz'))

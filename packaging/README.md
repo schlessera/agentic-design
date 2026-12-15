@@ -1,21 +1,44 @@
-# Agentic Design local release
+# Agentic Design installation
 
 Build and use each archive on a compatible OS, CPU architecture and system
 library version. Use the Linux build inside WSL2. Keep the installation,
 project, CLI and agent in the same Linux distribution, preferably on its
-Linux filesystem. macOS requires its own build.
+Linux filesystem. macOS requires its own build. Release targets are x64
+and arm64 on macOS and glibc Linux. For Windows use WSL2. Both installation
+methods need Node.js 22.18+ and Git. Rust is only needed to build from source.
+
+## Install from npm
+
+After publication, run these commands to install the CLI, install Playwright
+Chromium and print a private link to the project chooser.
+
+```sh
+npm install --global @schlessera/agentic-design
+design setup
+design studio
+```
+
+For occasional use, run `npx @schlessera/agentic-design setup` once and
+`npx @schlessera/agentic-design` to print the link. The launcher selects an
+exact-version native package through npm optional dependencies. If the
+binary is missing, reinstall with `--include=optional`. There is no
+postinstall download, compiler step or service startup during installation.
+Use `design --version` to see the release and `export APP="$(design runtime)"`
+to locate installed files. npm worker and adapter entry points use `.js`.
 
 ## Build from source
 
-Use Node.js 22.18 or newer, npm, stable Rust with Cargo, Git, a C compiler and
-tar. From the repository root run
+Use npm, stable Rust with Cargo and rust-docs, a C compiler and tar. From the
+repository root run
 
 ```sh
 npm ci
-node scripts/package.ts
+npm run package
+npm run package:npm:smoke
 ```
 
-The build produces a native release under `target/package/`. An optional
+The build produces a standalone `.tar.gz`, the shared npm CLI and the local
+platform's native npm package under `target/package/`. An optional
 directory argument changes the output location. The build extracts the
 archive and tests a fresh installation with an isolated home, including
 the CLI, service, web files, static starter, adapter, SDK and MCP. To repeat
@@ -26,7 +49,12 @@ Python 3.9+ available, run `DESIGN_PACKAGE_BROWSER=1 npm run package` for
 a clean-install browser run. It builds and inspects a static example,
 interacts with the installed canvas, restarts the service and verifies
 exports. Use `DESIGN_PACKAGE_BROWSER=1 npm run package:smoke` to repeat
-against the existing archive.
+against the existing archive. The npm smoke test serves the generated
+packages from a temporary loopback registry and checks global installation,
+`npx`, the missing-binary diagnostic and MCP. It checks the Rust binary
+against the archive byte for byte. Set `DESIGN_PACKAGE_BROWSER=1` for
+Chromium captures. For a custom directory pass `-- path/to/output` to both
+`npm run package` and `npm run package:npm:smoke`.
 
 ## Install from an archive
 
@@ -47,8 +75,10 @@ Playwright version. On Linux, provide the browser's system libraries too.
 ZIP import, session export and HTML prototypes require Python 3.9 or newer.
 
 ```sh
-node "$APP/node_modules/playwright/cli.js" install chromium
+design setup
 ```
+
+## Run and upgrade
 
 Use `design studio` to print a private link to the project chooser, or
 `design discover .` to inspect a checkout before authorizing a build.
@@ -80,16 +110,18 @@ managed capture binding cannot capture a live tile.
 
 Set the same private `DESIGN_HOME` directory for the CLI and host to isolate
 state. It defaults to `~/.local/share/agentic-design`. Stop listeners and run
-`design stop` before switching installations. A new release installs into a
-fresh directory. Removing an installation leaves the separate data directory
-in place.
+`design stop` before switching installations. An older or incompatible
+service stays running until you explicitly stop it. Install a new archive
+in a fresh directory or repeat the global npm installation. Run
+`design setup` again to match the new Playwright version. Removing an
+installation leaves the separate data directory in place.
 
 ## Agent tools
 
 Configure a local stdio MCP server with the absolute path to `design` as
 the command and `mcp` as its only argument. Only connect a trusted
 local agent, since it can read tasks and evidence in the selected profile.
-The listener instructions in `runtime/adapters/hosts/README.md` also work
+The listener instructions in `$APP/adapters/hosts/README.md` also work
 with `APP` and `PATH` set as above. The listener routes feedback to a coding
 session. MCP lets an agent operate on existing tasks.
 
@@ -104,7 +136,7 @@ confirm agent changes and authorize destination writes outside MCP.
 
 ## Headless SDK and full workspace
 
-The `runtime/sdk/` directory is a standalone ESM package with TypeScript
+The `$APP/sdk/` directory is a standalone ESM package with TypeScript
 declarations. Import `index.js` directly or serve that directory on your host
 as `/sdk/`. It requires no UI framework. Save this example as `feedback.mjs`
 beside the SDK directory. In trusted Node code, use a fresh paired session for
@@ -173,7 +205,7 @@ bash scripts/mac-check.sh
 
 The runner installs dependencies, tests recovery, cancellation and process
 cleanup with temporary and persistent offline host fixtures, and builds an
-unsigned archive. It checks a clean installation, browser interaction,
+unsigned archive and npm packages. It checks both installation paths, browser interaction,
 exports, concurrent startup, private file permissions and reconnection
 after a local interruption. Results stay in the printed
 `target/mac-check.*/` directory with `report.txt`, `check.log`, the native
@@ -211,7 +243,7 @@ npx playwright install chromium
 node scripts/wsl-check.cjs "$BRAIN_KIT" --trust
 ```
 
-The runner builds a clean installation, tests cancellation and recovery,
+The runner tests npm and archive installations, cancellation and recovery,
 and runs the scripted Brain Kit pilot. Windows Edge interacts with the six
 live previews, submits feedback on **1d** and closes. The runner stops the
 service and prints the command for phase two. Omitting both arguments

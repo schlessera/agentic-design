@@ -225,7 +225,7 @@ fn capture(store: &Store, task: &Task, input: &Value) -> Result<Value> {
     }
     let output = command
         .arg("--experimental-strip-types")
-        .arg(crate::root().join("scripts/reference.ts"))
+        .arg(crate::worker("scripts/reference.ts"))
         .current_dir(dir)
         .args(["input.json", "reference.png"])
         .output()?;

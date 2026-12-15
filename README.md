@@ -8,6 +8,19 @@ Use your coding agent to explore real UI alternatives, compare them on a local c
 
 The installer has been exercised on Linux x64 and WSL2, including a Windows Edge session that recovered after restarting the service. [Native macOS validation](packaging/README.md#native-macos-release-check) and [recovery after restarting the WSL2 distribution](packaging/README.md#native-wsl2-release-check) remain pending. The local workspace can run independently of a model provider. Generating new designs requires a coding agent.
 
+## Install a release
+
+The first public packages are pending. To try the current version, [start from source](#start-from-source) or [build a local archive](packaging/README.md#build-from-source).
+
+Once published, use Node.js 22.18+ and npm on macOS or glibc Linux, including WSL2. npm installs the prebuilt Rust CLI for your CPU. Run setup once to install Playwright Chromium, then open the private link printed by the second command.
+
+```sh
+npx @schlessera/agentic-design setup
+npx @schlessera/agentic-design
+```
+
+For regular use, install the `design` command with `npm install --global @schlessera/agentic-design`. Run `design setup` and `design studio`. Each [GitHub release](https://github.com/schlessera/agentic-design/releases) also offers a [standalone archive](packaging/README.md#install-from-an-archive) with the same binary.
+
 ## Start from source
 
 Use stable Rust with Cargo, a C compiler, Git, Node.js 22.18+ and npm. ZIP imports, project exports and private sessions also need Python 3.9+. Install any system libraries required by Playwright Chromium and the package manager used by your project.
@@ -109,9 +122,10 @@ cargo clippy --locked --all-targets -- -D warnings
 npm run typecheck
 npm test
 DESIGN_PACKAGE_BROWSER=1 npm run package
+DESIGN_PACKAGE_BROWSER=1 npm run package:npm:smoke
 ```
 
-Build the debug CLI before the Node tests. Pi tests use offline fixtures and skip if Pi is absent. T3 tests use a local MCP fixture. Set `DESIGN_EXPLORER_TESTS=1` for framework builds, `DESIGN_CONTAINER_TESTS=1` for the Docker image and `DESIGN_REACT_EMBED_TESTS=1` after packaging for the React host. Some integration tests need cached npm dependencies.
+Build the debug CLI before the Node tests. Pi tests use offline fixtures and skip if Pi is absent. T3 tests use a local MCP fixture. Set `DESIGN_EXPLORER_TESTS=1` for framework builds, `DESIGN_CONTAINER_TESTS=1` for the Docker image and `DESIGN_REACT_EMBED_TESTS=1` after packaging for the React host. Some integration tests need cached npm dependencies. See the [release guide](packaging/release.md) for cross-platform builds and publication.
 
 With Bun 1.4.4 and a trusted disposable [Brain Kit checkout at 211bacc](https://github.com/schlessera/brain-kit/tree/211bacc269cc864a5d32c57a52d5d903e2f08c66), run `npm run pilot:v1 -- "$BRAIN_KIT" --trust`. The exercise builds six live previews, combines references, locks **2b** and checks states. It uses scripted edits and real browser checks. Inspect the private report and captures under `.local-tools/native-v1-*`.
 

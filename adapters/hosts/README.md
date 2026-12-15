@@ -5,8 +5,10 @@ Use a trusted checkout. For development, build Agentic Design first. Set
 `PATH` for the coding agent and any listener. The listener also accepts
 `DESIGN_BIN` with the full path to the executable. Use the same `DESIGN_HOME`
 everywhere. The host, CLI and checkout run on the same machine. For an
-installed package, set `APP` to its runtime directory and put the directory
-containing `design` on `PATH`.
+installed package, put the directory containing `design` on `PATH` and run
+`export APP="$(design runtime)"`. The source and standalone archives use
+`.ts` entry points. For npm use `.js` as shown in the installed copy of
+`$APP/adapters/hosts/README.md`.
 
 Binding with `--trust` or `trusted: true` authorizes project execution.
 Sending a brief or feedback can start an agent turn using the host's model

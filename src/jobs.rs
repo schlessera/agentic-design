@@ -113,7 +113,7 @@ impl Jobs {
                 }
             }
             cmd.arg("--experimental-strip-types")
-                .arg(crate::root().join(script));
+                .arg(crate::worker(script));
             if script == "scripts/render.ts" {
                 let (settings, paths) = args.split_last().context("Missing render settings")?;
                 stdin = render_input(folder, settings.as_bytes())?.into();
@@ -530,7 +530,7 @@ impl Jobs {
         let settings = render_input(temp.path(), &serde_json::to_vec(&rendering)?)?;
         let out = Command::new("node")
             .arg("--experimental-strip-types")
-            .arg(crate::root().join("scripts/render.ts"))
+            .arg(crate::worker("scripts/render.ts"))
             .arg(&url)
             .arg(&file)
             .arg("-")

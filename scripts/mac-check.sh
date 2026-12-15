@@ -87,8 +87,9 @@ else
   echo "PENDING Docker jobs" >> "$out/report.txt"
 fi
 run_phase clean-install env DESIGN_PACKAGE_BROWSER=1 node scripts/package.ts "$out"
+run_phase npm-install env DESIGN_PACKAGE_BROWSER=1 node scripts/npm-smoke.ts "$out"
 phase=checksum
-(cd "$out" && shasum -a 256 ./*.tar.gz > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+(cd "$out" && shasum -a 256 ./*.tar.gz ./*.tgz > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 
 # The pilot and the test harness both resolve target/debug/design from
 # their working directory. Install the release there in a private directory.

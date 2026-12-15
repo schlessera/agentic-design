@@ -131,7 +131,7 @@ fn render(request: &Value) -> Result<Value> {
     }
     let data = run(command
         .arg("--experimental-strip-types")
-        .arg(crate::root().join("scripts/portable.ts"))
+        .arg(crate::worker("scripts/portable.ts"))
         .arg(file.path()))?;
     Ok(serde_json::from_slice(&data)?)
 }

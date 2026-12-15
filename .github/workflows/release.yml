@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish_version:
+        description: Leave blank to build and test only. Enter the exact version without v to publish from main.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.publish_version || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  DESIGN_PACKAGE_BROWSER: '1'
+  PUBLISH_VERSION: ${{ inputs.publish_version }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix: &platforms
+        include:
+          - {runner: ubuntu-22.04, target: linux-x64}
+          - {runner: ubuntu-22.04-arm, target: linux-arm64}
+          - {runner: macos-15, target: darwin-arm64}
+          - {runner: macos-15-intel, target: darwin-x64}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Check version and target
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          test "$(node -p 'process.platform + "-" + process.arch')" = "$TARGET"
+          if [[ -n "$PUBLISH_VERSION" ]]; then
+            test "$GITHUB_REPOSITORY" = schlessera/agentic-design
+            test "$GITHUB_REF" = refs/heads/main
+            test "$PUBLISH_VERSION" = "$(node -p "require('./package.json').version")"
+          fi
+          echo "TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)" >> "$GITHUB_ENV"
+      - name: Install build tools and Chromium
+        run: |
+          rustup toolchain install stable --profile minimal --component rust-docs,rustfmt,clippy
+          rustup default stable
+          npm ci
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
+      - name: Test release and recovery
+        run: |
+          cargo build --locked
+          cargo test --locked
+          if [[ "${{ matrix.target }}" = linux-x64 ]]; then
+            cargo fmt --check
+            cargo clippy --locked --all-targets -- -D warnings
+            npm run typecheck
+            npm test
+          else
+            npm run build
+            node --test --test-concurrency=2 tests/{service,recovery,version,hosts-attach,adapter-recovery,delivery,transport}.test.ts
+          fi
+      - name: Package native binary and test the standalone installation
+        run: |
+          npm run package
+          # Only one copy of the platform-independent CLI goes to npm.
+          if [[ "${{ matrix.target }}" != linux-x64 ]]; then
+            version=$(node -p "require('./package.json').version")
+            rm "target/package/schlessera-agentic-design-$version.tgz"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: target/package/*
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          merge-multiple: true
+          path: dist
+      - name: Install the same CLI on every target through an isolated npm registry
+        run: |
+          npm ci
+          if [[ "$RUNNER_OS" = Linux ]]; then
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
+          node scripts/npm-smoke.ts dist
+      - name: Assemble archives and checksums from the tested files
+        if: matrix.target == 'linux-x64'
+        run: |
+          version=$(node -p "require('./package.json').version")
+          git archive --prefix="agentic-design-$version/" --format=tar.gz "$GITHUB_SHA" > "dist/agentic-design-$version-source.tar.gz"
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS
+          sha256sum ./*.tgz > npm-SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.target == 'linux-x64'
+        with:
+          name: release
+          path: dist/*
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: inputs.publish_version != '' && github.ref == 'refs/heads/main' && github.repository == 'schlessera/agentic-design'
+    environment: release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Check tag and downloads before publishing
+        run: |
+          if git show-ref --verify --quiet "refs/tags/v$PUBLISH_VERSION"; then
+            test "$(git rev-parse "refs/tags/v$PUBLISH_VERSION^{commit}")" = "$GITHUB_SHA"
+          fi
+          cd dist
+          sha256sum --check SHA256SUMS
+          sha256sum --check npm-SHA256SUMS
+      - name: Publish binaries then CLI using npm trusted publishing
+        run: node scripts/publish-npm.ts
+      - name: Release the standalone archives from this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$PUBLISH_VERSION" = *-* ]]; then flags+=(--prerelease); fi
+          gh release create "v$PUBLISH_VERSION" --target "$GITHUB_SHA" --generate-notes "${flags[@]}" dist/*.tar.gz dist/SHA256SUMS

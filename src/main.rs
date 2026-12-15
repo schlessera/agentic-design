@@ -27,7 +27,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+const SERVICE_PROTOCOL: u64 = 1;
+
 const HELP: &str = r#"Agentic Design
+  design --version                 Print the installed release version
+  design runtime                   Print the runtime directory
+  design setup                     Install Chromium for previews and captures
   design studio                    Start a local workspace or reopen a project
   design discover CHECKOUT         Inspect framework, stories and package choices
   design new STARTER --trust [JSON]  Create a local project without Git
@@ -83,6 +88,22 @@ pub fn root() -> PathBuf {
         }
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+// Node refuses TypeScript entry points inside node_modules. The npm package
+// ships compiled JavaScript, while source and standalone installs use .ts.
+pub fn worker(script: &str) -> PathBuf {
+    let path = root().join(script);
+    if !Path::new(script).is_absolute()
+        && path.extension().is_some_and(|ext| ext == "ts")
+        && !path.exists()
+    {
+        let compiled = path.with_extension("js");
+        if compiled.is_file() {
+            return compiled;
+        }
+    }
+    path
 }
 
 #[derive(Deserialize)]
@@ -211,14 +232,28 @@ fn resume(service: &Endpoint, task_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn running(home: &Path) -> Option<Endpoint> {
+fn running(home: &Path) -> Option<(Endpoint, Value)> {
     let ep: Endpoint = serde_json::from_slice(&fs::read(home.join("service.json")).ok()?).ok()?;
-    ep.request("service.status", &json!({})).ok()?;
-    Some(ep)
+    let status = ep.request("service.status", &json!({})).ok()?;
+    Some((ep, status))
+}
+
+fn compatible_service(home: &Path) -> Result<Option<Endpoint>> {
+    let Some((ep, status)) = running(home) else {
+        return Ok(None);
+    };
+    let version = status["releaseVersion"].as_str().unwrap_or("unknown");
+    ensure!(
+        version == env!("CARGO_PKG_VERSION") && status["version"] == SERVICE_PROTOCOL,
+        "Running service version {version} (protocol {}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
+        status["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    Ok(Some(ep))
 }
 
 fn start(home: &Path) -> Result<Endpoint> {
-    if let Some(ep) = running(home) {
+    if let Some(ep) = compatible_service(home)? {
         return Ok(ep);
     }
     ensure!(
@@ -227,7 +262,7 @@ fn start(home: &Path) -> Result<Endpoint> {
     );
     let start = fs::File::create(home.join("startup.lock"))?;
     fs2::FileExt::lock_exclusive(&start)?;
-    if let Some(ep) = running(home) {
+    if let Some(ep) = compatible_service(home)? {
         return Ok(ep);
     }
     let log = fs::OpenOptions::new()
@@ -245,7 +280,7 @@ fn start(home: &Path) -> Result<Endpoint> {
         .spawn()?;
     let since = Instant::now();
     loop {
-        if let Some(ep) = running(home) {
+        if let Some(ep) = compatible_service(home)? {
             return Ok(ep);
         }
         ensure!(
@@ -278,9 +313,33 @@ fn confirmed(action: &str) -> Result<bool> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("--help");
-    if matches!(command, "--help" | "-h" | "help") {
-        println!("{HELP}");
-        return Ok(());
+    match command {
+        "--help" | "-h" | "help" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        "--version" | "-V" => {
+            println!("design {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "runtime" => {
+            println!("{}", root().display());
+            return Ok(());
+        }
+        "setup" => {
+            ensure!(args.len() == 1, "Usage: design setup");
+            let installer = root().join("node_modules/playwright/cli.js");
+            ensure!(
+                installer.is_file(),
+                "Missing Playwright in the design runtime"
+            );
+            let error = Command::new("node")
+                .arg(installer)
+                .args(["install", "chromium"])
+                .exec();
+            return Err(error).context("Start the Playwright installer with Node.js");
+        }
+        _ => {}
     }
     let home = if let Some(h) = env::var_os("DESIGN_HOME") {
         PathBuf::from(h)
@@ -310,8 +369,7 @@ fn main() -> Result<()> {
                 .block_on(server::serve(&home, port))?;
         }
         "stop" => {
-            if let Some(s) = running(&home) {
-                let info = s.request("service.status", &json!({}))?;
+            if let Some((_, info)) = running(&home) {
                 let pid = info["pid"].as_i64().context("Missing service pid")? as i32;
                 ensure!(pid > 1, "Invalid service PID");
                 unsafe {
@@ -340,7 +398,7 @@ fn main() -> Result<()> {
         "mcp" => {
             return Err(Command::new("node")
                 .arg("--experimental-strip-types")
-                .arg(root().join("scripts/mcp.ts"))
+                .arg(worker("scripts/mcp.ts"))
                 .env("DESIGN_BIN", env::current_exe()?)
                 .env("DESIGN_HOME", &home)
                 .exec()
@@ -498,7 +556,7 @@ fn main() -> Result<()> {
             } else {
                 let status = Command::new("node")
                     .arg("--experimental-strip-types")
-                    .arg(root().join("scripts/browser.ts"))
+                    .arg(worker("scripts/browser.ts"))
                     .arg(url)
                     .status()?;
                 ensure!(status.success(), "Browser exited with {status}");

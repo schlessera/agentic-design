@@ -15,6 +15,7 @@
     "pilot:pi": "node adapters/hosts/pi-turn.test.ts",
     "package": "node scripts/package.ts",
     "package:smoke": "node scripts/package-smoke.ts",
+    "package:npm:smoke": "node scripts/npm-smoke.ts",
     "pilot:v1": "node scripts/brain-kit-v1.ts"
   },
   "dependencies": {

@@ -127,7 +127,11 @@ impl Service {
                     return self.call("task.bind", &options, token);
                 }
                 "service.status" if private => {
-                    return Ok(json!({"version":1,"pid":std::process::id()}));
+                    return Ok(json!({
+                        "version":crate::SERVICE_PROTOCOL,
+                        "releaseVersion":env!("CARGO_PKG_VERSION"),
+                        "pid":std::process::id()
+                    }));
                 }
                 "service.backup" if private => {
                     let dest = PathBuf::from(arg(input, "path")?);
