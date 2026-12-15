@@ -1,7 +1,9 @@
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { request } from 'node:http'
+import { request, type IncomingMessage } from 'node:http'
+import { request as requestTLS } from 'node:https'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
 import type { Profile } from './network-auth.ts'
 
@@ -12,7 +14,7 @@ export class HttpError extends Error {
   constructor(status:number, message:string) { super(message); this.status = status }
 }
 
-export async function json(stream:AsyncIterable<Uint8Array>, max = limit) {
+export async function readBody(stream:AsyncIterable<Uint8Array>, max:number) {
   const buffers:Uint8Array[] = []
   let length = 0
   for await (const chunk of stream) {
@@ -20,16 +22,50 @@ export async function json(stream:AsyncIterable<Uint8Array>, max = limit) {
     if (length > max) throw new HttpError(413, 'Request or response too large')
     buffers.push(chunk)
   }
-  try { return JSON.parse(Buffer.concat(buffers).toString()) }
+  return Buffer.concat(buffers,length)
+}
+
+export async function json(stream:AsyncIterable<Uint8Array>, max = limit) {
+  const bytes = await readBody(stream,max)
+  try { return JSON.parse(bytes.toString()) }
   catch { throw new HttpError(400, 'Expected JSON') }
 }
 
 type Server = Pick<Profile,'origin'> & Partial<Pick<Profile,'token'>>
-export async function post(server:Server, path:string, input:unknown, timeout = 720_000) {
+
+// fetch has a separate five-minute response-header deadline. A container
+// build can take ten minutes before the first byte of its result is ready.
+async function postBuild(url:URL,headers:Record<string,string>,body:Buffer,signal:AbortSignal) {
+  signal.throwIfAborted()
+  const send = url.protocol === 'https:' ? requestTLS : request
+  const incoming = await new Promise<IncomingMessage>((resolve,reject) => {
+    send(url,{method:'POST',headers,agent:false,signal},resolve)
+      .once('error',error => reject(signal.aborted ? signal.reason : error))
+      .end(body)
+  })
+  const status = incoming.statusCode ?? 502
+  if (status >= 300 && status < 400) {
+    incoming.destroy()
+    throw new HttpError(status,'Preview server redirect refused')
+  }
+  const responseHeaders = new Headers()
+  for (let i=0;i<incoming.rawHeaders.length;i+=2)
+    responseHeaders.append(incoming.rawHeaders[i],incoming.rawHeaders[i+1])
+  const empty = status === 204 || status === 205
+  if (empty) incoming.resume()
+  return new Response(empty ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>,{status,headers:responseHeaders})
+}
+
+export async function post(server:Server, path:string, input:unknown, timeout = 720_000, signal?:AbortSignal) {
   // A paired origin is exact. Never follow a redirect with credentials or a pairing code.
-  const response = await fetch(server.origin + path, {method:'POST', redirect:'error',
-    headers:{'content-type':'application/json', ...(server.token ? {authorization:'Bearer ' + server.token} : {})},
-    body:JSON.stringify(input), signal:AbortSignal.timeout(timeout)})
+  const binary = path === '/network/build' && Buffer.isBuffer(input)
+  const headers = {'content-type':binary ? 'application/octet-stream' : 'application/json',
+    ...(server.token ? {authorization:'Bearer ' + server.token} : {})}
+  const deadline = AbortSignal.timeout(timeout)
+  const active = signal ? AbortSignal.any([signal,deadline]) : deadline
+  const response = binary
+    ? await postBuild(new URL(server.origin + path),headers,input,active)
+    : await fetch(server.origin + path, {method:'POST',redirect:'error',headers,body:JSON.stringify(input),signal:active})
   if (!response.ok) {
     const body = await json(response.body!).catch(() => ({}))
     throw new HttpError(response.status, typeof body.error === 'string' ? body.error : 'Server returned ' + response.status)

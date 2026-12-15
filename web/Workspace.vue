@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowUp, Check, CheckCheck, ChevronDown, CircleAlert, CornerDownRight, Image as ImageIcon, ImageOff,
   Info, LoaderCircle, MessageSquare, RefreshCw, ScanLine, Sparkles, X, Plus, LockKeyhole,
-  Download, FileDiff, LayoutGrid, PanelsTopLeft, Link2, LockKeyholeOpen, Images, Unplug,
+  Download, FileDiff, LayoutGrid, PanelsTopLeft, Link2, LockKeyholeOpen, Images, Unplug, Server, FolderGit2,
 } from '@lucide/vue'
 import type { AgentCandidate, Artifact, ComparisonSettings, DesignClient, ExportInput, Feedback, Material, Observation, ObservationContext, Reference, Revision, Task } from '../sdk/client'
 import Comparison from './Comparison.vue'
@@ -13,10 +13,12 @@ import FeatureTasks from './FeatureTasks.vue'
 import PatchReview from './PatchReview.vue'
 import StatePanel from './StatePanel.vue'
 import { activeRevisions, groups, settings, stepUrl, type Tile } from './board'
-import { current, evidenceLabels, hostNames, message } from './labels'
+import { builtOn, current, evidenceLabels, hostNames, message } from './labels'
 
 const props = defineProps<{ task: Task; client: DesignClient; server?: boolean; interrupted?: boolean }>()
 const offline = computed(() => props.task.worker?.online === false)
+const checkoutMachine = computed(() => props.task.worker?.name ?? (props.server ? 'Studio server' : 'This machine'))
+const hasRemoteBuilds = computed(() => props.task.previewBuild || props.task.revisions.some(r => r.buildServer))
 const panelOpen = defineModel<boolean>('panelOpen', { required: true })
 const emit = defineEmits<{ refresh: []; open: [id: string, url?: string] }>()
 const board = ref<InstanceType<typeof Comparison>>()
@@ -531,6 +533,11 @@ function edit() {
         </div>
         </template>
       </nav>
+      <div v-if="task.previewBuildError" class="part-locks warning" role="alert">{{ task.previewBuildError }}</div>
+      <div v-else-if="task.previewBuild" class="build-locations">
+        <span :title="task.previewBuild.server"><Server />Preview builds · {{ task.previewBuild.server }}</span>
+        <span :title="checkoutMachine"><FolderGit2 />Checkout, agent &amp; patch · {{ checkoutMachine }}</span>
+      </div>
       <Adaptation v-if="!task.worker" :task="task" :client="client" :server="server" @open="(id, url) => emit('open', id, url)" />
       <div v-if="!task.worker && task.reconciliation?.status" class="part-locks">
         {{ task.reconciliation.supersededBy ? 'A related task owns the accepted patch.' : 'Combined design · ' + task.reconciliation.status }}
@@ -614,7 +621,14 @@ function edit() {
           </template>
           <template v-else-if="!task.standalone"><dt>Feature</dt><dd><button class="unlock" @click="related?.open()">Related design tasks</button></dd></template>
           <template v-if="task.framework || task.explorer"><dt>Stack</dt><dd>{{ [task.framework,task.explorer].filter(Boolean).join(' · ') }}</dd></template>
-          <template v-if="task.execution"><dt>Execution</dt><dd>{{ task.execution }}</dd></template>
+          <template v-if="hasRemoteBuilds">
+            <dt>New previews</dt>
+            <dd v-if="task.previewBuildError">Blocked</dd>
+            <dd v-else-if="task.previewBuild">{{ task.previewBuild.server }} · {{ task.previewBuild.profile }} · Docker</dd>
+            <dd v-else>{{ checkoutMachine }} · server builds off</dd>
+            <dt>Agent &amp; patch</dt><dd>{{ checkoutMachine }}</dd>
+          </template>
+          <template v-if="task.execution"><dt>{{ task.previewBuild ? 'Verification' : 'Execution' }}</dt><dd>{{ task.execution }}</dd></template>
           <template v-if="locked"><dt>Direction</dt><dd>{{ locked.label }}
             <button class="unlock" :disabled="saving || offline" @click="unlock()"><LockKeyholeOpen /> Unlock</button></dd></template>
           <dt>Session</dt><dd>{{ task.sessionId }}</dd>
@@ -912,6 +926,7 @@ function edit() {
         <button class="icon" aria-label="Close revision" @click="historyDialog?.close()"><X /></button>
       </header>
       <p>{{ earlier?.note }}</p>
+      <p v-if="builtOn(task, earlier)">Built on {{ builtOn(task, earlier) }}</p>
       <label>Earlier view<select v-model="earlierView"><option value="component">Component</option><option value="screen">Screen</option></select></label>
       <iframe v-if="earlierUrl" :src="earlierUrl" :width="settings(task).width" :height="settings(task).height"
         title="Earlier live preview" sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer" />

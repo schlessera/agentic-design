@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { Check, CircleAlert, Download, FileDiff, GitBranch, LoaderCircle, RefreshCw, ShieldCheck, Undo2 } from '@lucide/vue'
 import type { DesignClient, Patch, Revision, Task } from '../sdk/client'
-import { message } from './labels'
+import { builtOn, message } from './labels'
 
 const props = defineProps<{ task: Task; revision: Revision; client: DesignClient; server?: boolean }>()
 const emit = defineEmits<{ states: []; refresh: [] }>()
@@ -15,6 +15,7 @@ const action = ref<'apply' | 'undo'>('apply')
 const ownership = ref<Record<string, string>>({})
 const key = 'design.patch.' + props.task.id + '.' + props.revision.id
 const machine = computed(() => props.task.worker?.name ?? (props.server ? 'Server' : ''))
+const builder = computed(() => builtOn(props.task, props.revision))
 const localApproval = computed(() => props.task.worker && !props.task.worker.allowApply)
 const offline = computed(() => props.task.worker?.online === false)
 const outstanding = computed(() => (props.task.cases ?? []).filter(c => c.required !== false && c.status !== 'ready'))
@@ -112,6 +113,7 @@ watch(offline, paused => {
         <GitBranch /> {{ machine ? machine + ' · ' : '' }}{{ patch?.destination || task.checkout }}
         <span v-if="patch?.branch">· {{ patch.branch }} · {{ patch.head?.slice(0, 8) }}</span>
       </p>
+      <p v-if="builder" class="base-note">Preview built on {{ builder }}. Patch verification and delivery run on {{ machine || 'the checkout machine' }}.</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
       <p v-if="patch?.supersededBy" class="attention">Replaced by combined patch {{ patch.supersededBy }}</p>
       <p v-if="patch?.verificationScope === 'destination'" :class="patch.destinationVerified ? 'reviewed' : 'attention'">

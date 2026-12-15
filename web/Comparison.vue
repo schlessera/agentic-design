@@ -10,6 +10,7 @@ import type { ComparisonSettings, ObservationContext, Revision, Story, Task, The
 import { connectPreview } from '../sdk/explorer'
 import type { PreviewAction, Selection } from '../sdk/explorer'
 import { exploration, layout, settings, stateTiles, type Tile } from './board'
+import { builtOn } from './labels'
 import SelectionStatus from './Selection.vue'
 import Foundations from './Foundations.vue'
 
@@ -110,7 +111,8 @@ const displayed = computed(() => tiles.value.map(tile => {
     tile.key === (props.stateMode ? props.caseId : props.reference) ||
     (props.stateMode ? Math.abs(tile.row - row.value) <= 1 : tiles.value.length <= 18 || tile.row === row.value))
   return {
-    tile, live, x: Math.round(x + tile.left * zoom), y: Math.round(y + tile.top * zoom),
+    tile, live, builder: builtOn(props.task, tile.revision),
+    x: Math.round(x + tile.left * zoom), y: Math.round(y + tile.top * zoom),
     w: tile.width * zoom, h: tile.height * zoom,
   }
 }))
@@ -472,7 +474,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
       <svg v-if="paths.length" class="lineage" aria-hidden="true">
         <path v-for="(d,i) in paths" :key="i" :d="d" />
       </svg>
-      <article v-for="{tile,live,x,y,w,h} in displayed" :key="tile.key" class="tile" :aria-label="tile.label"
+      <article v-for="{tile,live,builder,x,y,w,h} in displayed" :key="tile.key" class="tile" :aria-label="tile.label"
         :class="{
           selected: (stateMode ? caseId : reference) === tile.key,
           locked: !stateMode && task.lockedId === tile.key,
@@ -530,7 +532,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
             <small>{{ task.events.length ? 'The preview will appear here after visual review.' : 'Send a brief to start exploring.' }}</small>
           </div>
         </div>
-        <footer v-if="tile.detail || warnings.has(tile.key) || tile.state || inspecting || tile.title" class="tile-caption">
+        <footer v-if="builder || tile.detail || warnings.has(tile.key) || tile.state || inspecting || tile.title" class="tile-caption">
           <strong v-if="tile.title" class="compact-title" :title="tile.title">{{ tile.title }}</strong>
           <span v-if="inspecting && !ready.has(tile.key)" class="warning">Selection unavailable</span>
           <span v-else-if="warnings.has(tile.key)" class="warning" :title="warnings.get(tile.key)">{{ warnings.get(tile.key) }}</span>
@@ -538,6 +540,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
             {{ tile.state.status === 'ready' ? 'Reviewed' : tile.state.status === 'pending' ? 'Awaiting review' : tile.state.status }} · {{ tile.detail }}
           </span>
           <span v-else :title="tile.detail">{{ tile.detail }}</span>
+          <span v-if="builder" :title="builder">Built on {{ builder }}</span>
         </footer>
       </article>
     </div>

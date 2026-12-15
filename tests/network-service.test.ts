@@ -74,6 +74,17 @@ test('server service previews, enables, updates and removes only the managed uni
   assert.match(run('server','status'),/not installed/)
 })
 
+test('only the server unit inherits the explicit local Docker socket', linux, t => {
+  const {env,run} = fixture(t)
+  Object.assign(env,{DOCKER_HOST:'unix:///run/user/1000/docker.sock'})
+  assert.match(run('server','install'), /Environment="DOCKER_HOST=unix:\/\/\/run\/user\/1000\/docker.sock"/)
+  assert.doesNotMatch(run('worker','install','projects'), /DOCKER_HOST/)
+  for (const host of ['tcp://example.org','ssh://example.org','unix://host/socket','unix:///a\nb']) {
+    Object.assign(env,{DOCKER_HOST:host})
+    assert.throws(()=>run('server','install'),/local Unix socket/)
+  }
+})
+
 test('worker user service follows one named profile with the stable launcher and literal paths', linux, t => {
   const {worker,env,run} = fixture(t)
   env.DESIGN_LAUNCHER = join(env.HOME, 'release %h $name', 'design')

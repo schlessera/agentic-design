@@ -42,6 +42,9 @@ function unit(role:Role, args:string[]) {
   const binary = absolute(env.DESIGN_LAUNCHER || env.DESIGN_BIN, 'DESIGN_BIN')
   const home = absolute(env.DESIGN_HOME, 'DESIGN_HOME')
   const root = env.DESIGN_LAUNCHER_ROOT || env.DESIGN_ROOT
+  const docker = role === 'server' && env.DOCKER_HOST
+  if (docker && !/^unix:\/\/\/[^/?#\p{Cc}][^?#\p{Cc}]*$/u.test(docker))
+    throw new Error('Use a local Unix socket for DOCKER_HOST when installing the server')
   const paths = new Set([dirname(process.execPath), ...(env.PATH ?? '').split(':').filter(isAbsolute)])
   return managed(role, [
     '[Unit]',
@@ -51,6 +54,7 @@ function unit(role:Role, args:string[]) {
     'Type=exec',
     'UMask=0077',
     'Environment=' + quote('DESIGN_HOME=' + home),
+    ...(docker ? ['Environment=' + quote('DOCKER_HOST=' + docker)] : []),
     ...(root ? ['Environment=' + quote('DESIGN_ROOT=' + absolute(root, 'DESIGN_ROOT'))] : []),
     'Environment=' + quote('PATH=' + [...paths].join(':')),
     'ExecStart=:' + [binary,role,...args].map(quote).join(' '),
