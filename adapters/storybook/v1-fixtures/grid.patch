@@ -1,0 +1,56 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -40,4 +40,5 @@
+   const modelName = useId();
+   const effortName = useId();
++  const resetNote = useId();
+   const handoffDescription = useId();
+   const panel = useRef<HTMLDivElement>(null);
+@@ -154,8 +155,28 @@
+       {p.effortLevels?.length ? (
+         <>
+-          <fieldset style={{ ...group, borderTop: `1px solid ${color.edge}`, marginTop: 8 }}>
+-            <legend style={heading}>Effort · next message</legend>
++          <fieldset
++            aria-describedby={resetNote}
++            style={{
++              ...group,
++              marginTop: 8,
++              display: "grid",
++              gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
++              gap: 6,
++            }}
++          >
++            <legend style={heading}>Effort · next message only</legend>
+             {[null, ...p.effortLevels].map((level) => (
+-              <label key={level ?? "default"} style={row}>
++              <label
++                key={level ?? "default"}
++                style={{
++                  ...row,
++                  overflowWrap: "anywhere",
++                  gridColumn: level === null ? "1 / -1" : undefined,
++                  borderRadius: 8,
++                  border: `1px solid ${currentEffort === level ? accent.amber.ink : color.edge}`,
++                  background: currentEffort === level ? token("surface-tint-amber") : undefined,
++                  fontWeight: currentEffort === level ? 600 : 400,
++                }}
++              >
+                 <input
+                   data-effort=""
+@@ -193,11 +214,12 @@
+           </fieldset>
+           <p
++            id={resetNote}
+             style={{
+-              margin: "10px 8px 4px",
++              margin: "6px 8px 4px",
+               font: `400 11px/1.55 ${font.body}`,
+               color: color.inkDim,
+             }}
+           >
+-            After sending, effort returns to the default.
++            Resets to default when the message is accepted.
+           </p>
+         </>

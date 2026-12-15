@@ -1,0 +1,563 @@
+use crate::{
+    jobs::Jobs,
+    model::{Task, arg, id},
+    store::Store,
+};
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Path as Route, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tower::ServiceExt;
+use tower_http::services::ServeDir;
+
+pub struct Service {
+    pub(crate) store: Arc<Store>,
+    pub(crate) jobs: Jobs,
+    hosts: crate::hosts::Hosts,
+    host: String,
+    secret: String,
+    codes: Mutex<HashMap<String, (String, Instant)>>,
+    sessions: Mutex<HashMap<String, String>>,
+    embeds: Mutex<HashMap<String, (String, Instant)>>,
+}
+
+impl Service {
+    fn pair_url(&self, task: &str) -> String {
+        let code = id();
+        let mut codes = self.codes.lock().unwrap();
+        codes.retain(|_, (_, time)| time.elapsed() < Duration::from_secs(300));
+        codes.insert(code.clone(), (task.into(), Instant::now()));
+        format!("http://{}/?task={task}#pair={code}", self.host)
+    }
+
+    fn start_project(self: &Arc<Self>, task: Task, private: bool) -> Result<Value> {
+        let mut view = self.store.view(&task, private)?;
+        view["url"] = json!(self.pair_url(&task.id));
+        if task.baseline {
+            let service = self.clone();
+            std::thread::spawn(move || {
+                if let Err(e) =
+                    service
+                        .jobs
+                        .build(&service.store, &task.id, &task.revisions[0].id, None)
+                {
+                    eprintln!("Baseline failed: {e:#}");
+                }
+            });
+        }
+        Ok(view)
+    }
+
+    fn call(self: &Arc<Self>, op: &str, input: &Value, token: &str) -> Result<Value> {
+        if op == "workspace.pair" {
+            let (task, when) = self
+                .codes
+                .lock()
+                .unwrap()
+                .remove(arg(input, "code")?)
+                .context("Open a new workspace link from the CLI")?;
+            ensure!(
+                when.elapsed() < Duration::from_secs(300),
+                "Pairing link expired. Request a new link."
+            );
+            let token = id();
+            self.sessions.lock().unwrap().insert(token.clone(), task);
+            return Ok(json!({"token":token}));
+        }
+        let private = token == self.secret;
+        let scope = if private {
+            None
+        } else {
+            Some(
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .get(token)
+                    .context("Reconnect using design url TASK_ID")?
+                    .clone(),
+            )
+        };
+        let store = &self.store;
+        let manager = scope.as_deref() == Some("*");
+        let scope = scope.filter(|_| !manager);
+        if op == "studio.url" && private {
+            return Ok(json!({"url":self.pair_url("*").replace("?task=*","?studio=1")}));
+        }
+        if op == "workspace.info" {
+            return Ok(json!({"manager":manager,"version":1}));
+        }
+        if op == "task.list" {
+            let ids = if let Some(id) = scope {
+                vec![id]
+            } else {
+                store.ids()?
+            };
+            let tasks = ids
+                .iter()
+                .map(|id| store.get(id).and_then(|t| store.view(&t, private)))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(json!(tasks));
+        }
+        if private || manager {
+            match op {
+                "session.import" | "archive.import" => {
+                    let task = crate::portable::import(store, op, input)?;
+                    let mut view = store.view(&task, private)?;
+                    view["url"] = json!(self.pair_url(&task.id));
+                    return Ok(view);
+                }
+                "project.defaults" => return crate::project::defaults(store),
+                "project.discover" => return crate::project::discover(input),
+                "project.create" => {
+                    let options = crate::project::create(store, input)?;
+                    return self.call("task.bind", &options, token);
+                }
+                "service.status" if private => {
+                    return Ok(json!({"version":1,"pid":std::process::id()}));
+                }
+                "service.backup" if private => {
+                    let dest = PathBuf::from(arg(input, "path")?);
+                    ensure!(dest.is_absolute(), "Use an absolute backup path");
+                    store.backup(&dest)?;
+                    return Ok(json!({"path":dest}));
+                }
+                "task.bind" => {
+                    let task = store.bind(input)?;
+                    return self.start_project(task, private);
+                }
+                _ => {}
+            }
+        }
+        let tid = arg(input, "taskId")?;
+        ensure!(
+            scope.as_deref().is_none_or(|s| s == tid),
+            "Workspace is paired with another task"
+        );
+        match op {
+            "task.candidates" => return store.candidates(tid),
+            "task.resume" => {
+                let task = store.resume(tid, arg(input, "candidateId")?)?;
+                return store.view(&task, private);
+            }
+            "host.offer" if private => return store.offer(tid, arg(input, "targetTaskId")?),
+            "host.connect" | "host.disconnect" | "host.next" | "host.received" if private => {
+                return store.inbox(tid, op, input);
+            }
+            _ => {}
+        }
+        let task = store.get(tid)?;
+        let claim = input["claimId"].as_str();
+        // The dedicated terminal confirmation follows the paired reviewer's
+        // decision path. Keep application, setup and pairing out of this list.
+        let (op, private) = if op == "reviewer.confirm" {
+            let action = arg(input, "action")?;
+            ensure!(
+                private && input["confirm"] == true && crate::reviewer_action(action),
+                "Use design confirm to review the selected action"
+            );
+            (action, false)
+        } else {
+            (op, private)
+        };
+        if task.options["archive"].is_object() {
+            ensure!(
+                matches!(
+                    op,
+                    "task.get"
+                        | "workspace.url"
+                        | "workspace.embed"
+                        | "artifact.export"
+                        | "evidence.read"
+                        | "observation.record"
+                        | "comparison.set"
+                        | "session.export"
+                ),
+                "Imported archives are for inspection and export only"
+            );
+        }
+        if matches!(op, "direction.lock" | "direction.confirm" | "review.record") {
+            crate::refresh::ensure_current(store, &task)?;
+        }
+        match op {
+            "project.adapt" => self.start_project(
+                crate::project::adapt(store, &task, input, private)?,
+                private,
+            ),
+            "project.counterpart" => {
+                let key = crate::project::counterpart(&task)?;
+                let other = store.get(key)?;
+                ensure!(
+                    crate::project::counterpart(&other)? == tid,
+                    "The linked project changed"
+                );
+                Ok(json!({"id":key,"url":self.pair_url(key)}))
+            }
+            "host.attach" | "host.launchPi" | "host.stopPi" | "host.status" => {
+                self.hosts.call(store, &task, op, input, private)
+            }
+            "task.refresh" | "task.changes" => {
+                crate::refresh::call(store, &self.jobs, &task, op, input, private)
+            }
+            "comparison.set" | "direction.lock" | "direction.unlock" | "direction.confirm"
+            | "state.inventory" | "state.review" => {
+                if op == "direction.confirm" {
+                    ensure!(
+                        private && input["confirm"] == true,
+                        "Confirm a direction using design lock"
+                    );
+                }
+                if op == "state.review" {
+                    self.evidence(&task, input, private)?;
+                }
+                let review = !private || op == "direction.confirm";
+                let change = |t: &mut Task| {
+                    t.workflow(op, input, review)?;
+                    Ok(t.clone())
+                };
+                let updated = if review || op == "comparison.set" {
+                    store.update(tid, change)?
+                } else {
+                    store.claimed(tid, claim, None, change)?
+                };
+                store.view(&updated, private)
+            }
+            "feature.inspect"
+            | "feature.borrow"
+            | "reconciliation.propose"
+            | "reconciliation.inspect"
+            | "reconciliation.review"
+            | "reconciliation.accept" => crate::reconcile::call(store, &task, op, input, private),
+            "reference.add" | "reference.list" | "reference.read" | "reference.use"
+            | "reference.save" | "reference.library" | "reference.import" => {
+                crate::references::call(store, &task, op, input, private)
+            }
+            "policy.get"
+            | "policy.inspect"
+            | "policy.reserveSpend"
+            | "policy.settleSpend"
+            | "policy.reportSpend"
+            | "integration.status"
+            | "integration.preview"
+            | "integration.apply"
+            | "integration.authorizeApply" => crate::policy::call(store, &task, op, input, private),
+            "artifact.export" | "session.export" => {
+                crate::portable::call(store, &task, op, input, private)
+            }
+            "delivery.record" if private => crate::delivery::call(store, &task, op, input, private),
+            "patch.prepare"
+            | "patch.verify"
+            | "patch.inspect"
+            | "patch.apply"
+            | "patch.undo"
+            | "patch.authorizeApply"
+            | "patch.authorizeUndo" => {
+                if op == "patch.apply" && private && input["patchId"].is_null() {
+                    bail!("Unknown operation for an agent. Confirm writes with design apply");
+                }
+                if matches!(op, "patch.verify" | "patch.apply" | "patch.authorizeApply")
+                    && let Some(key) = &task.locked_id
+                {
+                    crate::policy::check_delivery(store, &task, key)?;
+                }
+                let report = crate::delivery::call(store, &task, op, input, private)?;
+                if op != "patch.prepare" {
+                    crate::project::delivered(store, &task, &report, op == "patch.verify")?;
+                }
+                Ok(report)
+            }
+            "state.capture" | "preview.capture" | "preview.foundations" if private => {
+                let candidate = crate::reconcile::proposal_task(
+                    &task,
+                    input["revisionId"].as_str().unwrap_or(""),
+                )?;
+                self.jobs
+                    .capture(store, &candidate, input, op == "preview.foundations")
+            }
+            "task.get" => {
+                crate::refresh::watch(self.clone(), &task);
+                store.view(&task, private)
+            }
+
+            "feedback.submit" => store.update(tid, |t| t.submit(input)),
+            "feedback.reply" if private => store.claimed(tid, claim, None, |t| t.reply(input)),
+            "observation.record" => store.observe(&task, input),
+            "decision.set" => {
+                let t = store.update(tid, |t| {
+                    t.decide(arg(input, "decision")?, !private)?;
+                    Ok(t.clone())
+                })?;
+                store.view(&t, private)
+            }
+            "evidence.read" => self.evidence(&task, input, private),
+            _ if !private => bail!("This operation is unavailable in the workspace"),
+            "comparison.read" => crate::workflow::comparison(store, &task, input),
+            "workspace.embed" => {
+                let origin = arg(input, "origin")?;
+                let host = url::Url::parse(origin)?;
+                ensure!(
+                    matches!(host.scheme(), "http" | "https")
+                        && host.origin().ascii_serialization() == origin
+                        && !origin.contains('*')
+                        && origin != format!("http://{}", self.host)
+                        && !host.host_str().unwrap_or("").ends_with(".localhost"),
+                    "Choose a distinct, exact HTTP or HTTPS host origin"
+                );
+                let mut url = url::Url::parse(&self.pair_url(tid))?;
+                url.query_pairs_mut()
+                    .append_pair("embed", origin)
+                    .append_pair("frame", &id());
+                let mut embeds = self.embeds.lock().unwrap();
+                embeds.retain(|_, (_, when)| when.elapsed() < Duration::from_secs(86400));
+                embeds.insert(url.query().unwrap().into(), (origin.into(), Instant::now()));
+                Ok(json!({"url":url.as_str()}))
+            }
+            "workspace.url" => Ok(json!({"url":self.pair_url(tid)})),
+            "round.reserve" => store.reserve_round(tid, arg(input, "eventId")?, claim, input),
+            "preview.build" => {
+                let rid = arg(input, "revisionId")?;
+                if input["requireScreen"] == true {
+                    store.claimed(tid, claim, Some(rid), |t| {
+                        let r = t.edit(rid)?;
+                        ensure!(r.editable(), "Revision is already built");
+                        if !r.views.iter().any(|v| v == "screen") {
+                            r.views.push("screen".into())
+                        }
+                        Ok(())
+                    })?;
+                }
+                self.jobs.build(store, tid, rid, claim)
+            }
+            "job.cancel" => self
+                .jobs
+                .cancel(store, tid, arg(input, "revisionId")?, claim),
+            "review.record" => {
+                if let Some(key) = input["screenObservationId"].as_str() {
+                    self.evidence(
+                        &task,
+                        &json!({"revisionId":input["revisionId"],"observationId":key}),
+                        true,
+                    )?;
+                }
+                self.evidence(&task, input, true)?;
+                store.claimed(tid, claim, Some(arg(input, "revisionId")?), |t| {
+                    ensure!(t.refresh["status"] != "building", "Refresh is in progress");
+                    store.record_review(t, input, claim)
+                })
+            }
+            _ => bail!("Unknown operation {op}"),
+        }
+    }
+
+    fn evidence(&self, t: &Task, input: &Value, private: bool) -> Result<Value> {
+        let r = t.revision(arg(input, "revisionId")?)?;
+        ensure!(private || r.visible(), "Awaiting review");
+        let oid = arg(input, "observationId")?;
+        let o = r
+            .observations
+            .iter()
+            .find(|o| o.id == oid)
+            .context("Unknown observation")?;
+        ensure!(
+            private || Some(&o.attempt) == r.attempt.as_ref(),
+            "Unreviewed attempt"
+        );
+        let image = self.store.image(t, o)?;
+        Ok(if private {
+            json!({"imagePath":image,"kind":o.kind})
+        } else {
+            json!({"png":STANDARD.encode(fs::read(image)?)})
+        })
+    }
+}
+
+fn control(s: &Service, headers: &HeaderMap) -> bool {
+    headers
+        .get(header::HOST)
+        .is_some_and(|h| h == s.host.as_str())
+        && headers
+            .get(header::ORIGIN)
+            .is_none_or(|h| h == format!("http://{}", s.host).as_str())
+}
+
+async fn call(
+    State(s): State<Arc<Service>>,
+    Route(op): Route<String>,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> Response {
+    if !control(&s, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
+    match tokio::task::spawn_blocking(move || s.call(&op, &input, &token)).await {
+        Ok(Ok(reply)) => Json(reply).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error":format!("{err:#}")})),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Response {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let control = host == s.host;
+    let base = if control {
+        crate::root().join("web/dist")
+    } else {
+        let Some((key, suffix)) = host.split_once('.') else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if key.len() != 32
+            || !key.bytes().all(|c| c.is_ascii_hexdigit())
+            || suffix != s.host.replace("127.0.0.1", "localhost")
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        s.store.home.join("jobs").join(key).join("site")
+    };
+    let bridge = !control && request.uri().path() == "/__design-bridge.js";
+    if bridge {
+        return (
+            [(header::CONTENT_TYPE, "application/javascript")],
+            include_str!("../adapters/explorers/bridge.js"),
+        )
+            .into_response();
+    }
+    let path = request.uri().path().to_owned();
+    if control && path.starts_with("/downloads/") {
+        let segments: Vec<_> = path.split('/').collect();
+        if segments.len() != 4
+            || segments[2].len() != 32
+            || !segments[2].bytes().all(|c| c.is_ascii_hexdigit())
+            || segments[3].contains("..")
+            || !segments[3]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut res = tower_http::services::ServeFile::new(s.store.home.join(&path[1..]))
+            .oneshot(request)
+            .await
+            .unwrap()
+            .into_response();
+        res.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{}\"", segments[3])
+                .parse()
+                .unwrap(),
+        );
+        return res;
+    }
+    let parent = if control && request.uri().path() == "/" {
+        request.uri().query().and_then(|query| {
+            s.embeds
+                .lock()
+                .unwrap()
+                .get(query)
+                .filter(|(_, when)| when.elapsed() < Duration::from_secs(86400))
+                .map(|(origin, _)| origin.clone())
+        })
+    } else {
+        None
+    };
+    let mut res = ServeDir::new(base)
+        .oneshot(request)
+        .await
+        .unwrap()
+        .into_response();
+    if !control
+        && res.status() == StatusCode::OK
+        && res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|v| v.as_bytes().starts_with(b"text/html"))
+    {
+        let (mut parts, body) = res.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 32 * 1024 * 1024).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let mut html = String::from_utf8_lossy(&bytes).into_owned();
+        let index = html.rfind("</body>").unwrap_or(html.len());
+        html.insert_str(
+            index,
+            r#"<script src="/__design-bridge.js" defer></script>"#,
+        );
+        parts.headers.remove(header::CONTENT_LENGTH);
+        res = Response::from_parts(parts, Body::from(html));
+    }
+    if control {
+        res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,
+            format!("default-src 'self'; frame-src http://*.localhost:*; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors {}",parent.as_deref().unwrap_or("'none'")).parse().unwrap());
+        res.headers_mut()
+            .insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    }
+    res
+}
+
+pub async fn serve(home: &Path, port: u16) -> Result<()> {
+    let lock = fs::File::create(home.join("service.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock).context("A service is already running")?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let port = listener.local_addr()?.port();
+    let service = Arc::new(Service {
+        store: Arc::new(Store::open(home.to_owned(), port)?),
+        jobs: Jobs::default(),
+        hosts: crate::hosts::Hosts::default(),
+        host: format!("127.0.0.1:{port}"),
+        secret: id(),
+        codes: Mutex::default(),
+        sessions: Mutex::default(),
+        embeds: Mutex::default(),
+    });
+    let app = Router::new()
+        .route("/api/{op}", post(call))
+        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+        .fallback(files)
+        .with_state(service.clone());
+    let info = home.join("service.json");
+    let tmp = home.join("service.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_vec(&json!({"port":port,"token":service.secret}))?,
+    )?;
+    fs::rename(tmp, &info)?;
+    println!("Workspace running at http://{}", service.host);
+    let cloned = service.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            tokio::select! { _=tokio::signal::ctrl_c()=>(), _=term.recv()=>() };
+            cloned.hosts.shutdown(&cloned.store);
+            cloned.jobs.shutdown();
+        })
+        .await?;
+    let _ = fs::remove_file(info);
+    Ok(())
+}

@@ -1,0 +1,51 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -37,4 +37,5 @@
+ 
+ function ModelPickerView({ containerRef, ...p }: ModelPickerProps) {
++  const pinned = p.modelLocked && p.models.find((model) => model.id === p.selectedModelId);
+   const modelName = useId();
+   const effortName = useId();
+@@ -105,14 +106,19 @@
+     >
+       <fieldset style={group}>
+-        <legend style={heading}>
+-          Model{p.modelLocked ? " · fixed for this conversation" : ""}
+-        </legend>
++        <legend style={heading}>Model · this chat</legend>
+         <div style={{ maxHeight: "30vh", overflowY: "auto" }}>
+-          {p.models.map((model, index) => {
++          {(pinned ? [pinned] : p.models).map((model, index) => {
+             const checked = model.id === p.selectedModelId;
+             return (
+               <label
+                 key={model.id}
+-                style={{ ...row, cursor: p.modelLocked ? "default" : "pointer" }}
++                style={{
++                  ...row,
++                  cursor: p.modelLocked ? "default" : "pointer",
++                  borderRadius: 8,
++                  background: checked ? token("surface-tint-teal") : undefined,
++                  fontSize: checked ? 15 : 12,
++                  fontWeight: checked ? 600 : 400,
++                }}
+               >
+                 <input
+@@ -128,4 +134,16 @@
+                 />
+                 <span style={{ overflowWrap: "anywhere" }}>{model.label}</span>
++                {p.modelLocked && checked ? (
++                  <span
++                    aria-hidden="true"
++                    style={{
++                      marginLeft: "auto",
++                      color: accent.teal.ink,
++                      font: `500 11px/1.5 ${font.mono}`,
++                    }}
++                  >
++                    Fixed
++                  </span>
++                ) : null}
+               </label>
+             );

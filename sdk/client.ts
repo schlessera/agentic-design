@@ -1,0 +1,411 @@
+// Pairing grants only the workspace operations for the selected task.
+// The CLI asks for confirmation through `design resume` before calling task.resume.
+export type View = 'component' | 'screen'
+export type Theme = 'light' | 'dark' | 'system'
+export interface ComparisonSettings {
+  view?: View
+  width?: number
+  height?: number
+  theme?: Theme
+  sync?: boolean
+  step?: string
+  selection?: import('./inspector.js').DesignSelection | null
+}
+export interface Reference {
+  taskId?: string
+  label?: string
+  revisionId: string
+  observationId?: string
+  region?: string
+  view?: View
+  role?: 'preference' | 'constraint'
+  step?: string
+}
+export interface ObservationContext extends Omit<ComparisonSettings, 'sync'> {
+  caseId?: string
+  story?: string
+  region?: string
+  step?: string
+  steps?: import('./explorer.js').PreviewAction[]
+  state?: object
+}
+export interface Observation extends ObservationContext {
+  id: string
+  kind: 'capture' | 'render' | 'unavailable' | 'replay'
+  revisionId: string
+}
+export interface Revision {
+  id: string
+  label: string
+  title?: string
+  intent?: string
+  parent?: string
+  caseId?: string
+  superseded?: boolean
+  previousId?: string
+  references?: Reference[]
+  views?: View[]
+  screenReview?: string
+  simulated?: boolean
+  framework?: string
+  explorer?: string
+  refreshed?: boolean
+  catalog?: Story[]
+  screenUrl?: string
+  host?: Task['host']
+  status: 'draft' | 'building' | 'pending' | 'ready' | 'interrupted' | 'failed' | 'superseded'
+  url?: string
+  note?: string
+  error?: string
+  observations: Observation[]
+}
+export interface DesignEvent {
+  id: string
+  view?: View
+  comparison?: ComparisonSettings
+  requestId: string
+  kind: 'brief' | 'feedback' | 'question' | 'refine' | 'redirect' | 'verify' | 'recheck' | 'reconcile'
+  reply?: {host: Task['host']; text: string}
+  text: string
+  revisionId?: string
+  region?: string
+  observationId?: string
+  status: 'saved' | 'received' | 'acted'
+  resultId?: string
+  resultIds?: string[]
+  references?: Reference[]
+  count?: number
+  caseId?: string
+}
+export interface Story {
+  id: string
+  title: string
+  path: string
+  screenPath?: string
+  url?: string
+  source?: string
+}
+export interface CaseInput extends Omit<ComparisonSettings, 'sync'> {
+  id: string
+  title: string
+  story?: string
+  steps?: import('./explorer.js').PreviewAction[]
+  required?: boolean
+}
+export interface StateCase extends CaseInput {
+  status: 'missing' | 'pending' | 'ready' | 'failed'
+  url?: string
+  revisionId?: string
+  history: string[]
+  observationId?: string
+  note?: string
+  error?: string
+}
+export interface MaterialInput {
+  title?: string
+  url?: string
+  authorized?: boolean
+  selector?: string
+  open?: string
+  width?: number
+  height?: number
+  theme?: Theme
+  data?: string
+  path?: string
+}
+export interface Material extends Omit<MaterialInput, 'authorized' | 'data'> {
+  id: string
+  title: string
+  source: 'url' | 'file' | 'upload'
+  measurement: 'observed' | 'inferred'
+  uses: { revisionId: string; note: string }[]
+  blocked?: number
+  truncated?: boolean
+}
+export interface MaterialDetail {
+  material: Material
+  image: string
+  structure: {
+    tag: string
+    role?: string
+    text?: string
+    depth: number
+    rect: { x: number; y: number; width: number; height: number }
+    styles: Record<string,string>
+    state: Record<string,string>
+  }[]
+}
+export interface Task {
+  id: string
+  checkout: string
+  host: 't3' | 'pi' | 'cli'
+  sessionId: string
+  mode: 'persistent' | 'temporary'
+  connected: boolean
+  nextAction?: 'host.reconnect'
+  offerCount?: number
+  transferred?: boolean
+  policy: 'reported' | 'verified'
+  delegation: 'agent' | 'host' | 'user' | 'none'
+  decision: 'agent' | 'reviewer'
+  reserved: boolean
+  permissions: string[]
+  name?: string
+  execution?: string
+  standalone?: boolean
+  materials?: Material[]
+  url?: string
+  options?: { publicResearch?: boolean; archive?: {
+    gaps?: string[]
+    pages?: {path:string; revisionId?: string; contentWidth?:number; gaps:string[]}[]
+  }}
+  reconciliation?: Reconciliation
+  integration?: {
+    revisionId?: string
+    sourceTaskId?: string
+    targetTaskId?: string
+    active?: boolean
+    missing?: boolean
+    awaitingVerification?: boolean
+    patchId?: string
+    lastPatchId?: string
+    original?: { revisionId: string; label: string; url: string; screenUrl?: string; cases: StateCase[] }
+  }
+  baseline?: boolean
+  lockedId?: string
+  partLocks?: Reference[]
+  pendingLock?: { revisionId: string; region?: string; stale?: boolean; replacementId?: string }
+  refresh?: { status: 'failed' | 'building' | 'ready'; error?: string; stale?: boolean; blocked?: boolean; changedFiles?: string[] }
+  cases?: StateCase[]
+  view?: View
+  viewSettings?: ComparisonSettings
+  catalog?: Story[]
+  simulated?: boolean
+  explorer?: string
+  framework?: string
+  gaps?: string[]
+  automation?: {
+    active: boolean
+    source: string
+    check: 'passed' | 'off' | 'outstanding'
+    checkReason?: string
+    stopReason?: string
+    remaining?: { rounds: number; alternatives: number; milliseconds: number }
+    spend?: {
+      kind?: 'measured' | 'estimated' | 'unknown'
+      spentCents?: number
+      remainingCents?: number
+      hostReason?: string
+      reason?: string
+    }
+  }
+  story: string
+  revisions: Revision[]
+  events: DesignEvent[]
+}
+export interface AgentCandidate {
+  id: string
+  host: 'pi' | 't3'
+  sessionId: string
+  mode: Task['mode']
+  offered: boolean
+}
+export type Feedback = Pick<DesignEvent,
+  'text'|'requestId'|'revisionId'|'observationId'|'region'|'references'|'count'|'caseId'> & {
+  redirect?: boolean
+  ask?: boolean
+  reserveChoice?: boolean
+}
+export type ExportInput = Pick<ComparisonSettings,'width'|'height'|'theme'> & {
+  format: 'png' | 'pdf' | 'html' | 'source'
+  step?: string | null
+  actionsById?: Record<string,import('./explorer.js').PreviewAction[]>
+  revisionIds?: string[]
+  caseIds?: string[]
+}
+export interface Artifact {
+  downloadUrl: string
+  filename: string
+  warnings: string[]
+}
+export interface Patch {
+  patchId: string
+  revisionId: string
+  status: 'prepared' | 'verified' | 'failed' | 'applying' | 'applied' | 'undoing' | 'undone' | 'drifted' | 'recovery' | 'present' | 'reverted'
+  files: { path: string; kind: 'added' | 'modified' | 'deleted'; before: string | null; after: string | null }[]
+  designDiff: string
+  featureDiff: string
+  attributionDiff?: string
+  drift?: string[]
+  head?: string
+  branch?: string
+  operationId?: string
+  supersededBy?: string
+  recoveryDiff?: string
+  disputed: string[]
+  verificationScope?: 'replay' | 'destination'
+  destinationVerified?: boolean
+  checks: { name: string; status: string; detail: string; execution?: 'native' | 'container' }[]
+  gaps: string[]
+  canApply: boolean
+  canUndo: boolean
+  destination: string
+  patchPath?: string
+}
+export interface SharedPreview {
+  taskId: string
+  name: string
+  revisionId: string
+  label: string
+  title?: string
+  superseded?: boolean
+  url?: string
+  screenUrl?: string
+}
+export interface Feature {
+  feature: string
+  active?: SharedPreview
+  needsReconciliation: boolean
+  tasks: { taskId:string; name:string; lockedId?:string; delivery?:string; revisions:SharedPreview[] }[]
+}
+export interface Reconciliation {
+  status: 'proposed' | 'accepted' | 'conflict'
+  comparison?: SharedPreview[]
+  viewSettings?: ComparisonSettings
+  ownerId?: string
+  contributorId?: string
+  patchId?: string
+  supersededBy?: string
+  reserved?: boolean
+  stale?: boolean
+  reason?: string
+  revisionId?: string
+  cases?: StateCase[]
+}
+
+declare global {
+  interface Window { __designCapture?: (revisionId: string, caseId?: string) => Promise<string> }
+}
+
+export class DesignClient {
+  private endpoint: string
+  private token: Promise<string>
+  private images = new Map<string,string>()
+
+  constructor(endpoint?: string, bearer?: string) {
+    this.endpoint = endpoint ?? location.origin
+    this.token = bearer ? Promise.resolve(bearer) : this.pair()
+  }
+
+  private async pair(): Promise<string> {
+    const code = new URLSearchParams(location.hash.slice(1)).get('pair')
+    if (!code) return sessionStorage.getItem('design.session') ?? ''
+    history.replaceState(null, '', location.pathname + location.search)
+    const {token} = await this.post<{token:string}>('workspace.pair', {code}, '')
+    sessionStorage.setItem('design.session', token)
+    return token
+  }
+
+  private async post<T>(operation: string, input: object, bearer: string): Promise<T> {
+    const response = await fetch(this.endpoint + '/api/' + operation, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json', Authorization:'Bearer ' + bearer},
+      body: JSON.stringify(input),
+    })
+    const body = await response.json()
+    if (!response.ok) throw new Error(body.error ?? 'Workspace unavailable')
+    return body
+  }
+
+  async call<T>(operation: string, input: object): Promise<T> {
+    return this.post<T>(operation, input, await this.token)
+  }
+
+  async tasks(): Promise<Task[]> {
+    if (!await this.token) return []
+    return this.call('task.list', {})
+  }
+  get(taskId: string): Promise<Task> { return this.call('task.get', {taskId}) }
+  adapt(taskId: string, checkout: string, story: string, options: {explorer?: string; package?: string}, trusted: boolean): Promise<Task> {
+    return this.call('project.adapt', { taskId, checkout, story, options, trusted })
+  }
+  counterpart(taskId: string): Promise<{ id: string; url?: string }> {
+    return this.call('project.counterpart', {taskId})
+  }
+  addMaterial(taskId: string, input: MaterialInput): Promise<Material> {
+    return this.call('reference.add', { taskId, ...input })
+  }
+  readMaterial(taskId: string, id: string): Promise<MaterialDetail> {
+    return this.call('reference.read', { taskId, id })
+  }
+  useMaterial(taskId: string, id: string, revisionId: string, note: string): Promise<Material> {
+    return this.call('reference.use', { taskId, id, revisionId, note })
+  }
+  library(taskId: string): Promise<Material[]> {
+    return this.call('reference.library', { taskId })
+  }
+  saveMaterial(taskId: string, id: string): Promise<Material> {
+    return this.call('reference.save', { taskId, id })
+  }
+  importMaterial(taskId: string, id: string): Promise<Material> {
+    return this.call('reference.import', { taskId, id })
+  }
+  candidates(taskId: string): Promise<AgentCandidate[]> {
+    return this.call('task.candidates', {taskId})
+  }
+  resume(taskId: string, candidateId: string): Promise<Task> {
+    return this.call('task.resume', {taskId, candidateId})
+  }
+  submit(taskId: string, input: Feedback): Promise<DesignEvent> {
+    return this.call('feedback.submit', {...input, taskId})
+  }
+  decide(taskId: string, decision: Task['decision']): Promise<Task> {
+    return this.call('decision.set', {taskId, decision})
+  }
+  configure(taskId: string, settings: ComparisonSettings): Promise<Task> {
+    return this.call('comparison.set', {...settings, taskId})
+  }
+  lock(taskId: string, revisionId: string, region?: string): Promise<Task> {
+    return this.call('direction.lock', {taskId, revisionId, region})
+  }
+  unlock(taskId: string, region?: string): Promise<Task> {
+    return this.call('direction.unlock', {taskId, region})
+  }
+  inventory(taskId: string, cases: CaseInput[]): Promise<Task> {
+    return this.call('state.inventory', {taskId, cases})
+  }
+  reviewCase(taskId: string, caseId: string, revisionId: string, observationId: string, note: string, passed = true): Promise<Task> {
+    return this.call('state.review', {taskId, caseId, revisionId, observationId, note, passed})
+  }
+  export(taskId: string, input: ExportInput): Promise<Artifact> {
+    return this.call('artifact.export', {...input, taskId})
+  }
+  preparePatch(taskId: string, revisionId: string, options: {include?: string[]; exclude?: string[]} = {}): Promise<Patch> {
+    return this.call('patch.prepare', {...options, taskId, revisionId})
+  }
+  inspectPatch(taskId: string, revisionId: string, patchId: string): Promise<Patch> {
+    return this.call('patch.inspect', {taskId, revisionId, patchId})
+  }
+  verifyPatch(taskId: string, revisionId: string, patchId: string): Promise<Patch> {
+    return this.call('patch.verify', {taskId, revisionId, patchId})
+  }
+  async capture(taskId: string, revisionId: string, context: ObservationContext = {}): Promise<Observation> {
+    const png = typeof window !== 'undefined' ? await window.__designCapture?.(revisionId, context.caseId) : undefined
+    const obs = await this.call<Observation>('observation.record', {...context, taskId, revisionId, png})
+    if (png) this.images.set(obs.id, 'data:image/png;base64,' + png)
+    return obs
+  }
+  imageUrl(observation: Observation): string {
+    return this.images.get(observation.id) ?? ''
+  }
+  async loadImage(taskId: string, obs: Observation): Promise<string> {
+    if (obs.kind === 'unavailable') return ''
+    if (!this.images.has(obs.id)) {
+      const {png} = await this.call<{png:string}>('evidence.read', {
+        taskId, revisionId: obs.revisionId, observationId: obs.id
+      })
+      this.images.set(obs.id, 'data:image/png;base64,' + png)
+    }
+    return this.imageUrl(obs)
+  }
+}

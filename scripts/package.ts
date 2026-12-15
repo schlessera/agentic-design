@@ -1,0 +1,103 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+import { build } from 'vite'
+import { cargoMetadata, packageDependencies } from './package-notices.ts'
+import { releaseName, smoke } from './package-smoke.ts'
+
+const output = resolve(process.argv[2] ?? 'target/package')
+process.chdir(fileURLToPath(new URL('../', import.meta.url)))
+if (!['linux','darwin'].includes(process.platform)) throw new Error('Build on Linux, macOS or within WSL2')
+const {version, license, engines} = JSON.parse(readFileSync('package.json','utf8'))
+const cargo = resolve('.local-tools/cargo')
+if (existsSync(join(cargo,'bin/cargo'))) {
+  process.env.CARGO_HOME = cargo
+  process.env.RUSTUP_HOME = resolve('.local-tools/rustup')
+  process.env.PATH = join(cargo,'bin') + ':' + process.env.PATH
+}
+execFileSync('cargo', ['build','--locked','--release'], {stdio:'inherit'})
+const metadata = cargoMetadata()
+mkdirSync(output, {recursive:true})
+const stage = mkdtempSync(join(output,'.build-'))
+const dest = join(stage,releaseName)
+const runtime = join(dest,'runtime')
+
+function compileSDK() {
+  const out = join(runtime,'sdk')
+  const sources = readdirSync('sdk').filter(name => name.endsWith('.ts')).map(name => join('sdk',name))
+  execFileSync(process.execPath, [
+    'node_modules/typescript/bin/tsc','--target','ES2023','--module','ESNext',
+    '--moduleResolution','Bundler','--strict','--skipLibCheck','--rewriteRelativeImportExtensions',
+    '--declaration','--outDir',out,...sources,
+  ], {stdio:'inherit'})
+  // The optional in-app inspector imports the explorer bridge for its side
+  // effects. Keep that dependency inside the standalone SDK directory.
+  cpSync('adapters/explorers/bridge.js',join(out,'bridge.js'))
+  for (const name of ['inspector.js','inspector.d.ts']) {
+    const file = join(out,name)
+    const source = readFileSync(file,'utf8').replace('../adapters/explorers/bridge.js','./bridge.js')
+      .replace('./explorer.ts','./explorer.js')
+    writeFileSync(file,source)
+  }
+  const esm = "export * from './client.js'\nexport * from './embed.js'\nexport {connectPreview} from './explorer.js'\n"
+  for (const file of ['index.js','index.d.ts']) writeFileSync(join(out,file), esm)
+  cpSync('LICENSE', join(out,'LICENSE'))
+  writeFileSync(join(out,'package.json'), JSON.stringify({
+    name:'@agentic-design/sdk',version,license,type:'module',main:'./index.js',types:'./index.d.ts',
+  }, null, 2))
+}
+
+function compileWorkers() {
+  // Retain CLI/host entry point names and relative imports. The distributed
+  // .ts workers contain ES modules with type syntax already compiled away.
+  for (const dir of ['adapters','scripts','starters']) {
+    for (const file of readdirSync(dir,{recursive:true,withFileTypes:true})) {
+      if (!file.isFile()) continue
+      const path = join(file.parentPath,file.name)
+      if (dir === 'scripts' && !['browser.ts','portable.ts','reference.ts','render.ts','mcp.ts'].includes(file.name)) continue
+      if (path.startsWith('adapters/hosts/fixtures/') || path.endsWith('.test.ts') ||
+          path.split('/').includes('node_modules')) continue
+      if (!/\.(?:ts|tsx|js|mjs|md|patch|jsx|vue|css|svg)$/.test(path) && path !== 'adapters/explorers/histoire-controls.html') continue
+      const target = join(runtime,path)
+      mkdirSync(dirname(target), {recursive:true})
+      if (!path.endsWith('.ts')) {
+        cpSync(path,target)
+        continue
+      }
+      const result = ts.transpileModule(readFileSync(path,'utf8'), {
+        fileName:path, reportDiagnostics:true,
+        compilerOptions:{target:ts.ScriptTarget.ES2023, module:ts.ModuleKind.ESNext},
+      })
+      if (result.diagnostics?.length) throw new Error(path + ' ' + result.diagnostics[0].messageText)
+      writeFileSync(target,result.outputText.replaceAll('../sdk/explorer.ts','../sdk/explorer.js'))
+    }
+  }
+}
+
+try {
+  mkdirSync(runtime, {recursive:true})
+  const binary = join(dest,'design')
+  cpSync(join(metadata.target_directory,'release/design'),binary)
+  chmodSync(binary,0o755)
+  cpSync('LICENSE', join(dest,'LICENSE'))
+  for (const file of ['README.md','install.mjs']) cpSync(join('packaging',file), join(dest,file))
+  writeFileSync(join(runtime,'package.json'), JSON.stringify({
+    name:'agentic-design', version, license, engines, private:true, type:'module',
+    platform:process.platform, arch:process.arch,
+  }, null, 2))
+  await build({root:'web', build:{outDir:join(runtime,'web/dist'), emptyOutDir:true}})
+  compileSDK()
+  compileWorkers()
+  cpSync('packaging/container',join(runtime,'packaging/container'),{recursive:true})
+  packageDependencies(dest, metadata.packages)
+  const archive = join(stage,releaseName + '.tar.gz')
+  execFileSync('tar', ['-czf',archive,'-C',stage,releaseName], {stdio:'inherit'})
+  await smoke(archive)
+  const target = join(output,basename(archive))
+  renameSync(archive,target)
+  console.log(target)
+} finally {
+  rmSync(stage, {recursive:true, force:true})
+}

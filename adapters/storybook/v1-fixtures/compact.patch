@@ -1,0 +1,48 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -83,5 +83,5 @@
+     alignItems: "center",
+     gap: 10,
+-    minHeight: 44,
++    minHeight: p.phone ? 44 : 34,
+     padding: "0 8px",
+     cursor: "pointer",
+@@ -106,7 +106,14 @@
+       <fieldset style={group}>
+         <legend style={heading}>
+-          Model{p.modelLocked ? " · fixed for this conversation" : ""}
++          Model{p.modelLocked ? " · fixed here" : ""}
+         </legend>
+-        <div style={{ maxHeight: "30vh", overflowY: "auto" }}>
++        <div
++          style={{
++            display: "grid",
++            gridTemplateColumns: "1fr 1fr",
++            maxHeight: "30vh",
++            overflowY: "auto",
++          }}
++        >
+           {p.models.map((model, index) => {
+             const checked = model.id === p.selectedModelId;
+@@ -114,5 +121,12 @@
+               <label
+                 key={model.id}
+-                style={{ ...row, cursor: p.modelLocked ? "default" : "pointer" }}
++                style={{
++                  ...row,
++                  cursor: p.modelLocked ? "default" : "pointer",
++                  color: checked ? color.ink : color.inkMute,
++                  fontWeight: checked ? 600 : 400,
++                  background: checked ? token("palette-tint-selected") : undefined,
++                  borderRadius: 8,
++                }}
+               >
+                 <input
+@@ -212,5 +226,5 @@
+             }}
+           >
+-            After sending, effort returns to the default.
++            Default returns after sending.
+           </p>
+         </>

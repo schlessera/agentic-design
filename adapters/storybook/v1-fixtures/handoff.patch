@@ -1,0 +1,94 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -39,4 +39,5 @@
+   const modelName = useId();
+   const effortName = useId();
++  const handoffDescription = useId();
+   const panel = useRef<HTMLDivElement>(null);
+   const selected = p.selectedEffort ?? null;
+@@ -133,36 +134,4 @@
+         </div>
+       </fieldset>
+-      {p.modelLocked && p.lockedAction ? (
+-        <button
+-          type="button"
+-          data-locked-action=""
+-          className="bk-control bk-control-inset"
+-          aria-disabled={p.lockedAction.why ? true : undefined}
+-          onClick={() => {
+-            if (!p.lockedAction!.why) p.lockedAction!.onSelect();
+-          }}
+-          style={{
+-            ...row,
+-            width: "100%",
+-            border: 0,
+-            background: "transparent",
+-            textAlign: "left",
+-            flexDirection: "column",
+-            alignItems: "flex-start",
+-            justifyContent: "center",
+-            gap: 0,
+-            padding: "6px 8px",
+-            cursor: p.lockedAction.why ? "default" : "pointer",
+-            color: p.lockedAction.why ? color.inkMute : accent.teal.ink,
+-          }}
+-        >
+-          <span style={{ font: `500 12px/1.5 ${font.body}` }}>{p.lockedAction.label}…</span>
+-          {p.lockedAction.why || p.lockedAction.detail ? (
+-            <span style={{ font: `400 11px/1.4 ${font.mono}`, color: color.inkMute }}>
+-              {p.lockedAction.why ?? p.lockedAction.detail}
+-            </span>
+-          ) : null}
+-        </button>
+-      ) : null}
+       {p.effortLevels?.length ? (
+         <>
+@@ -217,4 +186,47 @@
+       ) : null}
+       {p.chat ? <ChatProfileGroup chat={p.chat} /> : null}
++      {p.modelLocked && p.lockedAction ? (
++        <button
++          type="button"
++          data-locked-action=""
++          aria-label={p.lockedAction.label}
++          aria-describedby={handoffDescription}
++          className="bk-control bk-control-inset"
++          aria-disabled={p.lockedAction.why ? true : undefined}
++          onClick={() => {
++            if (!p.lockedAction!.why) p.lockedAction!.onSelect();
++          }}
++          style={{
++            ...row,
++            width: "100%",
++            border: `1px solid ${color.edge}`,
++            marginTop: 8,
++            borderRadius: 10,
++            background: color.surface,
++            textAlign: "left",
++            flexDirection: "column",
++            alignItems: "flex-start",
++            justifyContent: "center",
++            gap: 4,
++            padding: "10px 12px",
++            overflowWrap: "anywhere",
++            cursor: p.lockedAction.why ? "default" : "pointer",
++            color: p.lockedAction.why ? color.inkMute : accent.teal.ink,
++          }}
++        >
++          <span style={{ font: `600 13px/1.5 ${font.body}` }}>{p.lockedAction.label}…</span>
++          <span
++            id={handoffDescription}
++            style={{ font: `400 12px/1.5 ${font.body}`, color: color.inkDim }}
++          >
++            {p.lockedAction.detail ?? "Starts a new linked chat. This chat stays."}
++            {p.lockedAction.why ? (
++              <span style={{ display: "block", marginTop: 4, color: color.ink }}>
++                <strong>Unavailable</strong> · <span>{p.lockedAction.why}</span>
++              </span>
++            ) : null}
++          </span>
++        </button>
++      ) : null}
+     </div>
+   );

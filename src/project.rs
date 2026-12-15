@@ -1,0 +1,311 @@
+use crate::{
+    model::{arg, id},
+    store::Store,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{fs, path::Path, process::Command};
+
+pub fn discover(input: &Value) -> Result<Value> {
+    let root = Path::new(arg(input, "checkout")?).canonicalize()?;
+    let out = Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg(crate::root().join("adapters/explorers/discover.ts"))
+        .arg(&root)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "Discovery failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut discovery: Value = serde_json::from_slice(&out.stdout)?;
+    discovery["containerRequired"] =
+        json!(crate::policy::execution(&root, "native")? == "container");
+    Ok(discovery)
+}
+
+pub fn defaults(store: &Store) -> Result<Value> {
+    let settings = crate::policy::settings(&store.home, "settings.json")?;
+    let project = &settings["newProject"];
+    ensure!(
+        project.is_null() || project.is_object(),
+        "Expected newProject settings"
+    );
+    let starter = project["starter"].as_str().unwrap_or("vue");
+    let explorer = project["explorer"].as_str().unwrap_or("app");
+    let execution = project["execution"].as_str().unwrap_or("native");
+    ensure!(
+        matches!(
+            starter,
+            "static" | "react" | "react-ui-sdk" | "vue" | "vue-ui-sdk"
+        ),
+        "Unknown configured starter"
+    );
+    ensure!(
+        matches!(explorer, "app" | "histoire" | "storybook")
+            && (starter != "static" || explorer == "app"),
+        "Incompatible default explorer for starter"
+    );
+    ensure!(
+        matches!(execution, "native" | "container"),
+        "Unknown default build environment"
+    );
+    Ok(json!({"starter":starter,"explorer":explorer,"execution":execution}))
+}
+
+pub fn create(store: &Store, input: &Value) -> Result<Value> {
+    ensure!(input["trusted"] == true, "Confirm project execution first");
+    let defaults = defaults(store)?;
+    let starter = input["starter"]
+        .as_str()
+        .filter(|s| *s != "default")
+        .unwrap_or(arg(&defaults, "starter")?);
+    ensure!(
+        matches!(
+            starter,
+            "static" | "react" | "react-ui-sdk" | "vue" | "vue-ui-sdk"
+        ) || input["template"].is_string(),
+        "Unknown starter"
+    );
+    let project = store.home.join("projects").join(id());
+    fs::create_dir_all(&project)?;
+    let dir = project.join("source");
+    let mut options = input["options"].as_object().cloned().unwrap_or_default();
+    if !input["template"].is_string() {
+        let explorer = if starter == "static" {
+            json!("app")
+        } else {
+            defaults["explorer"].clone()
+        };
+        options.entry("explorer").or_insert(explorer);
+        options.insert("starter".into(), json!(starter));
+    }
+    if let Some(title) = input["name"].as_str() {
+        options.insert("title".into(), json!(title));
+    }
+    if let Some(template) = input["template"].as_str() {
+        ensure!(
+            !template.starts_with('-')
+                && (Path::new(template).is_absolute() || template.starts_with("https://")),
+            "Use an absolute local path or HTTPS Git template"
+        );
+        let tmp = tempfile::tempdir_in(&project)?;
+        let dest = tmp.path().join("template");
+        let out = Command::new("git")
+            .args(["clone", "--depth=1", "--no-local", "--", template])
+            .arg(&dest)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()?;
+        ensure!(out.status.success(), "Cannot clone the requested template");
+        crate::source::capture(&dest, &dir)?;
+    } else {
+        let out = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(crate::root().join("starters/create.ts"))
+            .arg(&dir)
+            .arg(starter)
+            .arg(serde_json::to_string(&options)?)
+            .output()
+            .context("Start project generator")?;
+        ensure!(
+            out.status.success(),
+            "Cannot create starter: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let mut config = input.clone();
+    config["standalone"] = json!(true);
+    config["options"] = json!(options);
+    if config["execution"].is_null() {
+        config["execution"] = defaults["execution"].clone();
+    }
+    config["checkout"] = json!(dir);
+    config["baseline"] = json!(input["baseline"] == true);
+    if config["story"].is_null() {
+        config["story"] = json!("auto");
+    }
+    Ok(config)
+}
+
+use crate::model::{Revision, Task};
+
+/// An adaptation starts with an independent checkout capture and fresh authority.
+/// The original remains runnable, even if a build or delivery is interrupted.
+pub fn adapt(store: &Store, original: &Task, input: &Value, private: bool) -> Result<Task> {
+    ensure!(
+        original.standalone && original.integration["active"] != true,
+        "Choose a standalone project with no active checkout"
+    );
+    let source = original
+        .locked_id
+        .as_deref()
+        .context("Lock the standalone direction first")?;
+    let lock = fs::File::create(store.root(original).join("adapt.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let live = store.get(&original.id)?;
+    ensure!(
+        live.locked_id == original.locked_id && live.integration["active"] != true,
+        "The original project changed"
+    );
+    ensure!(
+        live.integration["revisionId"] != source || !live.integration["targetTaskId"].is_string(),
+        "This direction already has an adaptation. Open it with project.counterpart."
+    );
+    let revision = original.revision(source)?;
+    ensure!(
+        revision.visible() && revision.review.is_some(),
+        "Review the original direction first"
+    );
+    let mut config = json!({
+        "name":original.name,"checkout":arg(input,"checkout")?,"trusted":input["trusted"],
+        "options":input["options"],"execution":input["execution"].as_str().unwrap_or(&original.execution),
+        "story":input["story"].as_str().unwrap_or("auto"),
+        "view":original.view,"count":1,
+        "brief":format!("Adapt {} of {} to this checkout. Use its components, tokens and required libraries. Compare each state to the original, explain differences and any proposed shared extensions, and include the app, relevant stories and tests. Preserve required behavior. Ask about unresolved consequences.", revision.label,original.name)
+    });
+    if private {
+        for key in [
+            "host",
+            "mode",
+            "marker",
+            "sessionId",
+            "policy",
+            "delegate",
+            "limits",
+        ] {
+            if let Some(value) = input.get(key) {
+                config[key] = value.clone()
+            }
+        }
+    }
+    let task = store.bind(&config)?;
+    store.update_pair(&original.id, &task.id, |a, b| {
+        ensure!(
+            a.locked_id == original.locked_id && a.integration["active"] != true,
+            "The original project changed"
+        );
+        b.view_settings = a.view_settings.clone();
+        b.integration =
+            json!({"sourceTaskId":a.id,"revisionId":source,"active":false,"cases":a.cases});
+        a.integration = json!({"targetTaskId":b.id,"revisionId":source,"active":false});
+        Ok(b.clone())
+    })
+}
+
+pub fn counterpart(task: &Task) -> Result<&str> {
+    task.integration["sourceTaskId"]
+        .as_str()
+        .or(task.integration["targetTaskId"].as_str())
+        .context("No linked project")
+}
+
+fn original_view(
+    store: &Store,
+    source: &Task,
+    revision: &Revision,
+    integration: &Value,
+    private: bool,
+) -> Result<Value> {
+    let attempt = revision.attempt.as_deref().context("No original preview")?;
+    let mut cases = integration["cases"].clone();
+    if let Some(rows) = cases.as_array_mut() {
+        for c in rows {
+            if let Some(path) = revision.route(
+                c["view"].as_str().unwrap_or("component"),
+                c["story"].as_str().filter(|s| *s != source.story),
+            ) {
+                c["url"] = json!(store.preview_url(attempt, path));
+            }
+        }
+    }
+    let mut value = json!({"revisionId":revision.id,"label":revision.label,"story":source.story,
+        "url":store.preview_url(attempt,revision.preview.as_deref().context("No original route")?),
+        "screenUrl":revision.screen_preview.as_deref().map(|p|store.preview_url(attempt,p)),
+        "cases":cases,"note":revision.note,"references":revision.references,"constraints":source.part_locks});
+    if private {
+        value["sourceDir"] = json!(store.snapshot(source, revision));
+        for (key, review) in [
+            ("imagePath", &revision.review),
+            ("screenImagePath", &revision.screen_review),
+        ] {
+            if let Some(o) = revision
+                .observations
+                .iter()
+                .find(|o| Some(&o.id) == review.as_ref())
+            {
+                value[key] = json!(store.image(source, o).ok());
+            }
+        }
+    }
+    Ok(value)
+}
+
+pub fn describe(store: &Store, task: &Task, private: bool, view: &mut Value) -> Result<()> {
+    if task.integration["active"] == true
+        && task.integration["missing"] != true
+        && let Some(patch) = task.integration["patchId"].as_str()
+    {
+        let target;
+        let checkout = if let Some(key) = task.integration["targetTaskId"].as_str() {
+            target = store.get(key)?;
+            &target
+        } else {
+            task
+        };
+        if crate::delivery::implementation_missing(store, checkout, patch).unwrap_or(false) {
+            view["integration"]["missing"] = json!(true);
+        }
+    }
+    if let Some(key) = task.integration["sourceTaskId"].as_str() {
+        let source = store.get(key)?;
+        let revision = source.revision(arg(&task.integration, "revisionId")?)?;
+        view["integration"]["original"] =
+            original_view(store, &source, revision, &task.integration, private)?;
+    }
+    Ok(())
+}
+
+// The source switch is atomic. Reverting in Git or through the service changes
+// implementation status only. It never silently restores a standalone project.
+pub fn delivered(store: &Store, task: &Task, patch: &Value, verified: bool) -> Result<()> {
+    let Some(source) = task.integration["sourceTaskId"].as_str() else {
+        return Ok(());
+    };
+    let present = matches!(patch["status"].as_str(), Some("applied" | "present"));
+    let missing = matches!(patch["status"].as_str(), Some("undone" | "reverted"));
+    let success = verified
+        && patch["destinationVerified"] == true
+        && present
+        && patch["checks"].as_array().is_some_and(|checks| {
+            !checks.is_empty() && checks.iter().all(|c| c["status"] == "passed")
+        });
+    let patch_id = arg(patch, "patchId")?;
+    store.update_pair(source, &task.id, |a, b| {
+        ensure!(
+            a.integration["targetTaskId"] == b.id,
+            "A different checkout is now being adapted"
+        );
+        if success {
+            ensure!(
+                a.locked_id.as_deref() == b.integration["revisionId"].as_str()
+                    && b.locked_id.as_deref() == patch["revisionId"].as_str()
+                    && b.gaps().is_empty(),
+                "The chosen direction changed. Review again"
+            );
+        }
+        for link in [&mut a.integration, &mut b.integration] {
+            if success {
+                link["patchId"] = json!(patch_id);
+                link["active"] = json!(true);
+                link["missing"] = json!(false);
+            } else if missing && link["patchId"] == patch_id {
+                link["missing"] = json!(true);
+            }
+            link["awaitingVerification"] = json!(present && !success && link["active"] != true);
+            if present || missing {
+                link["lastPatchId"] = json!(patch_id)
+            }
+        }
+        Ok(())
+    })
+}

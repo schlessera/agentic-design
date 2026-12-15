@@ -1,0 +1,16 @@
+{
+  "name": "agentic-design-workspace-stories",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "histoire dev",
+    "build": "histoire build"
+  },
+  "devDependencies": {
+    "@histoire/plugin-vue": "1.0.0-beta.6",
+    "@vitejs/plugin-vue": "6.1.1",
+    "histoire": "1.0.0-beta.6",
+    "vite": "8.4.3",
+    "vue": "3.5.47"
+  }
+}

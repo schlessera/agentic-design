@@ -1,0 +1,9 @@
+**
+!package.json
+!adapters/explorers/build.ts
+!adapters/explorers/catalog.ts
+!adapters/explorers/discover.ts
+!adapters/explorers/histoire-controls.html
+!adapters/storybook/build.ts
+!adapters/storybook/fixtures/Composer.stories.tsx
+!adapters/storybook/fixtures/handoff.ts

@@ -1,0 +1,37 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -106,5 +106,5 @@
+       <fieldset style={group}>
+         <legend style={heading}>
+-          Model{p.modelLocked ? " · fixed for this conversation" : ""}
++          {p.modelLocked ? "Model for this chat · locked" : "Model"}
+         </legend>
+         <div style={{ maxHeight: "30vh", overflowY: "auto" }}>
+@@ -114,5 +114,12 @@
+               <label
+                 key={model.id}
+-                style={{ ...row, cursor: p.modelLocked ? "default" : "pointer" }}
++                style={{
++                  ...row,
++                  cursor: p.modelLocked ? "default" : "pointer",
++                  borderRadius: 8,
++                  background: checked ? token("palette-tint-selected") : undefined,
++                  fontWeight: checked ? 600 : 400,
++                  color: p.modelLocked && !checked ? color.inkMute : color.ink,
++                }}
+               >
+                 <input
+@@ -207,10 +214,10 @@
+           <p
+             style={{
+-              margin: "10px 8px 4px",
++              margin: "4px 8px 8px",
+               font: `400 11px/1.55 ${font.body}`,
+               color: color.inkDim,
+             }}
+           >
+-            After sending, effort returns to the default.
++            Resets to default after sending.
+           </p>
+         </>

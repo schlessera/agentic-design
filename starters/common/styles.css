@@ -1,0 +1,34 @@
+:root {
+  font: 16px/1.5 system-ui, sans-serif;
+  --paper: #faf9f6; --card: white; --ink: #1b3232; --muted: #62706c;
+  --line: #d7dcd6; --accent: #136457; --soft: #d8f4e7; --label: #125848;
+  --radius: 12px;
+}
+:root[data-theme=dark] {
+  --paper: #162321; --card: #1e302d; --ink: #e9f4f0; --muted: #a4b9b1;
+  --line: #405853; --accent: #246956; --soft: #294d41; --label: #a5e5ce;
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--paper); color: var(--ink) }
+button, select, textarea { font: inherit; color: inherit; cursor: pointer }
+main { margin: 4vh auto; width: min(94%, 480px); display: grid; gap: 18px; padding: 22px }
+article, .sheet { background: var(--card); padding: 22px; border-radius: 20px; border: 1px solid var(--line); display: grid; gap: 15px }
+header, footer, .select { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap }
+header small { letter-spacing: .12em; text-transform: uppercase; color: var(--label); font-size: 11px; font-weight: 700 }
+h1 { margin: 0; font-size: 26px; letter-spacing: -.04em; font-weight: 630 }
+h2 { margin: 0; font-size: 17px; letter-spacing: -.02em }
+p { color: var(--muted); margin: 0; font-size: 14px }
+label, .label { font-size: 14px; font-weight: 570 }
+button, select, .select, textarea { border: 1px solid var(--line); padding: 10px 14px; border-radius: var(--radius); background: var(--card); transition: background .15s }
+textarea { min-height: 100px; resize: vertical; cursor: text }
+select, .select { width: 100%; margin-top: 6px; font-weight: 450 }
+.list { border: 1px solid var(--line); padding: 6px; background: var(--card); color: var(--ink); box-shadow: 0 10px 28px #0001; border-radius: var(--radius); z-index: 20; min-width: 230px }
+.option { padding: 9px 12px; border-radius: 7px; cursor: pointer }
+button:hover, .option:hover, .option[data-highlighted], .option[aria-selected=true] { background: var(--soft); color: var(--label) }
+button.primary { background: var(--accent); color: white; font-weight: 580; border-color: transparent; padding-inline: 21px }
+button.primary:hover { filter: brightness(1.13) }
+:focus-visible { outline: 3px solid #6f9ded; outline-offset: 3px }
+output { color: var(--label); font-size: 13px; font-weight: 580 }
+img { width: 100%; border-radius: var(--radius); display: block }
+mark { font-weight: 570; color: var(--label); background: var(--soft); padding: 4px 10px; font-size: 12px; border-radius: 22px }
+@media (width < 460px) { main { padding: 8px } article { padding: 16px } }

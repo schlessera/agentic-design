@@ -1,0 +1,10 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -106,5 +106,5 @@
+       <fieldset style={group}>
+         <legend style={heading}>
+-          {p.modelLocked ? "Model for this chat · locked" : "Model"}
++          {p.modelLocked ? "Chat model · locked" : "Model"}
+         </legend>
+         <div style={{ maxHeight: "30vh", overflowY: "auto" }}>

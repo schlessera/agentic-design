@@ -1,0 +1,458 @@
+//! A source refresh builds a private comparison. Only the final transaction
+//! changes which baseline and alternatives the reviewer sees.
+use crate::{
+    delivery,
+    jobs::Jobs,
+    model::{Revision, Task},
+    server::Service,
+    source,
+    store::Store,
+    workflow::round_number,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::Write,
+    os::unix::fs::MetadataExt,
+    process::Command,
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+fn changes(store: &Store, task: &Task) -> Result<Value> {
+    let manifest = source::inspect(&task.checkout)?;
+    let branch = delivery::branch(&task.checkout)?;
+    compare(store, task, &manifest, &branch)
+}
+
+fn compare(store: &Store, task: &Task, manifest: &source::Manifest, branch: &str) -> Result<Value> {
+    let bytes = fs::read(store.root(task).join("manifest.json"))?;
+    let different = bytes != serde_json::to_vec(manifest)?;
+    let mut files = BTreeSet::new();
+    if different {
+        let before: Value = serde_json::from_slice(&bytes)?;
+        let now = serde_json::to_value(manifest)?;
+        for map in [&before, &now] {
+            for path in map["files"]
+                .as_object()
+                .context("Missing file manifest")?
+                .keys()
+            {
+                if before["files"][path] != now["files"][path] {
+                    files.insert(path.clone());
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "changed": different || branch != task.branch,
+        "changedFiles": files, "branch": branch, "head": manifest.head, "index": manifest.index,
+        "refresh": task.refresh
+    }))
+}
+
+pub fn ensure_current(store: &Store, task: &Task) -> Result<()> {
+    if !task.standalone {
+        ensure!(
+            task.refresh["status"] != "building" && changes(store, task)?["changed"] == false,
+            "Checkout changed. Wait for the refreshed comparison before reviewing or locking."
+        );
+    }
+    Ok(())
+}
+
+// Applying our own patch must not start a second round of builds or invalidate
+// its undo record. The delivery operation owns the checkout until undo.
+fn applied(store: &Store, task: &Task) -> Result<bool> {
+    let dir = store.root(task).join("deliveries");
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path().join("operation.json");
+        if path.is_file() {
+            let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
+            if plan["baselineId"] == task.revisions[0].id
+                && matches!(
+                    plan["status"].as_str(),
+                    Some("applying" | "applied" | "undoing")
+                )
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// No rehash of a large project on every UI poll. Porcelain v2 includes the
+// branch, HEAD, index blobs and paths. Stat dirty files too: a second save
+// usually leaves Git's status unchanged. Decisions always use full hashes.
+fn hint(task: &Task) -> Option<u64> {
+    let output = Command::new("git")
+        .current_dir(&task.checkout)
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--no-renames",
+            "--untracked-files=all",
+            "-z",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut hash = DefaultHasher::new();
+    task.revisions[0].id.hash(&mut hash);
+    output.stdout.hash(&mut hash);
+    for row in output.stdout.split(|b| *b == 0) {
+        let path = match row.first() {
+            None | Some(b'#') => continue,
+            Some(b'?') => row.get(2..)?,
+            Some(b'1') => row.splitn(9, |b| *b == b' ').nth(8)?,
+            _ => return None,
+        };
+        let file = task.checkout.join(std::str::from_utf8(path).ok()?);
+        if let Ok(meta) = file.symlink_metadata() {
+            (meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec()).hash(&mut hash);
+        }
+    }
+    Some(hash.finish())
+}
+
+struct Poll {
+    started: Instant,
+    hint: Option<u64>,
+}
+
+// An open workspace polls task.get. Coalesce polls across tabs and perform
+// Git work off the request path. Closed projects need no timer.
+pub fn watch(service: Arc<Service>, task: &Task) {
+    if task.standalone
+        || task.options["archive"].is_object()
+        || task.baseline && matches!(task.revisions[0].status.as_str(), "draft" | "building")
+    {
+        return;
+    }
+    static POLLS: LazyLock<Mutex<HashMap<String, Poll>>> = LazyLock::new(Mutex::default);
+    let mut polls = POLLS.lock().unwrap();
+    polls.retain(|_, p| p.started.elapsed() < Duration::from_secs(30));
+    if polls
+        .get(&task.id)
+        .is_some_and(|p| p.started.elapsed() < Duration::from_secs(1))
+    {
+        return;
+    }
+    let started = Instant::now();
+    let previous = polls
+        .insert(
+            task.id.clone(),
+            Poll {
+                started,
+                hint: None,
+            },
+        )
+        .and_then(|p| p.hint);
+    let task = task.clone();
+    std::thread::spawn(move || {
+        let current = hint(&task);
+        if (previous.is_none() || current != previous || task.refresh["stale"] == true)
+            && let Err(e) = refresh(&service.store, &service.jobs, &task, None, true)
+        {
+            eprintln!("Source refresh failed: {e:#}");
+            return;
+        }
+        if let Some(p) = POLLS.lock().unwrap().get_mut(&task.id)
+            && p.started == started
+        {
+            p.hint = current;
+        }
+    });
+}
+
+pub fn call(
+    store: &Store,
+    jobs: &Jobs,
+    task: &Task,
+    op: &str,
+    input: &Value,
+    private: bool,
+) -> Result<Value> {
+    ensure!(!task.standalone, "Choose a project with a Git checkout");
+    if op == "task.changes" {
+        return changes(store, task);
+    }
+    refresh(store, jobs, task, input["claimId"].as_str(), false)?;
+    store.view(&store.get(&task.id)?, private)
+}
+
+fn refresh(
+    store: &Store,
+    jobs: &Jobs,
+    original: &Task,
+    claim: Option<&str>,
+    auto: bool,
+) -> Result<()> {
+    let id = &original.id;
+    let lock = fs::File::create(store.root(original).join("refresh.lock"))?;
+    if auto {
+        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            return Ok(());
+        }
+    } else {
+        fs2::FileExt::lock_exclusive(&lock)?;
+    }
+    let task = store.get(id)?;
+    if claim.is_some() {
+        store.claimed(id, claim, None, |_| Ok(()))?;
+    }
+    let change = changes(store, &task).inspect_err(|error| {
+        let _ = store.update(id, |t| {
+            t.refresh =
+                json!({"status":"failed","error":format!("{error:#}"),"blocked":true,"stale":true});
+            Ok(())
+        });
+    })?;
+    if change["changed"] == false {
+        // A restart may have interrupted a build just as the edit was reverted.
+        if task.refresh["stale"] == true {
+            store.update(id, |t| {
+                t.refresh = Value::Null;
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
+    let guard = delivery::checkout_lock(store, &task)?;
+    if auto && applied(store, &task)? {
+        return Ok(());
+    }
+    let mut baseline = Revision::draft("Current".into(), None);
+    baseline.previous_id = Some(task.revisions[0].id.clone());
+    let mut next = vec![baseline];
+    let task = store.update(id, |t| {
+        ensure!(
+            t.revisions[0].id == task.revisions[0].id && t.checkout == task.checkout,
+            "The project changed. Retry refresh."
+        );
+        t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
+        t.refresh = json!({"status":"building","buildingId":next[0].id, "blocked":true,
+            "stale":true, "changedFiles":change["changedFiles"]});
+        Ok(t.clone())
+    })?;
+    drop(guard);
+    let result = rebuild(store, jobs, &task, &mut next, claim);
+    if let Err(error) = &result {
+        store.update(id, |t| {
+            if t.refresh["buildingId"] == next[0].id {
+                t.refresh = json!({"status":"failed","error":format!("{error:#}"),
+                    "blocked":true, "stale":true, "changedFiles":change["changedFiles"]});
+            }
+            Ok(())
+        })?;
+        for r in next {
+            let _ = fs::remove_dir_all(store.root(&task).join(r.id));
+            if let Some(attempt) = r.attempt {
+                let _ = fs::remove_dir_all(store.root(&task).join(&attempt));
+                let _ = fs::remove_dir_all(store.home.join("jobs").join(attempt));
+            }
+        }
+    }
+    result
+}
+
+fn active(task: &Task) -> Vec<&Revision> {
+    let round = task
+        .revisions
+        .iter()
+        .filter(|r| !r.superseded)
+        .filter_map(|r| round_number(&r.label))
+        .max();
+    let locked = task
+        .locked_id
+        .as_deref()
+        .and_then(|key| task.revision(key).ok());
+    task.revisions
+        .iter()
+        .filter(|r| {
+            r.label != "Current"
+                && !r.superseded
+                && (r.visible() || r.refreshed && r.editable())
+                && (round_number(&r.label) == round
+                    || locked.is_some_and(|l| l.label == r.label)
+                    || task.pending_lock["revisionId"] == r.id
+                    || task.pending_lock["replacementId"] == r.id)
+        })
+        .collect()
+}
+
+fn replay(store: &Store, task: &Task, old: &Revision, new: &Revision) -> Result<()> {
+    // When the previous refresh failed, try the last working design against
+    // this snapshot. Never treat a failed or partial replay as the design.
+    let mut design = old;
+    for _ in 0..task.revisions.len() {
+        if design.visible() {
+            break;
+        }
+        design = task.revision(
+            design
+                .previous_id
+                .as_deref()
+                .context("Missing previous design")?,
+        )?;
+    }
+    ensure!(
+        design.visible(),
+        "No working design in this revision's history"
+    );
+    let patch = store
+        .root(task)
+        .join(design.attempt.as_ref().context("Missing design attempt")?)
+        .join("changes.patch");
+    let dest = store.working_copy(task, new);
+    fs::create_dir(dest.parent().unwrap())?;
+    source::copy_tree(&store.snapshot(task, &task.revisions[0]), &dest)?;
+    let out = Command::new("git")
+        .current_dir(&dest)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_CEILING_DIRECTORIES", dest.parent().unwrap())
+        .args(["apply", "--no-index", "--whitespace=nowarn", "--"])
+        .arg(patch)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "Design conflict in {}. Inspect the previous revision. {}",
+        old.label,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+fn rebuild(
+    store: &Store,
+    jobs: &Jobs,
+    task: &Task,
+    next: &mut Vec<Revision>,
+    claim: Option<&str>,
+) -> Result<()> {
+    let root = store.root(task);
+    let dir = root.join(&next[0].id);
+    fs::create_dir(&dir)?;
+    let manifest = source::capture(&task.checkout, &dir.join("source"))?;
+    let branch = delivery::branch(&task.checkout)?;
+    let captured = compare(store, task, &manifest, &branch)?;
+    ensure!(
+        captured["changed"] == true,
+        "Source edit was reverted. Retry."
+    );
+    let mut staged = task.clone();
+    staged.revisions[0] = next[0].clone();
+    for old in active(task) {
+        let mut r = Revision::draft(old.label.clone(), old.parent.clone());
+        r.base_id = Some(next[0].id.clone());
+        r.previous_id = Some(old.id.clone());
+        r.refreshed = true;
+        r.views = old.views.clone();
+        if (old.screen_review.is_some() || task.view == "screen")
+            && !r.views.iter().any(|v| v == "screen")
+        {
+            r.views.push("screen".into());
+        }
+        r.references = old.references.clone();
+        r.title = old.title.clone();
+        r.intent = old.intent.clone();
+        next.push(r);
+    }
+    for r in next.iter_mut() {
+        let result = if r.refreshed {
+            let old = task.revision(r.previous_id.as_ref().unwrap())?;
+            replay(store, &staged, old, r).and_then(|_| jobs.build_refresh(store, &staged, r))
+        } else if task.baseline {
+            jobs.build_refresh(store, &staged, r)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = result {
+            Jobs::record_failure(r, task.execution == "container", &e);
+        }
+    }
+    // Never switch a comparison after another checkout save or a new round.
+    let _guard = delivery::checkout_lock(store, task)?;
+    source::verify(&task.checkout, &manifest)?;
+    ensure!(
+        branch == delivery::branch(&task.checkout)?,
+        "Branch changed during refresh. Retry."
+    );
+    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    file.write_all(&serde_json::to_vec(&manifest)?)?;
+    let publish = |t: &mut Task| {
+        ensure!(
+            t.refresh["buildingId"] == next[0].id
+                && t.checkout == task.checkout
+                && t.revisions[0].id == task.revisions[0].id
+                && active(t)
+                    .iter()
+                    .map(|r| &r.id)
+                    .eq(active(task).iter().map(|r| &r.id)),
+            "Comparison changed during refresh. Retry."
+        );
+        t.head = manifest.head;
+        t.index = manifest.index;
+        t.branch = branch;
+        t.refresh["changedFiles"] = captured["changedFiles"].clone();
+        publish_comparison(t, next)?;
+        file.persist(root.join("manifest.json"))?;
+        Ok(())
+    };
+    if claim.is_some() {
+        store.claimed(&task.id, claim, None, publish)
+    } else {
+        store.update(&task.id, publish)
+    }
+}
+
+fn publish_comparison(t: &mut Task, next: &[Revision]) -> Result<()> {
+    let mut replacements = vec![];
+    for r in next {
+        let old = r.previous_id.as_deref().unwrap();
+        t.edit(old)?.superseded = true;
+        replacements
+            .push(json!({"label":r.label,"previousId":old,"revisionId":r.id,"status":r.status}));
+        if t.pending_lock["revisionId"] == old || t.pending_lock["replacementId"] == old {
+            t.pending_lock["stale"] = json!(true);
+            t.pending_lock["replacementId"] = json!(r.id);
+        }
+        for event in &mut t.events {
+            if matches!(event.kind.as_str(), "recheck" | "verify")
+                && event.revision_id.as_deref() == Some(old)
+                && event.status != "acted"
+            {
+                event.status = "acted".into();
+                event.status_note =
+                    Some("Source changed. Review the replacement before locking.".into());
+            }
+        }
+    }
+    // A refresh never authorizes moving a lock. Keep the old evidence and
+    // make every affected state require fresh verification on the next lock.
+    if t.locked_id.is_some() {
+        for case in &mut t.cases {
+            if case.status == "ready" {
+                case.status = "pending".into();
+            }
+        }
+    }
+    t.revisions.insert(0, next[0].clone());
+    t.revisions.extend_from_slice(&next[1..]);
+    t.refresh = json!({"status":"ready","blocked":false,"stale":false,
+        "changedFiles":t.refresh["changedFiles"], "replacements":replacements});
+    Ok(())
+}

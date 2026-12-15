@@ -1,0 +1,85 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -102,9 +102,13 @@
+       aria-label={p.phone ? undefined : "Model and effort"}
+       onKeyDown={p.phone ? undefined : keys}
+-      style={{ maxHeight: p.phone ? "calc(85vh - 90px)" : "72vh", overflowY: "auto" }}
++      style={{
++        maxHeight: p.phone ? "calc(85vh - 90px)" : "72vh",
++        overflowY: "auto",
++        display: p.modelLocked ? "grid" : undefined,
++      }}
+     >
+       <fieldset style={group}>
+         <legend style={heading}>
+-          Model{p.modelLocked ? " · fixed for this conversation" : ""}
++          Model{p.modelLocked ? " · fixed for this chat" : ""}
+         </legend>
+         <div style={{ maxHeight: "30vh", overflowY: "auto" }}>
+@@ -167,6 +171,13 @@
+       {p.effortLevels?.length ? (
+         <>
+-          <fieldset style={{ ...group, borderTop: `1px solid ${color.edge}`, marginTop: 8 }}>
+-            <legend style={heading}>Effort · next message</legend>
++          <fieldset
++            style={{
++              ...group,
++              gridRow: 1,
++              borderTop: `1px solid ${color.edge}`,
++              marginTop: 8,
++            }}
++          >
++            <legend style={heading}>Next send · effort</legend>
+             {[null, ...p.effortLevels].map((level) => (
+               <label key={level ?? "default"} style={row}>
+@@ -207,10 +218,11 @@
+           <p
+             style={{
+-              margin: "10px 8px 4px",
++              gridRow: 2,
++              margin: "6px 8px 4px",
+               font: `400 11px/1.55 ${font.body}`,
+               color: color.inkDim,
+             }}
+           >
+-            After sending, effort returns to the default.
++            Only this message uses the override.
+           </p>
+         </>
+diff --git a/packages/ui-kit/src/chrome/Composer.tsx b/packages/ui-kit/src/chrome/Composer.tsx
+--- a/packages/ui-kit/src/chrome/Composer.tsx
++++ b/packages/ui-kit/src/chrome/Composer.tsx
+@@ -114,4 +114,5 @@
+   /** Accessible explanation when the requested detail is unsupported. */
+   providerDetailExplanation?: string;
++  nextEffort?: string;
+   providerExpanded?: boolean;
+   providerControls?: string;
+@@ -467,4 +468,15 @@
+             >
+               <span style={{ width: 9, height: 9, borderRadius: 2, background: color.onFill }} />
++            </span>
++          ) : null}
++          {showSend && p.nextEffort ? (
++            <span
++              style={{
++                font: `500 11px/1.5 ${font.mono}`,
++                color: accent.amber.ink,
++                textAlign: "right",
++              }}
++            >
++              Next · {p.nextEffort}
+             </span>
+           ) : null}
+diff --git a/packages/ui-react/src/components/chat/composer-view.tsx b/packages/ui-react/src/components/chat/composer-view.tsx
+--- a/packages/ui-react/src/components/chat/composer-view.tsx
++++ b/packages/ui-react/src/components/chat/composer-view.tsx
+@@ -493,4 +493,7 @@
+           provider={p.provider?.label}
+           providerDetail={p.provider?.selectedEffort}
++          nextEffort={
++            p.provider?.effortLevels?.length ? (p.provider.selectedEffort ?? "default") : undefined
++          }
+           providerDetailExplanation={p.provider?.effortExplanation}
+           providerExpanded={p.provider?.menuOpen}

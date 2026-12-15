@@ -1,0 +1,84 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -41,4 +41,7 @@
+   const panel = useRef<HTMLDivElement>(null);
+   const selected = p.selectedEffort ?? null;
++  const guided = Boolean(p.modelLocked && p.effortLevels?.length);
++  const [inspectModel, setInspectModel] = useState(false);
++  const showModels = guided && inspectModel;
+   const [preview, setPreview] = useState({ base: selected, level: selected });
+   const navigatingEffort = useRef(false);
+@@ -47,5 +50,9 @@
+     previewEffort === null || p.effortLevels?.includes(previewEffort) ? previewEffort : selected;
+   useEffect(() => {
+-    if (p.phone) return;
++    if (showModels) {
++      panel.current?.querySelector<HTMLButtonElement>("button[data-next]")?.focus();
++      return;
++    }
++    if (p.phone && !guided) return;
+     (
+       panel.current?.querySelector<HTMLElement>(
+@@ -56,5 +63,5 @@
+       )
+     )?.focus();
+-  }, [p.phone]);
++  }, [p.phone, showModels, guided]);
+   function keys(e: KeyboardEvent<HTMLDivElement>) {
+     if (e.key === "Escape") {
+@@ -66,5 +73,5 @@
+     const stops = [
+       ...(panel.current?.querySelectorAll<HTMLElement>(
+-        'input:not(:disabled)[tabindex="0"], button[data-locked-action], [role="button"][tabindex="0"]',
++        'input:not(:disabled)[tabindex="0"], button, [role="button"][tabindex="0"]',
+       ) ?? []),
+     ];
+@@ -104,11 +111,22 @@
+       style={{ maxHeight: p.phone ? "calc(85vh - 90px)" : "72vh", overflowY: "auto" }}
+     >
++      {guided && !showModels ? (
++        <button
++          type="button"
++          className="bk-control bk-control-inset"
++          style={{ ...row, width: "100%", color: accent.teal.ink }}
++          onClick={() => setInspectModel(true)}
++        >
++          ‹ Review chat model
++        </button>
++      ) : null}
+       <fieldset style={group}>
+         <legend style={heading}>
+-          Model{p.modelLocked ? " · fixed for this conversation" : ""}
++          {showModels ? "1 of 2 · " : ""}Model{p.modelLocked ? " · fixed for this conversation" : ""}
+         </legend>
+         <div style={{ maxHeight: "30vh", overflowY: "auto" }}>
+           {p.models.map((model, index) => {
+             const checked = model.id === p.selectedModelId;
++            if (guided && !showModels && !checked && p.selectedModelId) return null;
+             return (
+               <label
+@@ -165,8 +183,21 @@
+         </button>
+       ) : null}
+-      {p.effortLevels?.length ? (
++      {showModels ? (
++        <button
++          type="button"
++          data-next=""
++          className="bk-control bk-control-inset"
++          style={{ ...row, width: "100%", color: accent.amber.ink }}
++          onClick={() => setInspectModel(false)}
++        >
++          Choose effort for the next message ›
++        </button>
++      ) : null}
++      {p.effortLevels?.length && !showModels ? (
+         <>
+           <fieldset style={{ ...group, borderTop: `1px solid ${color.edge}`, marginTop: 8 }}>
+-            <legend style={heading}>Effort · next message</legend>
++            <legend style={heading}>
++              {guided ? "2 of 2 · " : ""}Effort · next message
++            </legend>
+             {[null, ...p.effortLevels].map((level) => (
+               <label key={level ?? "default"} style={row}>

@@ -1,0 +1,46 @@
+diff --git a/packages/ui-kit/src/chrome/ModelPicker.tsx b/packages/ui-kit/src/chrome/ModelPicker.tsx
+--- a/packages/ui-kit/src/chrome/ModelPicker.tsx
++++ b/packages/ui-kit/src/chrome/ModelPicker.tsx
+@@ -154,8 +154,26 @@
+       {p.effortLevels?.length ? (
+         <>
+-          <fieldset style={{ ...group, borderTop: `1px solid ${color.edge}`, marginTop: 8 }}>
+-            <legend style={heading}>Effort · next message</legend>
++          <fieldset
++            style={{
++              ...group,
++              marginTop: 8,
++              display: "flex",
++              flexWrap: "wrap",
++              gap: 4,
++            }}
++          >
++            <legend style={heading}>Next message · choose effort</legend>
+             {[null, ...p.effortLevels].map((level) => (
+-              <label key={level ?? "default"} style={row}>
++              <label
++                key={level ?? "default"}
++                style={{
++                  ...row,
++                  overflowWrap: "anywhere",
++                  borderRadius: 24,
++                  background: currentEffort === level ? token("chip-tint-amber") : color.surface,
++                  gap: 6,
++                  padding: "0 10px",
++                }}
++              >
+                 <input
+                   data-effort=""
+@@ -194,10 +212,10 @@
+           <p
+             style={{
+-              margin: "10px 8px 4px",
++              margin: "6px 8px 4px",
+               font: `400 11px/1.55 ${font.body}`,
+               color: color.inkDim,
+             }}
+           >
+-            After sending, effort returns to the default.
++            Resets to default when the message is accepted.
+           </p>
+         </>

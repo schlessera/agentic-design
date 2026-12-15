@@ -1,0 +1,116 @@
+diff --git a/packages/ui-kit/stories/chrome/ModelPicker.stories.tsx b/packages/ui-kit/stories/chrome/ModelPicker.stories.tsx
+--- a/packages/ui-kit/stories/chrome/ModelPicker.stories.tsx
++++ b/packages/ui-kit/stories/chrome/ModelPicker.stories.tsx
+@@ -116,2 +116,26 @@
+   },
+ });
++
++/** The next message has an override while the chat model and handoff remain locked. */
++export const PinnedOverride = PinnedHandoffUnavailable.extend({
++  args: {
++    effortLevels: ["medium", "high"],
++    defaultEffort: "medium",
++    selectedEffort: "high",
++  },
++  play: async ({ canvas, userEvent, args }) => {
++    const high = canvas.getByRole("radio", { name: "high" });
++    await waitFor(() => expect(high).toHaveFocus());
++    await expect(high).toBeChecked();
++    await expect(canvas.getByRole("radio", { name: "Claude Opus 5.5" })).toBeDisabled();
++    await expect(canvas.getByRole("group", { name: "Effort · next message only" }))
++      .toHaveAccessibleDescription("Resets to default when the message is accepted.");
++    const action = canvas.getByRole("button", { name: "Continue on another backend" });
++    await expect(action).toHaveAccessibleDescription(/new linked chat.*no other backend set up/);
++    await userEvent.tab();
++    await expect(action).toHaveFocus();
++    await userEvent.keyboard("{Enter} ");
++    await userEvent.click(action);
++    await expect(args.lockedAction!.onSelect).not.toHaveBeenCalled();
++  },
++});
+diff --git a/packages/ui-react/tests/render/handoff-entry.test.tsx b/packages/ui-react/tests/render/handoff-entry.test.tsx
+--- a/packages/ui-react/tests/render/handoff-entry.test.tsx
++++ b/packages/ui-react/tests/render/handoff-entry.test.tsx
+@@ -9,5 +9,5 @@
+ import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+ import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
+-import { createElement, forwardRef, type ReactNode } from "react";
++import { createElement, forwardRef, isValidElement, type ReactNode } from "react";
+ 
+ import { BrainUiProvider } from "../../src/root-context.js";
+@@ -165,5 +165,5 @@
+   const view = render(
+     <BrainUiProvider root={root}>
+       {ui}
+-      <HandoffSheet />
++      {isValidElement(ui) && ui.type === ChatPage ? null : <HandoffSheet />}
+     </BrainUiProvider>,
+@@ -308,2 +308,43 @@
+   });
+ });
++
++test("the locked picker opens review before creating a linked chat and keeps the original", async () => {
++  AVAILABLE.push(CODEX);
++  try {
++    const { entry, root, socket } = await entryPoints["the locked model picker"]();
++    expect(entry.textContent).toContain("starts a new linked chat");
++    const original = root.stores.chat.getState().buffers[SESSION.id]!.messages;
++    fireEvent.click(entry);
++    await tick();
++    const review = within(document.body);
++    expect(review.getByLabelText("Handoff · edit freely")).toBeTruthy();
++    expect(socket.frames().some((f) => f.type === "chat_message")).toBe(false);
++    fireEvent.click(review.getByRole("button", { name: "Start new chat on Codex" }));
++    const sends = socket.frames().filter((f) => f.type === "chat_message");
++    expect(sends).toHaveLength(1);
++    const sent = sends[0]!;
++    expect(sent).toMatchObject({
++      providerId: CODEX.id,
++      source: "handoff",
++      handoff: { sourceSessionId: SESSION.id },
++    });
++    act(() =>
++      root.connection.handleServerMessage({
++        type: "session_info",
++        sessionId: "linked",
++        isNew: true,
++        backendId: "pi",
++        providerId: CODEX.id,
++        draftId: sent.draftId,
++        requestId: sent.requestId,
++      }),
++    );
++    const chat = root.stores.chat.getState();
++    expect(chat.activeSessionId).toBe("linked");
++    expect(chat.buffers.linked!.messages[0]).toMatchObject({ source: "handoff" });
++    expect(chat.buffers[SESSION.id]!.messages).toEqual(original);
++    expect(root.stores.handoff.getState().forward[SESSION.id]?.[0]?.sessionId).toBe("linked");
++  } finally {
++    AVAILABLE.pop();
++  }
++});
+diff --git a/packages/ui-react/tests/render/smoke-composer.test.tsx b/packages/ui-react/tests/render/smoke-composer.test.tsx
+--- a/packages/ui-react/tests/render/smoke-composer.test.tsx
++++ b/packages/ui-react/tests/render/smoke-composer.test.tsx
+@@ -495,4 +495,21 @@
+   }
+ 
++  test("Escape from the picker returns focus to the composer model button", async () => {
++    const h = await mounted();
++    try {
++      const trigger = h.view.getByRole("button", { name: /^Model —/ });
++      fireEvent.click(trigger);
++      const model = h.view.getByRole("radio", { name: "Claude" });
++      expect(document.activeElement).toBe(model);
++      expect(h.view.container.querySelector("[data-locked-action]")).toBeNull();
++      fireEvent.keyDown(model, { key: "Escape" });
++      await act(() => new Promise<void>((resolve) => setTimeout(resolve, 5)));
++      expect(trigger.getAttribute("aria-expanded")).toBe("false");
++      expect(document.activeElement).toBe(trigger);
++    } finally {
++      h.done();
++    }
++  });
++
+   test("a send empties the field into its snapshot; refusal gives draft and effort back; acknowledgement consumes them", async () => {
+     const h = await mounted();
