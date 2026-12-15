@@ -384,7 +384,7 @@ test('AC23 · losing the marker releases the connection and keeps the original f
   const page = await browser.newPage()
   page.setDefaultTimeout(6000)
   await page.goto(task.url)
-  const reconnect = page.getByRole('button', { name: 'original Codex thread' })
+  const reconnect = page.getByRole('button', { name: 'original T3 thread' })
   const e = await call('feedback.submit', {
     taskId, revisionId: current.id, requestId: 'change', text: 'Change the heading',
   })

@@ -23,7 +23,7 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   const thread = {
     projectId: "project", threadId: "thread", worktreePath: process.argv[3] ? process.cwd() : null, archived: false,
     title: "Chooser", readOnly: process.argv[2] === "readonly",
-    status: "running", pendingRequestCount: 0, providerInstanceId: "codex",
+    status: "running", pendingRequestCount: 0, providerInstanceId: process.argv[2] === "claude" ? "claudeAgent" : "codex",
     pendingQuestionRequestIds: process.argv[2] === "held" && reads > 0 ? ["hold"] : [],
   };
   let data;

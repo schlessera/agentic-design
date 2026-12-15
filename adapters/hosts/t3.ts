@@ -30,6 +30,12 @@ export type ThreadPage = {
 
 export type Tools = <T>(name: string, input: object, signal?: AbortSignal) => Promise<T>;
 
+// T3 provider instances whose threads accept queued design requests.
+const agents = new Set(["codex", "claudeAgent"]);
+export function supportedAgent(thread: Pick<ThreadPage["thread"], "providerInstanceId">) {
+  return agents.has(thread.providerInstanceId);
+}
+
 export function waitingForInput(thread: ThreadPage["thread"]) {
   return thread.status === "waiting" || thread.pendingRequestCount !== 0 ||
     !!thread.pendingQuestionRequestIds?.length;
@@ -84,8 +90,8 @@ export function t3Destination(task: Task, environmentId: string, projectId: stri
         ...target, beforePosition, limit: 100, maxCharsPerItem: 4000,
       });
       const { thread } = page;
-      if (thread.projectId !== projectId || thread.archived || thread.readOnly || thread.providerInstanceId !== "codex") {
-        throw new BindingError("Expected a writable Codex thread in the selected T3 project");
+      if (thread.projectId !== projectId || thread.archived || thread.readOnly || !supportedAgent(thread)) {
+        throw new BindingError("Expected a writable Codex or Claude thread in the selected T3 project");
       }
       checkTask(task, "t3", thread.threadId, thread.worktreePath ?? project.workspaceRoot);
       waiting ||= waitingForInput(thread);

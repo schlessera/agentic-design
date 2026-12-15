@@ -155,8 +155,10 @@ test("T3 can use installed mcp-remote. Wrong checkout, marker, host and invalid 
   const run = (cwd: string, ...extra: string[]) => exec(binary, [...args, ...extra], { cwd, env: p.env, timeout: 8000 });
   await assert.rejects(run(p.state, "--marker", "marker", ...proxy), /in this checkout/);
   await assert.rejects(run(p.checkout, "--marker", "other", ...proxy), /Missing design marker/);
-  await assert.rejects(run(p.checkout, "--marker", "marker", ...proxy, "readonly"), /writable Codex/);
-  await assert.rejects(run(p.checkout, "--url", "http://example.test/mcp"), /HTTPS or localhost/);
+  await assert.rejects(run(p.checkout, "--marker", "marker", ...proxy, "readonly"), /writable Codex or Claude/);
+  for (const url of ["http://example.test/mcp", "http://192.168.1.4:3773/mcp", "http://100.128.0.1/mcp", "http://evil.ts.net.example/mcp"]) {
+    await assert.rejects(run(p.checkout, "--url", url), /HTTPS, loopback or Tailscale/);
+  }
   symlinkSync(process.execPath, join(p.state, "node"));
   writeFileSync(join(p.state, "npx"), '#!/bin/sh\necho attempted > "$DESIGN_HOME/downloaded"\n', { mode: 0o700 });
   await assert.rejects(exec(binary, [...args, "--url", "http://localhost:9000/mcp"], {
@@ -174,6 +176,22 @@ exec "${process.execPath}" "${fixture}"
     connected: true, host: "t3", mode: "persistent", sessionId: "thread",
   });
   await assert.rejects(run(p.checkout, "--marker", "marker", ...proxy), /unconnected design/);
+  assert.equal(await listener.stop(), 0);
+});
+
+test("T3 connects a Claude thread over a Tailscale HTTP URL with mcp-remote's private-network flag", { timeout: 25_000 }, async t => {
+  const p = setup(t);
+  const taskId = await p.open();
+  const url = "http://100.105.104.36:3773/mcp";
+  writeFileSync(join(p.state, "mcp-remote"), `#!/bin/sh
+test "$1" = ${url} && test "$2" = --allow-http && test $# = 2 || exit 1
+exec "${process.execPath}" "${fixture}" claude
+`, { mode: 0o700 });
+  const listener = p.launch(["t3", "--environment", "env", "--project", "project", "--thread", "thread",
+    "--task", taskId, "--marker", "marker", "--url", url]);
+  await listener.waitFor(/Connected to the bound T3/);
+  assert.match(listener.log(), /Claude thread · Chooser/);
+  assert.partialDeepStrictEqual(await p.call("task.get", { taskId }), { connected: true, host: "t3", sessionId: "thread" });
   assert.equal(await listener.stop(), 0);
 });
 

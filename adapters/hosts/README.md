@@ -3,7 +3,7 @@
 Connect your coding agent so canvas feedback routes directly into the right coding session, carries exact revision and region references, and survives disconnects without losing work.
 
 [Guided connection](#guided-connection) ·
-[Codex in T3 Code](#codex-in-t3-code) ·
+[Codex or Claude in T3 Code](#codex-or-claude-in-t3-code) ·
 [Pi terminal](#pi-terminal) ·
 [Managed Pi](#managed-pi-process) ·
 [Switch agents](#continue-a-saved-design-with-another-agent) ·
@@ -44,12 +44,12 @@ If you ran `design init` and chose a preferred feedback host, running `design co
 
 ---
 
-## Codex in T3 Code
+## Codex or Claude in T3 Code
 
-Connect a writable Codex conversation in T3 Code so canvas feedback queues cleanly onto that thread and pauses automatically while T3 has an open question or approval waiting.
+Connect a writable Codex or Claude conversation in T3 Code so canvas feedback queues cleanly onto that thread and pauses automatically while T3 has an open question or approval waiting.
 
-1. **Open the thread and run the wizard.** Open a writable Codex conversation for this checkout in T3 Code, then run `design connect t3` from the checkout root and pick the design. Copy the environment's **MCP URL** from **Settings → Sharing & access** when prompted (use HTTPS or a loopback URL, with no credentials embedded in the URL).
-2. **Sign in through `mcp-remote`.** The listener uses your installed `mcp-remote` (or offers to run `mcp-remote@0.18.3` via `npx` after your approval in an interactive terminal). Follow the proxy's sign-in prompts to allow reading projects/threads and queuing turns at the thread's permission level.
+1. **Open the thread and run the wizard.** Open a writable Codex or Claude conversation for this checkout in T3 Code, then run `design connect t3` from the checkout root and pick the design. Give the environment's **MCP URL** when prompted, with no credentials embedded. It must use HTTPS, or plain HTTP on loopback or a Tailscale address (`100.64.0.0/10`, `fd7a:115c:a1e0::/48` or `*.ts.net`), for example `http://100.x.y.z:3773/mcp` for a T3 server on your tailnet. The listener then passes `--allow-http` to `mcp-remote`.
+2. **Sign in through `mcp-remote`.** The listener uses your installed `mcp-remote` (or offers to run `mcp-remote@0.18.3` via `npx` after your approval in an interactive terminal). Follow the proxy's sign-in prompts to allow reading projects/threads and queuing turns at the thread's permission level. The proxy waits for the sign-in redirect on `localhost` of the machine running the listener. When you approve from a browser on another machine, forward that port (for example `ssh -L PORT:127.0.0.1:PORT`) or open the final redirect URL on the listener's machine.
 3. **Confirm pairing.** Verify the environment, project, and thread, then resolve any open questions or approvals in T3. Type `yes` to queue a short pairing message into the thread (which can start a paid turn), press `Enter` to paste the displayed marker yourself, or type `q` to cancel.
 4. **Keep the listener open.** Wait for the connected confirmation (if T3 takes more than 15 seconds, check whether the message is already queued before pasting manually). Leave the terminal open while reviewing on the canvas; press `Ctrl+C` to disconnect.
 
@@ -63,7 +63,7 @@ Connect a writable Codex conversation in T3 Code so canvas feedback queues clean
 
 <br>
 
-Uses T3 Code's [outside-agent MCP interface](https://github.com/pingdotgg/t3code/blob/25673d88e3d1f98103ba8bc3e561832bb9e1203f/docs/user/outside-agents.md). Select a writable Codex thread owning this checkout (standard provider instance ID `codex`), its environment ID, and project ID.
+Uses T3 Code's [outside-agent MCP interface](https://github.com/pingdotgg/t3code/blob/25673d88e3d1f98103ba8bc3e561832bb9e1203f/docs/user/outside-agents.md). Select a writable Codex or Claude thread owning this checkout (provider instance ID `codex` or `claudeAgent`), its environment ID, and project ID.
 
 Generate a unique task marker (`node -p 'crypto.randomUUID()'`) and put `[agentic-design:YOUR_MARKER]` on its own line near the start of a message in that thread (the marker is a task identifier, never a secret). Set `THREAD` and `MARKER` without brackets.
 
@@ -140,7 +140,7 @@ node "$APP/adapters/hosts/pi-rpc.ts" watch TASK_ID
 
 If the original coding conversation closes or disappears, leave the saved design open. Once its listener disconnects or its lease expires, Studio shows **Choose another agent** for unfinished requests.
 
-1. Connect a Pi session or Codex thread in the same checkout.
+1. Connect a Pi session or T3 Code thread in the same checkout.
 2. Optionally flag it in the chooser from the CLI:
    ```sh
    design offer CONNECTED_TASK_ID SAVED_TASK_ID
