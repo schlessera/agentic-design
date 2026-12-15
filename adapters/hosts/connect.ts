@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { available } from "../../scripts/onboard-config.ts";
 import { BindingError, call } from "./inbox.ts";
-import { listenT3, waitingForInput, type DesignTask, type ThreadPage, type Tools } from "./t3.ts";
+import { listenT3, supportedAgent, waitingForInput, type DesignTask, type ThreadPage, type Tools } from "./t3.ts";
 
 const help = `Connect a design in the current checkout to a coding session.
 
@@ -24,10 +24,11 @@ task reconnects only to the same coding session with its original mode.
 Canvas requests can start model turns and incur charges.
 
 T3 uses the installed mcp-remote with T3_MCP_URL, --url or a prompted URL.
+The URL must use HTTPS, or HTTP on loopback or a Tailscale address.
 If missing, a terminal can offer to run a pinned proxy via npx after approval.
 Alternatively, supply an authorized stdio proxy after --. Select a writable
-Codex conversation and approve a pairing message, paste one yourself or
-use --marker with an existing value. Ctrl+C disconnects the listener.
+Codex or Claude conversation and approve a pairing message, paste one yourself
+or use --marker with an existing value. Ctrl+C disconnects the listener.
 Pi opens a terminal with the design extension and connects the selected task.`;
 
 const checkout = realpathSync(process.cwd());
@@ -151,7 +152,7 @@ async function pages<T>(tools: Tools, name: "projects" | "threads", params: obje
 }
 
 function writable(thread: Thread, projectId: string) {
-  return thread.projectId === projectId && thread.providerInstanceId === "codex" && !thread.archived && !thread.readOnly;
+  return thread.projectId === projectId && supportedAgent(thread) && !thread.archived && !thread.readOnly;
 }
 
 async function chooseThread(tools: Tools, environmentId: string, projectId?: string) {
@@ -165,9 +166,21 @@ async function chooseThread(tools: Tools, environmentId: string, projectId?: str
   }
   const threads = (await pages<Thread>(tools, "threads", { environmentId, projectId }))
     .filter(t => writable(t, projectId));
-  if (!threads.length) throw new Error("Open a writable Codex thread in this T3 project and try again.");
-  return choose("Choose a Codex thread in this checkout", threads,
-    t => `${label(t.title || "Untitled")} · ${label(t.branch || "no branch")} · ${label(t.status)} · ${label(t.threadId).slice(-8)}`);
+  if (!threads.length) throw new Error("Open a writable Codex or Claude thread in this T3 project and try again.");
+  return choose("Choose a Codex or Claude thread in this checkout", threads,
+    t => `${label(t.title || "Untitled")} · ${agentName(t)} · ${label(t.branch || "no branch")} · ${label(t.status)} · ${label(t.threadId).slice(-8)}`);
+}
+
+function agentName(thread: Pick<Thread, "providerInstanceId">) {
+  return thread.providerInstanceId === "codex" ? "Codex" : "Claude";
+}
+
+// A T3 server reached over its Tailscale address is often plain HTTP. The
+// tailnet's WireGuard tunnel encrypts that traffic, unlike other networks.
+function tailnet(hostname: string) {
+  const v4 = /^100\.(\d+)\.\d+\.\d+$/.exec(hostname);
+  return (!!v4 && Number(v4[1]) >= 64 && Number(v4[1]) <= 127) ||
+    /^\[fd7a:115c:a1e0:/i.test(hostname) || /^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/i.test(hostname);
 }
 
 async function proxyCommand(options: Options) {
@@ -175,11 +188,14 @@ async function proxyCommand(options: Options) {
   const raw = options.url || process.env.T3_MCP_URL ||
     await ask("Paste the MCP URL from T3 Settings → Sharing & access.");
   const url = URL.parse(raw);
+  const loopback = !!url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
   if (!url || url.username || url.password || url.search || url.hash ||
-      (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
-    throw new Error("Use an HTTPS or localhost T3 MCP URL without credentials, query or fragment.");
+      (url.protocol !== "https:" && !(url.protocol === "http:" && (loopback || tailnet(url.hostname))))) {
+    throw new Error("Use an HTTPS, loopback or Tailscale T3 MCP URL without credentials, query or fragment.");
   }
-  if (available("mcp-remote")) return ["mcp-remote", url.href];
+  // mcp-remote refuses plain HTTP beyond loopback unless told it is a private network.
+  const target = url.protocol === "http:" && !loopback ? [url.href, "--allow-http"] : [url.href];
+  if (available("mcp-remote")) return ["mcp-remote", ...target];
   if (!process.stdin.isTTY || !available("npx")) {
     throw new Error("Install mcp-remote on PATH or supply an authorized stdio proxy after --.");
   }
@@ -187,7 +203,7 @@ async function proxyCommand(options: Options) {
   if (await ask(`mcp-remote is missing. Allow npx to download and run ${version} for this connection? Type yes to approve.`) !== "yes") {
     throw new Error("Canceled.");
   }
-  return ["npx", "--yes", version, url.href];
+  return ["npx", "--yes", version, ...target];
 }
 
 function allowPairing(thread: ThreadPage["thread"]) {
@@ -260,14 +276,14 @@ async function t3(options: Options, task: DesignTask) {
     const { thread } = await tools<ThreadPage>("t3_thread_read", { ...target, limit: 1 }, signal);
     const projectId = options.project ?? choice?.projectId ?? thread.projectId;
     if (!sessionId || thread.threadId !== sessionId || !writable(thread, projectId)) {
-      throw new Error("Select a writable Codex thread in the chosen project.");
+      throw new Error("Select a writable Codex or Claude thread in the chosen project.");
     }
     const project = await tools<Project>("t3_project_read", { environmentId, projectId });
     if (project.id !== projectId || project.archivedAt || project.deletedAt ||
         !samePath(thread.worktreePath ?? project.workspaceRoot, checkout)) {
       throw new Error("The selected thread uses a different checkout or inactive project. Choose the thread owning this directory.");
     }
-    console.error(`T3 project · ${label(project.title || projectId)}\nCodex thread · ${label(thread.title || sessionId)} · ${label(sessionId)}`);
+    console.error(`T3 project · ${label(project.title || projectId)}\n${agentName(thread)} thread · ${label(thread.title || sessionId)} · ${label(sessionId)}`);
     let marker = options.marker ?? task.marker;
     if (!resume && !options.marker) {
       allowPairing(thread);
