@@ -7,7 +7,7 @@ import {
   ScanSearch, ShieldCheck, Smartphone, Sun, Unlink, ListTree, Palette,
 } from '@lucide/vue'
 import type { ComparisonSettings, ObservationContext, Revision, Story, Task, Theme } from '../sdk/client'
-import { connectPreview } from '../sdk/explorer'
+import { connectPreview, themedUrl } from '../sdk/explorer'
 import type { PreviewAction, Selection } from '../sdk/explorer'
 import { exploration, layout, settings, stateTiles, type Tile } from './board'
 import { builtOn } from './labels'
@@ -190,6 +190,18 @@ function handleKey(event: KeyboardEvent) {
 // as its URL changes, even before the replacement document finishes loading.
 const bridges = new Map<string, ReturnType<typeof connectPreview>>()
 const mountId = (tile: Tile) => tile.url + '\n' + JSON.stringify(tile.state?.steps ?? [])
+// A frame starts in the theme current when it mounts. Later theme changes go
+// through the bridge, so they never reload a mounted frame.
+const sources = new Map<string, { src: string, theme?: Theme }>()
+function frameSrc(tile: Tile) {
+  const mount = mountId(tile)
+  let source = sources.get(mount)
+  if (!source) {
+    source = { src: themedUrl(tile.url!, tile.theme), theme: tile.theme }
+    sources.set(mount, source)
+  }
+  return source.src
+}
 const loaded = ref(new Map<string, string>())
 const ready = ref(new Set<string>())
 const replayed = ref(new Set<string>())
@@ -283,11 +295,11 @@ function sendAction(source: Tile, action: PreviewAction) {
 function attach(event: Event, tile: Tile) {
   const frame = event.target as HTMLIFrameElement
   const key = tile.key
-  if (!tile.url || frame.src !== tile.url) return
+  if (!tile.url || frame.src !== frameSrc(tile)) return
   detach(key)
   const mount = mountId(tile)
   loaded.value.set(key, mount)
-  const live = () => tiles.value.find(item => item.key === key && item.url === frame.src && mountId(item) === mount)
+  const live = () => tiles.value.find(item => item.key === key && mountId(item) === mount && frameSrc(item) === frame.src)
   const warn = (reason: string) => warnings.value.set(key, reason)
   const bridge = connectPreview(frame, {
     ready() {
@@ -295,7 +307,8 @@ function attach(event: Event, tile: Tile) {
       if (!mounted) return
       ready.value.add(key)
       bridge.inspect(inspecting.value)
-      if (mounted.theme) bridge.theme(mounted.theme)
+      // Storybook re-renders on every globals update, even an unchanged one.
+      if (mounted.theme && mounted.theme !== sources.get(mount)?.theme) bridge.theme(mounted.theme)
       if (mounted.state?.steps?.length) {
         if (mounted.state.steps.length > 40) warn('Too many interactions to restore')
         else enqueue(key, mounted.state.steps)
@@ -349,6 +362,8 @@ watch(displayed, list => {
     const tile = mounted.get(key)
     if (!tile || mountId(tile) !== src) detach(key)
   }
+  const current = new Set([...mounted.values()].map(mountId))
+  for (const mount of sources.keys()) if (!current.has(mount)) sources.delete(mount)
   for (const tile of mounted.values()) {
     const previous = appliedThemes.get(tile.key)
     if (tile.theme !== previous && tile.theme) bridges.get(tile.key)?.theme(tile.theme)
@@ -502,7 +517,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
           </div>
         </header>
         <div class="window">
-          <iframe v-if="tile.url && live" :key="mountId(tile)" :src="tile.url" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
+          <iframe v-if="tile.url && live" :key="mountId(tile)" :src="frameSrc(tile)" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
             :width="tile.width" :height="tile.height" :style="{transform: 'scale(' + view.zoom + ')'}"
             :title="(tile.baseline && !tile.original ? 'Current' : tile.label) + ' preview'" sandbox="allow-scripts allow-same-origin"
             :inert="(inspecting && !ready.has(tile.key)) || panMode" @focus="focused = tile.key" @blur="focused = ''"
