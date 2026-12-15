@@ -108,7 +108,7 @@ onUnmounted(() => { ++sequence; clearTimeout(timer); bridge?.dispose() })
 <template>
   <header class="app-bar">
     <div class="brand">
-      <img class="mark" :src="iconUrl" width="32" height="32" alt="" />
+      <img class="mark" :src="iconUrl" width="34" height="34" alt="" />
       <span>Agentic Design</span>
     </div>
     <button v-if="manager && task" @click="open('')">Projects</button>

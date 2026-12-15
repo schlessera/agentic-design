@@ -43,9 +43,9 @@ svg[width="24"] { width: 16px; height: 16px; stroke-width: 1.8 }
 
 /* Task header */
 .app-bar { height: 60px; padding: 0 18px; gap: 14px; flex-shrink: 0; border-bottom: 1px solid var(--line) }
-.brand { font-size: 15px; font-weight: 650; letter-spacing: -.035em; white-space: nowrap }
+.brand { font-size: 15px; font-weight: 650; letter-spacing: -.035em; white-space: nowrap; gap: 9px }
 .mark { background: var(--blue); color: #fff; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center }
-.brand .mark { background: none; width: 32px; height: 32px; border-radius: 0; display: block }
+.brand .mark { background: none; width: 34px; height: 34px; border-radius: 0; display: block; transform: translateY(-.5px) }
 .brand::after, .separator { content: ''; width: 1px; height: 20px; background: var(--line) }
 .brand::after { margin-left: 12px }
 .task-picker { max-width: 230px }
