@@ -8,6 +8,7 @@ import Workspace from './Workspace.vue'
 import Launch from './Launch.vue'
 import AgentMenu from './AgentMenu.vue'
 import ServerPair from './ServerPair.vue'
+import NetworkUpdates from './NetworkUpdates.vue'
 import { forgetBrowser, serverClient, serverKey } from './server-session'
 import { connectWorkspace } from '../sdk/embed'
 import type { DesignSelection } from '../sdk/inspector'
@@ -58,6 +59,7 @@ async function initialize(code: string | null = null) {
   if (ticket === sequence) await refresh(true)
 }
 const tasks = shallowRef<Task[]>([])
+const listed = ref(false)
 const selected = ref(new URL(location.href).searchParams.get('task') ?? '')
 const task = shallowRef<Task>()
 const ready = ref(false)
@@ -75,6 +77,7 @@ function disconnect(reason = '') {
   manager.value = false
   task.value = undefined
   tasks.value = []
+  listed.value = false
   error.value = reason
   ready.value = true
   document.title = 'Agentic Design'
@@ -101,6 +104,7 @@ async function refresh(list = false) {
       const available = await client.value.tasks()
       if (ticket !== sequence) return
       tasks.value = available
+      listed.value = true
       if (!manager.value && !selected.value && available.length === 1) selected.value = available[0].id
     }
     const next = selected.value ? await client.value.get(selected.value) : undefined
@@ -195,17 +199,18 @@ onUnmounted(() => {
         <PanelRight :size="18" />
       </button>
     </template>
+    <NetworkUpdates v-if="server && client && manager" :client="client" />
     <button v-if="server && client" class="forget" :aria-label="forgetLabel" :title="forgetLabel"
       @click="forgetBrowser(gateway); disconnect()"><LogOut /><span v-if="!task">{{ forgetLabel }}</span></button>
   </header>
-  <div v-if="error && task" class="offline" role="alert">
+  <div v-if="error && (task || server && listed && !selected)" class="offline" role="alert">
     Updates paused. {{ error }}
     <button @click="refresh(true)"><RefreshCw /> Retry now</button>
   </div>
   <ServerPair v-if="server && !client" :gateway="gateway" :busy="!ready" :error="error" @pair="initialize" />
   <Workspace v-else-if="task && client" :key="task.id" :task="task" :client="client" :server="server" v-model:panel-open="panelOpen"
     @refresh="refresh()" @open="open" />
-  <Launch v-else-if="manager && client && ready && !error && !selected" :server="server" :tasks="tasks" :client="client" @open="open" />
+  <Launch v-else-if="manager && client && ready && (!error || server && listed) && !selected" :server="server" :tasks="tasks" :client="client" @open="open" />
   <main v-else class="welcome dots">
     <LoaderCircle v-if="!ready" class="spin" aria-label="Loading workspace" />
     <section v-else-if="error" role="alert">
@@ -229,7 +234,7 @@ onUnmounted(() => {
 
 <style scoped>
 .forget { margin-left: auto; white-space: nowrap; color: var(--muted) }
-.connection ~ .forget { margin-left: 0 }
+.connection ~ .forget, .updates + .forget { margin-left: 0 }
 @media (max-width: 550px) {
   .app-bar:has(.forget) { gap: 3px; padding: 0 6px }
   .app-bar:has(.forget) .connection { display: none }

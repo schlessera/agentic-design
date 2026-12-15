@@ -9,7 +9,8 @@ import { action, Fleet, follow, version } from './network-update.ts'
 const help = `Agentic Design ${version} · central workspace
 
   design server [--port 4545] [--origin HTTPS_URL] [--previews https://*.preview.example.com] [--auto-update]
-  design server invite browser|client|worker DEVICE_NAME
+  design server invite browser|client DEVICE_NAME [--admin]
+  design server invite worker DEVICE_NAME
   design server devices
   design server revoke DEVICE_ID
   design client pair NAME URL             Read a client invitation from stdin
@@ -31,7 +32,7 @@ const help = `Agentic Design ${version} · central workspace
 Server listens on 127.0.0.1. Terminate private HTTPS at a proxy that preserves
 Host. Direct HTTPS browser access needs a separate wildcard preview domain.
 Browser and client invitations grant Studio access to all projects on this
-server. Worker invitations grant version status and rollout requests only.
+server. Add --admin to let Studio start an update. Worker invitations grant version status and rollout requests only.
 Upgrade checks the official npm release. Add --yes to set the network target.
 Nodes opt in with --auto-update or sync --yes. Local design update refreshes
 skills. Use a separate DESIGN_HOME for each server or worker on one machine.`
@@ -67,7 +68,8 @@ async function main(mode:string,args:string[]) {
   }
   if (mode === 'server') {
     const fleet = new Fleet(home)
-    if (first === 'invite' && args.length === 3) return console.log(fleet.devices.invite(second as Role,third))
+    if (first === 'invite' && (args.length === 3 || args.length === 4 && fourth === '--admin'))
+      return console.log(fleet.devices.invite(second as Role,third,fourth === '--admin'))
     if (first === 'devices' && args.length === 1) return print(fleet.devices.list())
     if (first === 'revoke' && args.length === 2) { fleet.devices.revoke(second); return print({revoked:second}) }
     if (['upgrade','versions','sync'].includes(first)) {
@@ -77,7 +79,9 @@ async function main(mode:string,args:string[]) {
     const settings = serverOptions(args)
     const core = new Core(home)
     await core.start()
-    const {url,server} = await listen(settings,{core,devices:fleet.devices,fleet})
+    const {url,server,origin} = await listen(settings,{core,devices:fleet.devices,fleet})
+    // Re-exec must preserve the paired origin even with an ephemeral port.
+    if (!settings.port) fleet.port = new URL(origin).port
     signals(() => server.close())
     console.log(url)
     return follow(home,settings.autoUpdate,abort.signal,fleet)

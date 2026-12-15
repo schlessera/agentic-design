@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   chmodSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
@@ -30,6 +31,7 @@ test('one-use invitations preserve the owner-selected role and store only server
     const { token, device } = server.pair(code, role)
     assert.deepEqual(readdirSync(invites), [])
     assert.equal(device.role, role)
+    assert.ok(!Object.hasOwn(device, 'admin'))
     assert.equal(device.name, 'Office laptop')
     assert.equal(server.active(device.id), true)
     assert.equal(server.active('../invites'), false)
@@ -37,6 +39,7 @@ test('one-use invitations preserve the owner-selected role and store only server
     assert.deepEqual(owner.list(), [device])
     assert.equal(device.expiresAt - device.createdAt, 30 * 24 * 60 * 60_000)
     const stored = join(root, 'network/devices', device.id)
+    assert.ok(!Object.hasOwn(JSON.parse(readFileSync(stored, 'utf8')), 'admin'))
     assert.ok(!readFileSync(stored, 'utf8').includes(token.split('.')[1]))
     assert.equal(lstatSync(stored).mode & 0o777, 0o600)
     assert.throws(() => owner.pair(code, role), /pairing code/)
@@ -52,6 +55,56 @@ test('one-use invitations preserve the owner-selected role and store only server
   assert.throws(() => owner.invite('admin' as Role, 'A'), /role/)
   for (const name of ['', '   ', 'x'.repeat(101), 'foo\nbar', '\u001b[0m']) {
     assert.throws(() => owner.invite('browser', name), /device name/)
+  }
+})
+
+test('only an explicit browser or client invitation grants administrator permission', t => {
+  const root = home(t)
+  const owner = new Devices(root)
+  const origin = 'https://studio.example.com'
+  assert.throws(() => owner.invite('worker', 'Background service', true), /Only browsers and clients/)
+  assert.throws(() => owner.invite('browser', 'Desktop', 'true' as unknown as boolean), /permission/)
+  for (const role of ['browser', 'client'] as const) {
+    const code = owner.invite(role, 'Desktop', true)
+    const paired = new Devices(root).pair(code, role)
+    assert.equal(paired.device.admin, true)
+    assert.deepEqual(owner.check(paired.token), paired.device)
+    assert.deepEqual(owner.list(), [paired.device])
+    saveProfile(root, role, { origin, ...paired })
+    assert.deepEqual(loadProfile(root, role).device, paired.device)
+    assert.deepEqual(listProfiles(root), [{ name: role, origin, device: paired.device }])
+    removeProfile(root, role)
+    owner.revoke(paired.device.id)
+    assert.throws(() => owner.check(paired.token), /revoked/)
+
+    const ordinary = owner.invite(role, 'Desktop', false)
+    const { token } = Reflect.apply(owner.pair, owner, [ordinary, role, true])
+    assert.equal(owner.check(token).admin, undefined)
+    owner.revoke(owner.check(token).id)
+  }
+})
+
+test('existing credentials remain standard, regardless of permission claims in a local profile', t => {
+  const root = home(t)
+  const server = new Devices(root)
+  const device = { id: 'a'.repeat(32), name: 'Laptop', role: 'client', createdAt: 1, expiresAt: Date.now() + 60_000 }
+  const token = device.id + '.' + 'b'.repeat(64)
+  const digest = createHash('sha256').update(token).digest('hex')
+  const path = join(root, 'network/devices', device.id)
+  writeFileSync(path, JSON.stringify({ ...device, digest }), { mode: 0o600 })
+  assert.deepEqual(server.list(), [device])
+  assert.deepEqual(server.check(token), device)
+  const profile = { origin: 'https://studio.example.com', token, device: server.check(token) }
+  saveProfile(root, 'office', profile)
+  assert.deepEqual(loadProfile(root, 'office'), profile)
+  const file = join(root, 'network/profiles/office')
+  writeFileSync(file, JSON.stringify({ ...profile, device: { ...device, admin: true } }))
+  assert.deepEqual(server.check(loadProfile(root, 'office').token), device)
+  for (const invalid of [{ ...device, admin: 'true' }, { ...device, role: 'worker', admin: true }]) {
+    writeFileSync(file, JSON.stringify({ ...profile, device: invalid }))
+    assert.throws(() => loadProfile(root, 'office'), /administrator/)
+    writeFileSync(path, JSON.stringify({ ...invalid, digest }))
+    assert.throws(() => server.check(token), /administrator/)
   }
 })
 

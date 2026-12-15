@@ -6,7 +6,7 @@ import {
 import { dirname, isAbsolute, join } from 'node:path'
 
 export type Role = 'browser' | 'client' | 'worker'
-export type Device = { id: string; name: string; role: Role; createdAt: number; expiresAt: number }
+export type Device = { id: string; name: string; role: Role; admin?: true; createdAt: number; expiresAt: number }
 export type Profile = { origin: string; token: string; device: Device }
 
 const inviteLifetime = 5 * 60_000
@@ -33,11 +33,13 @@ export function validateOrigin(raw: string): string {
   return url.origin
 }
 
-function identity({ name, role }: Pick<Device, 'name' | 'role'>) {
+function identity({ name, role, admin }: Pick<Device, 'name' | 'role'> & { admin?: boolean }) {
   if (role !== 'browser' && role !== 'client' && role !== 'worker') throw new Error('Invalid device role')
   if (typeof name !== 'string' || !name.trim() || name.length > 100 || /[\p{Cc}\p{Cf}]/u.test(name))
     throw new Error('Use a device name of 1–100 printable characters')
-  return { name: name.trim(), role }
+  if (admin !== undefined && typeof admin !== 'boolean') throw new Error('Invalid administrator permission')
+  if (admin === true && role === 'worker') throw new Error('Only browsers and clients can be administrators')
+  return { name: name.trim(), role, ...(admin === true ? { admin } : {}) }
 }
 
 function device(record: Device): Device {
@@ -99,7 +101,7 @@ function read<T>(path: string): T | undefined {
   }
 }
 
-type Invite = Pick<Device, 'name' | 'role' | 'expiresAt'>
+type Invite = Pick<Device, 'name' | 'role' | 'admin' | 'expiresAt'>
 type Credential = Device & { digest: string }
 
 export class Devices {
@@ -111,9 +113,9 @@ export class Devices {
     this.devices = directory(home, 'devices')
   }
 
-  invite(role: Role, name: string): string {
+  invite(role: Role, name: string, admin = false): string {
     const code = random()
-    publish(join(this.invites, digest(code)), { ...identity({ role, name }), expiresAt: Date.now() + inviteLifetime })
+    publish(join(this.invites, digest(code)), { ...identity({ role, name, admin }), expiresAt: Date.now() + inviteLifetime })
     return code
   }
 
@@ -124,6 +126,7 @@ export class Devices {
     const createdAt = Date.now()
     if (!grant || grant.role !== role || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= createdAt)
       throw new Error(inviteError)
+    // Only the stored invitation can grant update access. Older invitations omit admin.
     const paired = { id: random(16), ...identity(grant), createdAt, expiresAt: createdAt + deviceLifetime }
     // Two processes may have read the invitation. Only the unlink winner can issue a credential.
     try {

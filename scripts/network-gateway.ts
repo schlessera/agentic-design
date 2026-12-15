@@ -19,6 +19,7 @@ const localPreview = /^http:\/\/([a-f0-9]{32})\.localhost:(\d+)(\/.*)$/
 const virtual = 'https://*.preview.invalid'
 const downloadPath = /^\/downloads\/([a-f0-9]{32})\/([A-Za-z0-9_-]+\.[A-Za-z0-9]+)$/
 const operations = new Set([
+  'updates.status','updates.start',
   'workspace.info','task.list','task.get','task.bind','task.changes','task.refresh','task.candidates','task.resume',
   'project.defaults','project.discover','project.create','project.adapt','project.counterpart',
   'host.status','host.launchPi','host.stopPi','feedback.submit','comparison.set','direction.lock','direction.unlock',
@@ -33,6 +34,13 @@ const operations = new Set([
 class Assets {
   routes = new Map<string, Grant>()
   private ids = new Map<string,string>()
+  restore(entries:[string,Grant][]) {
+    for (const [key,grant] of entries) {
+      this.routes.set(key,grant)
+      this.ids.set(grant.device + ':' + (grant.download ?? grant.attempt),key)
+    }
+    this.expire()
+  }
   grant(device:string, attempt:string, download?:string) {
     const id = device + ':' + (download ?? attempt)
     const key = this.ids.get(id) ?? random()
@@ -124,6 +132,10 @@ type Central = {core:Core, devices:Devices, fleet:Fleet}
 export async function listen(settings:Settings, backend:Central|Profile) {
   const local = 'token' in backend
   const assets = new Assets()
+  if (!local) {
+    assets.restore(backend.fleet.resume() ?? [])
+    backend.fleet.gateway.beforeRestart = () => backend.fleet.handoff([...assets.routes])
+  }
   let origin = '', previews:string|undefined, authority:string, suffix:string|undefined
   let code = random()
   const expires = Date.now() + 300_000
@@ -131,6 +143,8 @@ export async function listen(settings:Settings, backend:Central|Profile) {
   const bridge = async (input:Asset) => post(backend as Profile,'/network/asset',input)
 
   async function handle(req:IncomingMessage,res:ServerResponse) {
+    if (!local) await backend.fleet.gateway.enter(res)
+    if (res.destroyed) return
     const raw = req.url ?? ''
     const path = raw.split('?')[0]
     const host = req.headers.host
@@ -191,6 +205,7 @@ export async function listen(settings:Settings, backend:Central|Profile) {
     if (path === '/network/call') result = await agentCall(op,input,core.call.bind(core))
     else {
       if ((!api && path !== '/network/studio') || !operations.has(op)) throw denied()
+      if (op === 'updates.status' || op === 'updates.start') return send(await fleet.studio(device,op,input))
       if (op === 'reference.add' && input.path !== undefined) throw denied()
       if (op === 'artifact.export' && !['png','pdf','html'].includes(input.format)) throw denied()
       result = await core.call(op,input)
