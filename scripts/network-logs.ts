@@ -26,7 +26,9 @@ let writer:Writer | undefined
 let retryAt = 0
 let dropped = 0
 function open(binary:string) {
-  const child = spawn(binary,['__logs'],{stdio:['pipe','ignore','ignore']})
+  // Host shutdown signals the whole process group. Let the writer consume
+  // the supervisor's last events and exit on pipe EOF, even after Ctrl+C.
+  const child = spawn(binary,['__logs'],{detached:true,stdio:['pipe','ignore','ignore']})
   const close = () => {
     process.off('beforeExit',finish)
     if (writer === child) {

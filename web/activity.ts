@@ -12,22 +12,24 @@ export type Activity = (action:Action, details?:Details) => void
 export function useActivity(client:DesignClient, taskId:string) {
   let entries:(Details & {action:Action,clientTimeUs:number})[] = []
   let timer:number | undefined
-  let sending = false
+  let inFlight = 0
   let closed = false
   function schedule() {
-    if (!closed && !sending && timer === undefined) timer = window.setTimeout(flush, 500)
+    if (!closed && !inFlight && timer === undefined) timer = window.setTimeout(flush, 500)
   }
   async function flush() {
     window.clearTimeout(timer)
     timer = undefined
-    if (!entries.length || sending) return
-    sending = true
+    // On pagehide or unmount the next timer may never run. Send the remaining
+    // keepalive batch even if the previous one is still awaiting a response.
+    if (!entries.length) return
+    inFlight++
     const batch = entries
     entries = []
     try { await client.call('studio.activity', {taskId,entries:batch}) }
     catch { /* Diagnostics never interrupt the workspace or retry a mutation. */ }
     finally {
-      sending = false
+      inFlight--
       if (entries.length) schedule()
     }
   }

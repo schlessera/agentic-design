@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -49,6 +50,17 @@ test('turn diagnostics join Studio, API and SSH calls and survive shutdown witho
   await assert.rejects(client.call('logs.query',{taskId}))
   await assert.rejects(client.call('studio.activity',{taskId:'a'.repeat(32),entries:[{action:'edit'}]}))
   await client.call('studio.activity',{taskId,entries:[{action:'private-action-canary'},{action:'review',text}]})
+  const finalBatches = ['exception','rejection'].map(action => page.waitForResponse(response =>
+    response.url().endsWith('/api/studio.activity') &&
+    response.request().postDataJSON().entries.some((entry:any)=>entry.action === action)))
+  await page.evaluate(() => {
+    // Hide again before the first keepalive upload has had a chance to finish.
+    for (const type of ['error','unhandledrejection']) {
+      window.dispatchEvent(new Event(type))
+      window.dispatchEvent(new Event('pagehide'))
+    }
+  })
+  for (const response of await Promise.all(finalBatches)) assert.ok(response.ok())
   await page.close()
   p.stop()
   const polls = logs('--summary','--op','task.get','--event','api.request').summary[0]
@@ -89,6 +101,24 @@ test('turn diagnostics join Studio, API and SSH calls and survive shutdown witho
       if (value) assert.ok(!raw.includes(value))
     }
   }
+})
+
+test('host exit is recorded when the entire foreground process group stops', async t => {
+  const p = pilot()
+  t.after(() => p.cleanup())
+  mkdirSync(p.env.DESIGN_HOME,{mode:0o700})
+  const host = spawn(process.execPath,['--input-type=module','-e',`
+    import { record } from './scripts/network-logs.ts'
+    const timer = setTimeout(() => process.exit(1),5000)
+    process.once('SIGTERM', () => {
+      clearTimeout(timer)
+      record('shell.exit',{source:'host',outcome:'cancelled'})
+    })
+    record('shell.start',{source:'host'})
+    process.kill(-process.pid,'SIGTERM')
+  `],{env:p.env,detached:true,stdio:'inherit'})
+  assert.equal((await once(host,'close'))[0],0)
+  assert.equal(query(p.env,'--event','shell.exit').events[0].outcome,'cancelled')
 })
 
 test('diagnostic storage can be disabled or unavailable without blocking a design task',async t=>{
