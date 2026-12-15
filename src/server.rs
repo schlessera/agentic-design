@@ -221,7 +221,7 @@ impl Service {
                     return Ok(view);
                 }
                 "project.defaults" => return crate::project::defaults(store),
-                "project.discover" => return crate::project::discover(input),
+                "project.discover" => return crate::project::discover(&store.home, input),
                 "project.create" => {
                     let options = crate::project::create(store, input)?;
                     return self.call("task.bind", &options, token);

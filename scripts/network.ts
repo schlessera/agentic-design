@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline'
-import { assertNewProfile, listProfiles, loadProfile, removeProfile, saveProfile, Shares, validateOrigin, type Role } from './network-auth.ts'
+import { assertNewProfile, configureBuilds, listProfiles, loadProfile, removeProfile, saveProfile, Shares, validateOrigin, type Role } from './network-auth.ts'
 import { Connector, sharing } from './network-connector.ts'
 import { listen } from './network-gateway.ts'
 import { serverOptions } from './network-options.ts'
@@ -11,7 +11,7 @@ const help = `Agentic Design ${version} · central workspace
 
   design server [--port 4545] [--origin HTTPS_URL] [--previews https://*.preview.example.com] [--auto-update]
   design server invite browser|client DEVICE_NAME [--admin]
-  design server invite worker DEVICE_NAME [--share]
+  design server invite worker DEVICE_NAME [--share] [--builds]
   design server devices
   design server revoke DEVICE_ID
   design client pair NAME URL             Read a client invitation from stdin
@@ -23,6 +23,7 @@ const help = `Agentic Design ${version} · central workspace
   design worker NAME [--auto-update]      Report version and follow network updates
   design worker NAME share TASK_ID [--allow-apply]
   design worker NAME shares | unshare TASK_ID
+  design worker NAME builds CHECKOUT [server [--yes] | local]
   design worker profiles | forget NAME
 
   design server versions | upgrade [--yes] | sync [--yes]
@@ -40,6 +41,9 @@ version status and rollout requests. Add --share to allow publishing selected
 local tasks. Run the worker to connect them. All Studio reviewers can see
 shared tasks, submit feedback and verify patches on this machine. Only use
 --allow-apply if they may also approve local patch writes and undo.
+Add --builds to a worker invitation to accept source and run its project
+builds in Docker on this server. Use builds CHECKOUT server to preview the
+transfer permission and add --yes to enable it. Builds default to local.
 Upgrade checks the official npm release. Add --yes to set the network target.
 Nodes opt in with --auto-update or sync --yes. Local design update refreshes
 skills. Use a separate DESIGN_HOME for each server or worker on one machine.`
@@ -75,8 +79,11 @@ async function main(mode:string,args:string[]) {
   }
   if (mode === 'server') {
     const fleet = new Fleet(home)
-    if (first === 'invite' && (args.length === 3 || args.length === 4 && ['--admin','--share'].includes(fourth)))
-      return console.log(fleet.devices.invite(second as Role,third,fourth === '--admin',fourth === '--share'))
+    if (first === 'invite' && args.length >= 3) {
+      const flags = args.slice(3)
+      if (flags.some(flag=>!['--share','--admin','--builds'].includes(flag)) || new Set(flags).size !== flags.length) throw usage()
+      return console.log(fleet.devices.invite(second as Role,third,flags.includes('--admin'),flags.includes('--share'),flags.includes('--builds')))
+    }
     if (first === 'devices' && args.length === 1) return print(fleet.devices.list())
     if (first === 'revoke' && args.length === 2) { fleet.devices.revoke(second); return print({revoked:second}) }
     if (['upgrade','versions','sync'].includes(first)) {
@@ -86,10 +93,10 @@ async function main(mode:string,args:string[]) {
     const settings = serverOptions(args)
     const core = new Core(home)
     await core.start()
-    const {url,server,origin} = await listen(settings,{core,devices:fleet.devices,fleet})
+    const {url,close,origin} = await listen(settings,{core,devices:fleet.devices,fleet})
     // Re-exec must preserve the paired origin even with an ephemeral port.
     if (!settings.port) fleet.port = new URL(origin).port
-    signals(() => server.close())
+    signals(close)
     console.log(url)
     return follow(home,settings.autoUpdate,abort.signal,fleet)
   }
@@ -97,6 +104,8 @@ async function main(mode:string,args:string[]) {
   if (first === 'pair' && args.length === 3) return pair(mode,second,third)
   if (first === 'profiles' && args.length === 1) return print(listProfiles(home).filter(p => p.device.role === mode))
   const name = first === 'forget' ? second : first
+  if (mode === 'worker' && second === 'builds' && args.length >= 3)
+    return print(configureBuilds(home,name,args.slice(2)))
   const profile = loadProfile(home,name)
   if (profile.device.role !== mode) throw new Error('Choose a ' + mode + ' profile')
   if (first === 'forget' && args.length === 2) {

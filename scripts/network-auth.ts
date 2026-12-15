@@ -1,13 +1,14 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, unlinkSync, writeFileSync,
+  readdirSync, realpathSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { LocalShare } from './network-origin.ts'
 
 export type Role = 'browser' | 'client' | 'worker'
-export type Device = { id: string; name: string; role: Role; admin?: true; share?: true; createdAt: number; expiresAt: number }
+export type Device = { id: string; name: string; role: Role; admin?: true; share?: true; builds?: true; createdAt: number; expiresAt: number }
 export type Profile = { origin: string; token: string; device: Device }
 
 const inviteLifetime = 5 * 60_000
@@ -34,7 +35,7 @@ export function validateOrigin(raw: string): string {
   return url.origin
 }
 
-function identity({ name, role, admin, share }: Pick<Device, 'name' | 'role'> & { admin?: boolean; share?: boolean }) {
+function identity({ name, role, admin, share, builds }: Pick<Device, 'name' | 'role'> & { admin?: boolean; share?: boolean; builds?: boolean }) {
   if (role !== 'browser' && role !== 'client' && role !== 'worker') throw new Error('Invalid device role')
   if (typeof name !== 'string' || !name.trim() || name.length > 100 || /[\p{Cc}\p{Cf}]/u.test(name))
     throw new Error('Use a device name of 1–100 printable characters')
@@ -42,7 +43,9 @@ function identity({ name, role, admin, share }: Pick<Device, 'name' | 'role'> & 
   if (admin === true && role === 'worker') throw new Error('Only browsers and clients can be administrators')
   if (share !== undefined && typeof share !== 'boolean') throw new Error('Invalid sharing permission')
   if (share && role !== 'worker') throw new Error('Only workers can share tasks')
-  return { name: name.trim(), role, ...(admin === true ? { admin } : {}), ...(share === true ? { share } : {}) }
+  if (builds !== undefined && typeof builds !== 'boolean') throw new Error('Invalid build permission')
+  if (builds && role !== 'worker') throw new Error('Only workers can send preview builds')
+  return { name: name.trim(), role, ...(builds === true ? { builds } : {}), ...(admin === true ? { admin } : {}), ...(share === true ? { share } : {}) }
 }
 
 function device(record: Device): Device {
@@ -53,7 +56,7 @@ function device(record: Device): Device {
   return { id, ...identity(record), createdAt, expiresAt }
 }
 
-function directory(home: string, kind: 'invites' | 'devices' | 'profiles' | 'shares') {
+function directory(home: string, kind: 'invites' | 'devices' | 'profiles' | 'shares' | 'builds') {
   if (!isAbsolute(home)) throw new Error('Set DESIGN_HOME to an absolute directory')
   const root = join(home, 'network')
   const target = join(root, kind)
@@ -104,7 +107,7 @@ function read<T>(path: string): T | undefined {
   }
 }
 
-type Invite = Pick<Device, 'name' | 'role' | 'admin' | 'share' | 'expiresAt'>
+type Invite = Pick<Device, 'name' | 'role' | 'admin' | 'share' | 'builds' | 'expiresAt'>
 type Credential = Device & { digest: string }
 
 export class Devices {
@@ -116,9 +119,9 @@ export class Devices {
     this.devices = directory(home, 'devices')
   }
 
-  invite(role: Role, name: string, admin = false, share = false): string {
+  invite(role: Role, name: string, admin = false, share = false, builds = false): string {
     const code = random()
-    publish(join(this.invites, digest(code)), { ...identity({ role, name, admin, share }), expiresAt: Date.now() + inviteLifetime })
+    publish(join(this.invites, digest(code)), { ...identity({ role, name, admin, share, builds }), expiresAt: Date.now() + inviteLifetime })
     return code
   }
 
@@ -274,4 +277,68 @@ export class Shares {
     unlinkSync(this.path(taskId))
     return existing
   }
+}
+
+// A checkout cannot grant itself access to a build server. Bind an explicit
+// local grant to the checkout directory, Git metadata and pairing identities.
+type BuildGrant = {
+  id:string; checkout:string; repository:string; profile:string; deviceId:string; server:string
+}
+
+function repository(checkout:string) {
+  return [checkout,join(checkout,'.git')].map(path=>{
+    const stat = statSync(path,{bigint:true})
+    return stat.dev + ':' + stat.ino
+  }).join('/')
+}
+
+function buildFile(home:string,checkout:string) {
+  return join(directory(home,'builds'),digest(checkout))
+}
+
+export function buildProfile(home:string,checkout:string,id:string) {
+  const grant = read<BuildGrant>(buildFile(home,checkout))
+  if (!grant || grant.id !== id || grant.checkout !== checkout ||
+      grant.repository !== repository(checkout) || realpathSync(checkout) !== checkout)
+    throw new Error('Project build permission changed. Inspect the checkout and authorize it again.')
+  const server = loadProfile(home,grant.profile)
+  if (server.device.role !== 'worker' || !server.device.builds || server.device.id !== grant.deviceId ||
+      server.origin !== grant.server || server.device.expiresAt <= Date.now())
+    throw new Error('The approved build server pairing changed or expired. Authorize the project again.')
+  return server
+}
+
+export function configureBuilds(home:string,name:string,args:string[]) {
+  const [path,mode,flag] = args
+  if (!path || !(args.length === 1 || args.length === 2 && ['server','local'].includes(mode)
+    || args.length === 3 && mode === 'server' && flag === '--yes'))
+    throw new Error('Usage: design worker NAME builds CHECKOUT [server [--yes] | local]')
+  const checkout = realpathSync(path)
+  const file = buildFile(home,checkout)
+  const existing = read<BuildGrant>(file)
+  if (mode === 'local') {
+    if (existing && existing.profile !== name) throw new Error('Disable builds using profile ' + existing.profile)
+    if (existing) unlinkSync(file)
+    return {checkout,location:'local'}
+  }
+  if (!mode) {
+    if (!existing) return {checkout,location:'local'}
+    const {profile,server} = existing
+    return {checkout,location:'server',profile,server}
+  }
+  const profile = loadProfile(home,name)
+  if (!profile.device.builds || profile.device.role !== 'worker' || profile.device.expiresAt <= Date.now())
+    throw new Error('Pair with an active worker invitation created with --builds')
+  const root = execFileSync('git',['--no-optional-locks','-C',checkout,'rev-parse','--show-toplevel'],{encoding:'utf8'}).trimEnd()
+  if (root !== checkout) throw new Error('Select the Git checkout root')
+  const target = {checkout,location:'server',profile:name,server:profile.origin}
+  if (existing) {
+    if (existing.profile !== name || existing.deviceId !== profile.device.id ||
+        existing.server !== profile.origin || existing.repository !== repository(checkout))
+      throw new Error('Disable the previous build server with "design worker ' + existing.profile + ' builds CHECKOUT local" first')
+    return {...target,enabled:true}
+  }
+  if (!flag) return {...target,enabled:false,notice:'Add --yes to allow all future preview builds for this checkout, including automatic refreshes. This sends project and draft source, including uncommitted and non-ignored untracked files and build options, to the server for execution in Docker.'}
+  publish(file,{id:random(16),checkout,repository:repository(checkout),profile:name,deviceId:profile.device.id,server:profile.origin} satisfies BuildGrant)
+  return {...target,enabled:true}
 }

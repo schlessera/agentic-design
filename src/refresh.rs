@@ -230,6 +230,12 @@ fn refresh(
         }
         return Ok(());
     }
+    // Keep an interrupted server comparison available for an explicit retry.
+    // Polling an open Studio must not keep uploading files or switch to local
+    // execution when a permission is withdrawn mid-refresh.
+    if auto && task.refresh["retryRequired"] == true {
+        return Ok(());
+    }
     let guard = delivery::checkout_lock(store, &task)?;
     if auto && applied(store, &task)? {
         return Ok(());
@@ -253,6 +259,7 @@ fn refresh(
         store.update(id, |t| {
             if t.refresh["buildingId"] == next[0].id {
                 t.refresh = json!({"status":"failed","error":format!("{error:#}"),
+                    "retryRequired":error.is::<InterruptedRefresh>(),
                     "blocked":true, "stale":true, "changedFiles":change["changedFiles"]});
             }
             Ok(())
@@ -351,6 +358,18 @@ fn replay(
     manifest.restore_replay_modes(&dest, &out.stdout)
 }
 
+#[derive(Debug)]
+struct InterruptedRefresh;
+
+impl std::fmt::Display for InterruptedRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Server preview interrupted. Check the build location and retry refresh."
+        )
+    }
+}
+
 fn rebuild(
     store: &Store,
     jobs: &Jobs,
@@ -358,6 +377,7 @@ fn rebuild(
     next: &mut Vec<Revision>,
     claim: Option<&str>,
 ) -> Result<()> {
+    let target = crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
     let root = store.root(task);
     let dir = root.join(&next[0].id);
     fs::create_dir(&dir)?;
@@ -390,18 +410,27 @@ fn rebuild(
         let result = if r.refreshed {
             let old = task.revision(r.previous_id.as_ref().unwrap())?;
             replay(store, &staged, old, r, &manifest)
-                .and_then(|_| jobs.build_refresh(store, &staged, r))
+                .and_then(|_| jobs.build_refresh(store, &staged, r, target.as_ref()))
         } else if task.baseline {
-            jobs.build_refresh(store, &staged, r)
+            jobs.build_refresh(store, &staged, r, target.as_ref())
         } else {
             Ok(())
         };
         if let Err(e) = result {
             Jobs::record_failure(r, task.execution == "container", &e);
+            if target.is_some() && r.status == "interrupted" {
+                return Err(e.context(InterruptedRefresh));
+            }
         }
     }
     // Never switch a comparison after another checkout save or a new round.
     let _guard = delivery::checkout_lock(store, task)?;
+    if target.is_some()
+        && crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?
+            != target
+    {
+        return Err(anyhow::anyhow!("Build permission changed").context(InterruptedRefresh));
+    }
     source::verify(&task.checkout, &manifest)?;
     ensure!(
         branch == delivery::branch(&task.checkout)?,

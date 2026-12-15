@@ -123,6 +123,8 @@ pub struct Revision {
     pub status: String,
     pub parent: Option<String>,
     pub attempt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_server: Option<String>,
     pub preview: Option<String>,
     pub error: Option<String>,
     pub note: Option<String>,

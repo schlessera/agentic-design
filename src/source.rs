@@ -230,6 +230,41 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     visit(&from.canonicalize()?, Path::new(""), to)
 }
 
+// A remote job may be running while an agent continues editing a draft.
+// Compare the exact files and modes against the sealed attempt before review.
+pub fn verify_tree(draft: &Path, snapshot: &Path) -> Result<()> {
+    fn check(draft: &Path, snapshot: &Path, relative: &Path) -> Result<()> {
+        let names = |path: &Path| {
+            fs::read_dir(path.join(relative))?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<io::Result<std::collections::BTreeSet<_>>>()
+        };
+        let files = names(snapshot)?;
+        ensure!(
+            names(draft)? == files,
+            "Draft files changed during the server build"
+        );
+        for name in files {
+            let path = relative.join(name);
+            let dir = fs::symlink_metadata(snapshot.join(&path))?.is_dir();
+            ensure!(
+                dir == fs::symlink_metadata(draft.join(&path))?.is_dir(),
+                "Draft structure changed during the server build"
+            );
+            if dir {
+                check(draft, snapshot, &path)?;
+            } else {
+                ensure!(
+                    copy_entry(draft, &path, None)? == copy_entry(snapshot, &path, None)?,
+                    "Draft changed during the server build"
+                );
+            }
+        }
+        Ok(())
+    }
+    check(draft, snapshot, Path::new(""))
+}
+
 /// Compute a checkout-relative binary patch without touching any user Git
 /// object store or staging area. Both trees are synthetic and short lived.
 pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {

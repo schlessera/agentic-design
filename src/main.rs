@@ -5,12 +5,14 @@ mod hosts;
 mod jobs;
 mod model;
 mod network;
+mod offload;
 mod policy;
 mod portable;
 mod project;
 mod reconcile;
 mod references;
 mod refresh;
+mod remote_build;
 mod server;
 mod source;
 mod store;
@@ -66,6 +68,7 @@ const HELP: &str = r#"Agentic Design
   design client NAME mcp           Connect an agent to a paired server
   design worker NAME               Report versions and follow server updates
   design worker NAME share TASK_ID  Review a local task through the paired server
+  design worker NAME builds CHECKOUT  Inspect where a project's previews build
   design serve [PORT]              Run the loopback service in the foreground
   design stop                      Stop this user's local service
 
@@ -449,6 +452,8 @@ fn main() -> Result<()> {
     );
     let second = || args.get(1).context("Missing argument, see design --help");
     match command {
+        "__preview_build" => return remote_build::run(&args[1..]),
+        "__preview_stop" => return remote_build::stop(second()?),
         "server" | "client" | "worker" => network::run(&home, &args)?,
         "serve" => {
             let port = args.get(1).map(|p| p.parse()).transpose()?.unwrap_or(0);
@@ -505,7 +510,7 @@ fn main() -> Result<()> {
         }
         "discover" => {
             let path = Path::new(second()?).canonicalize()?;
-            println!("{}", project::discover(&json!({"checkout":path}))?);
+            println!("{}", project::discover(&home, &json!({"checkout":path}))?);
         }
         "new" => {
             ensure!(

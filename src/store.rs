@@ -842,6 +842,13 @@ impl Store {
         if !t.automation.is_null() {
             v["automation"] = crate::policy::view(self, t)?;
         }
+        if !t.standalone && crate::offload::describe(&self.home, &t.checkout, &mut v).is_err() {
+            // A damaged grant blocks new builds, but should never make the
+            // saved comparison or unrelated projects unavailable in Studio.
+            v["previewBuildError"] = json!(
+                "Cannot read this checkout's private build settings. Check the build permission on the checkout machine."
+            );
+        }
         crate::project::describe(self, t, private, &mut v)?;
         Ok(v)
     }

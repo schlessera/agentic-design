@@ -19,6 +19,12 @@ use std::{
 #[derive(Default)]
 pub struct Jobs(Mutex<HashMap<String, (u32, bool)>>);
 
+enum Step<'a> {
+    Adapter(&'a str),
+    Server(&'a crate::offload::Target),
+    Capture,
+}
+
 #[derive(Debug)]
 struct AdapterInterrupted(ExitStatus);
 
@@ -82,20 +88,29 @@ impl Jobs {
         t: &Task,
         r: &Revision,
         folder: &Path,
-        script: &str,
+        step: Step<'_>,
         args: &[&str],
     ) -> Result<(Vec<u8>, &'static str)> {
         let attempt = r.attempt.as_ref().unwrap();
         let log = folder.join("worker.log");
         let result = folder.join("result");
-        let execution = if script == "scripts/render.ts" {
-            "native"
-        } else {
-            crate::policy::execution_for_source(store, &t.id, &folder.join("src"))?
+        let (script, execution) = match step {
+            Step::Capture => ("scripts/render.ts", "native"),
+            Step::Adapter(script) => (
+                script,
+                crate::policy::execution_for_source(store, &t.id, &folder.join("src"))?,
+            ),
+            Step::Server(_) => {
+                crate::policy::execution_for_source(store, &t.id, &folder.join("src"))?;
+                ("", "container")
+            }
         };
-        let docker = execution == "container";
+        let remote = matches!(step, Step::Server(_));
+        let docker = !remote && execution == "container";
         let mut stdin = Stdio::null();
-        let mut cmd = if docker {
+        let mut cmd = if let Step::Server(target) = step {
+            target.command(store, t, r, folder)?
+        } else if docker {
             crate::container::command(folder, script, args, attempt)
                 .context("Container preview unavailable. Retry with Docker ready")?
         } else {
@@ -114,7 +129,7 @@ impl Jobs {
             }
             cmd.arg("--experimental-strip-types")
                 .arg(crate::worker(script));
-            if script == "scripts/render.ts" {
+            if matches!(step, Step::Capture) {
                 let (settings, paths) = args.split_last().context("Missing render settings")?;
                 stdin = render_input(folder, settings.as_bytes())?.into();
                 cmd.args(paths).arg("-");
@@ -163,7 +178,7 @@ impl Jobs {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
-            if start.elapsed() > Duration::from_secs(600) {
+            if start.elapsed() > Duration::from_secs(if remote { 690 } else { 600 }) {
                 stop(child.id());
                 break child.wait()?;
             }
@@ -175,6 +190,13 @@ impl Jobs {
                 crate::container::stop(attempt)
             }
             bail!(AdapterInterrupted(status));
+        }
+        if remote && !status.success() {
+            let message = fs::read_to_string(&log).unwrap_or_default();
+            bail!(
+                "Server preview failed. {}",
+                message.trim().chars().take(1024).collect::<String>()
+            );
         }
         ensure!(
             !docker || status.code() != Some(125),
@@ -215,17 +237,32 @@ impl Jobs {
             Ok(t.clone())
         })?;
         let r = t.revision(rid)?;
-        let result = self.render(store, &t, r).and_then(|(built, reply)| {
-            store.claimed(task, claim, Some(rid), |task| {
-                let rev = task.edit(rid)?;
-                ensure!(
-                    !rev.superseded && rev.attempt == r.attempt && rev.status == "building",
-                    "Obsolete attempt"
-                );
-                *rev = built;
-                Ok(reply)
-            })
-        });
+        let target = if t.standalone {
+            Ok(None)
+        } else {
+            crate::offload::target(&store.home, &t.checkout)
+        };
+        let result = target
+            .context("Server preview settings are unavailable. Check the local build permission.")
+            .and_then(|target| self.render(store, &t, r, target.as_ref()))
+            .and_then(|(built, reply)| {
+                store.claimed(task, claim, Some(rid), |task| {
+                    if built.build_server.is_some() {
+                        ensure!(
+                            task.revisions[0].id == t.revisions[0].id
+                                && task.refresh["status"] != "building",
+                            "Server preview is stale. The baseline changed during this build."
+                        );
+                    }
+                    let rev = task.edit(rid)?;
+                    ensure!(
+                        !rev.superseded && rev.attempt == r.attempt && rev.status == "building",
+                        "Obsolete attempt"
+                    );
+                    *rev = built;
+                    Ok(reply)
+                })
+            });
         if let Err(e) = &result {
             store.update(task, |t| {
                 let container = t.execution == "container";
@@ -241,6 +278,7 @@ impl Jobs {
 
     pub fn record_failure(r: &mut Revision, container: bool, error: &anyhow::Error) {
         r.status = if error.is::<AdapterInterrupted>()
+            || error.to_string().starts_with("Server preview")
             || (container
                 && (error
                     .to_string()
@@ -255,16 +293,34 @@ impl Jobs {
         r.error = Some(format!("{error:#}"));
     }
 
-    pub fn build_refresh(&self, store: &Store, t: &Task, revision: &mut Revision) -> Result<()> {
+    pub fn build_refresh(
+        &self,
+        store: &Store,
+        t: &Task,
+        revision: &mut Revision,
+        target: Option<&crate::offload::Target>,
+    ) -> Result<()> {
         revision.attempt = Some(id());
         revision.status = "building".into();
-        *revision = self.render(store, t, revision)?.0;
+        *revision = self.render(store, t, revision, target)?.0;
         Ok(())
     }
 
-    fn render(&self, store: &Store, t: &Task, r: &Revision) -> Result<(Revision, Value)> {
+    fn render(
+        &self,
+        store: &Store,
+        t: &Task,
+        r: &Revision,
+        target: Option<&crate::offload::Target>,
+    ) -> Result<(Revision, Value)> {
         let folder = store.home.join("jobs").join(r.attempt.as_ref().unwrap());
-        let result = self.build_attempt(store, t, r, &folder);
+        let result = self.build_attempt(store, t, r, &folder, target);
+        if folder.join("build.json").exists() {
+            let _ = fs::remove_file(folder.join("build.json"));
+            if result.is_err() {
+                let _ = fs::remove_dir_all(folder.join("site"));
+            }
+        }
         // Keep only the sealed input, published site, captures and logs.
         let _ = fs::remove_dir_all(folder.join("src"));
         let _ = fs::remove_dir_all(folder.join("container-site"));
@@ -277,6 +333,7 @@ impl Jobs {
         t: &Task,
         r: &Revision,
         folder: &Path,
+        target: Option<&crate::offload::Target>,
     ) -> Result<(Revision, Value)> {
         fs::create_dir(folder)?;
         let attempt = r.attempt.as_ref().unwrap();
@@ -300,12 +357,20 @@ impl Jobs {
         let site = folder.join("site");
         let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
             .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
+        let step = if let Some(server) = target {
+            server.check(store, t, r, &snapshot).context(
+                "Server preview inputs changed. Refresh the checkout or retry the draft.",
+            )?;
+            Step::Server(server)
+        } else {
+            Step::Adapter(&adapter)
+        };
         let (output, execution) = self.run(
             store,
             t,
             r,
             folder,
-            &adapter,
+            step,
             &[
                 as_str(&work)?,
                 as_str(&site)?,
@@ -387,7 +452,7 @@ impl Jobs {
                     t,
                     r,
                     folder,
-                    "scripts/render.ts",
+                    Step::Capture,
                     &[
                         &store.preview_url(attempt, preview),
                         as_str(&capture)?,
@@ -402,7 +467,13 @@ impl Jobs {
                 images.push((name, url, context, store.put_image(t, &fs::read(capture)?)?));
             }
         }
+        if let Some(server) = target {
+            server
+                .check(store, t, r, &snapshot)
+                .context("Server preview is stale. Refresh the checkout or retry the draft.")?;
+        }
         let mut rev = r.clone();
+        rev.build_server = target.map(|server| server.server.clone());
         rev.preview = Some(path.into());
         rev.screen_preview = screen.map(String::from);
         rev.explorer = result["explorer"].as_str().map(String::from);
@@ -415,6 +486,9 @@ impl Jobs {
         }
         .into();
         let mut reply = json!({"revisionId":rev.id,"attempt":attempt,"status":rev.status,"diffPath":diff,"execution":execution});
+        if let Some(server) = &rev.build_server {
+            reply["buildServer"] = json!(server);
+        }
         for (name, url, context, hash) in images {
             rev.observe("render", Some(hash))?;
             let obs = rev.observations.last_mut().unwrap();

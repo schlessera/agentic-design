@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Devices, type Device, type Profile } from './network-auth.ts'
 import { agentCall, agentTools } from './network-agent.ts'
+import { BuildServer } from './network-build-server.ts'
 import { Relay } from './network-relay.ts'
 import { Core, HttpError, json, limit, post, rpc } from './network-transport.ts'
 import type { Fleet } from './network-update.ts'
@@ -146,9 +147,11 @@ type Central = {core:Core, devices:Devices, fleet:Fleet}
 export async function listen(settings:Settings, backend:Central|Profile) {
   const local = 'token' in backend
   const assets = new Assets()
+  const builds = local ? undefined : new BuildServer(backend.core.home,backend.devices)
+  await builds?.recover()
   const relay = local ? undefined : new Relay(backend.core.home,backend.devices)
   if (!local) {
-    backend.fleet.gateway.busy = () => relay!.busy()
+    backend.fleet.gateway.busy = () => relay!.busy() || builds!.busy()
     assets.restore(backend.fleet.resume() ?? [])
     backend.fleet.gateway.beforeRestart = () => backend.fleet.handoff([...assets.routes])
   }
@@ -181,9 +184,12 @@ export async function listen(settings:Settings, backend:Central|Profile) {
       const asset = {key:download[1],path:raw}
       return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,relay!,asset),true)
     }
+    const contentType = !local && raw === '/network/build' ? 'application/octet-stream' : 'application/json'
     if (req.method !== 'POST' || (req.headers.origin !== undefined && req.headers.origin !== origin)
-        || req.headers['content-type']?.split(';')[0] !== 'application/json') throw denied()
+        || req.headers['content-type']?.split(';')[0] !== contentType) throw denied()
     const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1] ?? ''
+    if (!local && (raw === '/network/build/check' || raw === '/network/build'))
+      return builds!.handle(authorize(backend.devices,token,'worker'),req,res)
     const workerRoute = /^\/network\/worker\/(poll|result|remove|drain|leave)$/.exec(path)
     if (!local && workerRoute) {
       const device = authorize(backend.devices,token,'worker')
@@ -276,5 +282,5 @@ export async function listen(settings:Settings, backend:Central|Profile) {
   })
   const cleanup = setInterval(() => assets.expire(), 60_000).unref()
   server.once('close',() => {clearInterval(cleanup); relay?.close()})
-  return {server,origin,url:origin + '/?studio=1' + (local ? '#pair=' + code : '')}
+  return {server,origin,close(){builds?.shutdown(); server.close()},url:origin + '/?studio=1' + (local ? '#pair=' + code : '')}
 }

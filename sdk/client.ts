@@ -49,6 +49,8 @@ export interface Revision {
   simulated?: boolean
   framework?: string
   explorer?: string
+  // Origin that built this revision. A project can change servers between attempts.
+  buildServer?: string
   refreshed?: boolean
   catalog?: Story[]
   screenUrl?: string
@@ -139,6 +141,9 @@ export interface Task {
   id: string
   // Use id for workspace calls. Only the worker's local CLI uses worker.taskId.
   worker?: { id: string; name: string; taskId: string; online: boolean; allowApply: boolean }
+  // Configured destination for new preview builds. The checkout still owns delivery.
+  previewBuild?: { server: string; profile: string }
+  previewBuildError?: string
   checkout: string
   host: 't3' | 'pi' | 'cli'
   sessionId: string
@@ -177,7 +182,7 @@ export interface Task {
   lockedId?: string
   partLocks?: Reference[]
   pendingLock?: { revisionId: string; region?: string; stale?: boolean; replacementId?: string }
-  refresh?: { status: 'failed' | 'building' | 'ready'; error?: string; stale?: boolean; blocked?: boolean; changedFiles?: string[] }
+  refresh?: { status: 'failed' | 'building' | 'ready'; error?: string; stale?: boolean; blocked?: boolean; changedFiles?: string[]; retryRequired?: boolean }
   cases?: StateCase[]
   view?: View
   viewSettings?: ComparisonSettings

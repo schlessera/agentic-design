@@ -29,6 +29,8 @@ onMounted(async()=>{
 const selected=computed(()=>packages.value.find(p=>p.path===pkg.value))
 const inspect=computed(()=>mode.value==='repo' && (inspected.value!==checkout.value || !inspected.value))
 const containerRequired=ref(false)
+const buildTarget=ref<Task['previewBuild']>()
+const previewBuild=computed(()=>mode.value==='repo' && !inspect.value ? buildTarget.value : undefined)
 const isolated=computed(()=>mode.value==='repo' && containerRequired.value && !inspect.value)
 const recent=computed(()=>props.tasks.filter(t=>[t.id,t.name,t.checkout,t.story,t.events[0]?.text,t.worker?.name,t.worker?.taskId].some(v=>v?.toLowerCase().includes(query.value.toLowerCase()))))
 const ambiguous=computed(()=>selected.value?.explorers.includes('histoire') && selected.value.explorers.includes('storybook'))
@@ -49,8 +51,9 @@ async function submit(){
   busy.value=true
   try{
     if(inspect.value){
-      const response=await props.client.call<{packages:Package[],containerRequired:boolean}>('project.discover',{checkout:checkout.value})
+      const response=await props.client.call<{packages:Package[],containerRequired:boolean,previewBuild?:Task['previewBuild']}>('project.discover',{checkout:checkout.value})
       containerRequired.value=response.containerRequired
+      buildTarget.value=response.previewBuild
       packages.value=response.packages
       const first=packages.value.find(p=>p.explorers.some(e=>['storybook','histoire'].includes(e))) ??
         packages.value.find(p=>p.explorers.length) ?? packages.value[0]
@@ -131,14 +134,17 @@ async function submit(){
               <template v-if="!inspect">
                 <template v-if="mode!=='import'">
                   <label>Design brief <small>Optional</small><textarea rows="3" v-model.trim="brief" placeholder="What should change? Describe the problem or the alternatives you want to explore."></textarea></label>
+                  <p v-if="previewBuild">This checkout sends source snapshots, including uncommitted changes, to <strong>{{previewBuild.server}}</strong> for Docker preview builds. Browser captures and patch verification stay on the checkout machine.</p>
                   <div class="row">
                     <label v-if="brief">Alternatives<input v-model.number="count" required type="number" min="1" max="26"></label>
-                    <label v-if="isolated">Build environment<select disabled><option>Docker required by project</option></select></label>
-                    <label v-else>Build environment<select v-model="execution"><option value="native">{{server?'Server':'Local'}} toolchain</option><option value="container">Docker only</option></select></label>
+                    <label>{{previewBuild?'Verification environment':'Build environment'}}
+                      <select v-if="isolated" disabled><option>Docker required by project</option></select>
+                      <select v-else v-model="execution"><option value="native">{{server?'Server':'Local'}} toolchain</option><option value="container">Docker only</option></select>
+                    </label>
                   </div>
                   <small>Your agent can pick up the brief once connected. Starting a project doesn’t run a model.</small>
                 </template>
-                <label class="inline"><input type="checkbox" required v-model="trusted">I trust this {{mode==='import'?'file':'project'}} and allow its code to run in previews.</label>
+                <label class="inline"><input type="checkbox" required v-model="trusted">I trust this {{mode==='import'?'file':'project'}} and allow {{previewBuild?'its source to be sent to the build server and run there.':'its code to run in previews.'}}</label>
               </template>
               <p v-if="error" role="alert">{{error}}</p>
               <button type="submit" class="primary"><LoaderCircle v-if="busy" class="spin"/>{{busy?'Working…':inspect?'Find components':mode==='import'?'Import project':'Open canvas'}}<ArrowRight v-if="!busy"/></button>
@@ -157,6 +163,7 @@ async function submit(){
                   Worker · {{ task.worker.name }} · {{ task.worker.online ? 'Online' : 'Offline' }} · {{hostNames[task.host]}}
                 </small>
                 <small v-else>{{ server ? 'Server · ' : '' }}{{hostNames[task.host]}} · {{task.integration?.missing?'Implementation missing':task.integration?.active?'Checkout active':task.connected?'Connected':task.lockedId?'Direction locked':task.standalone?'Standalone':'Checkout'}}</small>
+                <small v-if="task.previewBuild" :title="task.previewBuild.server">Preview builds · {{task.previewBuild.server}}</small>
               </span><ArrowUpRight/>
             </button>
             <p v-if="tasks.length && !recent.length">No matching projects.</p>

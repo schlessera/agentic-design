@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path, process::Command};
 
-pub fn discover(input: &Value) -> Result<Value> {
+pub fn discover(home: &Path, input: &Value) -> Result<Value> {
     let root = Path::new(arg(input, "checkout")?).canonicalize()?;
     let out = Command::new("node")
         .arg("--experimental-strip-types")
@@ -21,6 +21,7 @@ pub fn discover(input: &Value) -> Result<Value> {
     let mut discovery: Value = serde_json::from_slice(&out.stdout)?;
     discovery["containerRequired"] =
         json!(crate::policy::execution(&root, "native")? == "container");
+    crate::offload::describe(home, &root, &mut discovery)?;
     Ok(discovery)
 }
 
