@@ -57,7 +57,8 @@ function compileWorkers(npm = false) {
     for (const file of readdirSync(dir,{recursive:true,withFileTypes:true})) {
       if (!file.isFile()) continue
       const path = join(file.parentPath,file.name)
-      if (dir === 'scripts' && !['browser.ts','portable.ts','reference.ts','render.ts','mcp.ts'].includes(file.name)) continue
+      if (dir === 'scripts' && !['browser.ts','portable.ts','reference.ts','render.ts','mcp.ts',
+        'onboard.ts','onboard-files.ts','onboard-config.ts'].includes(file.name)) continue
       if (path.startsWith('adapters/hosts/fixtures/') || path.endsWith('.test.ts') ||
           path.split('/').includes('node_modules')) continue
       if (!/\.(?:ts|tsx|js|mjs|md|patch|jsx|vue|css|svg)$/.test(path) && path !== 'adapters/explorers/histoire-controls.html') continue
@@ -103,6 +104,7 @@ try {
   }, null, 2))
   await build({root:'web', build:{outDir:join(runtime,'web/dist'), emptyOutDir:true}})
   compileSDK()
+  cpSync('skills',join(runtime,'skills'),{recursive:true})
   compileWorkers()
   cpSync('packaging/container',join(runtime,'packaging/container'),{recursive:true})
   packageDependencies(dest, metadata.packages)

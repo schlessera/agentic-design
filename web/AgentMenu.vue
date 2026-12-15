@@ -33,11 +33,19 @@ async function toggle(){
     <button class="close icon" aria-label="Close agent settings" :disabled="busy" @click="dialog?.close()"><X/></button>
     <h2 id="connect-title">{{task.workspacePi?'Workspace Pi':'Connect a coding agent'}}</h2>
     <template v-if="!task.workspacePi">
-      <p>Give your coding agent this task ID. It can read the brief and continue through the CLI or MCP.</p>
-      <code>design call task.get '{{JSON.stringify({taskId:task.id})}}'</code>
-      <p>For automatic feedback, start the Pi extension in <strong>{{task.checkout}}</strong> and run</p>
-      <code>/design-attach {{task.id}}</code>
-      <p>Or launch a temporary Pi session here. It can run tools in the project and will receive pending feedback. It stops with the service.</p>
+      <p>Run a connection command in <strong>{{task.checkout}}</strong>. For optional project skills, run <kbd>design init</kbd> first.</p>
+      <h3>Codex in T3 Code</h3>
+      <code>design connect t3 --task {{task.id}}</code>
+      <p>Choose your conversation and keep the listener running. Feedback can start paid turns.</p>
+      <details>
+        <summary>Pick up requests manually with CLI or MCP</summary>
+        <p>Give your agent the command below. For MCP setup, run <kbd>design connect mcp</kbd>.</p>
+        <code>design call task.get '{{JSON.stringify({taskId:task.id})}}'</code>
+      </details>
+      <h3>Pi</h3>
+      <code>design connect pi --task {{task.id}}</code>
+      <p>In a running Pi session with the extension, use <kbd>/design-attach {{task.id}}</kbd>.</p>
+      <p>Or launch a temporary Pi session here. It receives pending feedback and stops with the service.</p>
       <label><input type="checkbox" v-model="approved">Allow Pi to use its configured model and tools. Charges may apply.</label>
     </template>
     <p v-else>Pi receives feedback on this task. Stopping it leaves your design and any unfinished work available here.</p>
@@ -49,6 +57,8 @@ async function toggle(){
 .connect{color:var(--blue);background:var(--pale);white-space:nowrap}
 dialog{max-width:min(470px,94vw);padding:26px;border:1px solid var(--line);border-radius:16px;color:inherit;box-shadow:var(--floating)}
 dialog::backdrop{background:#121c3440}h2{font-size:18px;letter-spacing:-.03em}.close{position:absolute;right:14px;top:14px}
+h3,summary{font-size:13px;font-weight:600}h3{margin:18px 0 6px}summary{cursor:pointer}kbd,strong{overflow-wrap:anywhere}
+code{user-select:all;overflow-wrap:anywhere;white-space:pre-wrap}h3+code{margin-top:0}
 p,code,label{font-size:13px;margin:14px 0;overflow-wrap:anywhere;display:block}
 p{color:var(--muted)}code{background:var(--soft);border-radius:8px;padding:12px}
 label{display:flex;gap:7px;align-items:flex-start}input{accent-color:var(--blue)}

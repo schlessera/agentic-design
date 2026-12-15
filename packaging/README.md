@@ -9,7 +9,7 @@ methods need Node.js 22.18+ and Git. Rust is only needed to build from source.
 
 ## Install from npm
 
-After publication, run these commands to install the CLI, install Playwright
+Run these commands to install the CLI, install Playwright
 Chromium and print a private link to the project chooser.
 
 ```sh
@@ -25,6 +25,68 @@ binary is missing, reinstall with `--include=optional`. There is no
 postinstall download, compiler step or service startup during installation.
 Use `design --version` to see the release and `export APP="$(design runtime)"`
 to locate installed files. npm worker and adapter entry points use `.js`.
+
+## Agent onboarding
+
+Run `design init` in the target checkout. Without a global install, use
+`npx @schlessera/agentic-design init` and replace `design` in subsequent
+commands with `npx @schlessera/agentic-design`. The wizard detects local
+tools, frameworks and explorers without executing the project's code.
+It offers Chromium setup if needed. Review the proposed files with `d`
+and type `yes` to apply, or cancel to keep your checkout unchanged.
+
+```sh
+design init --agents t3,claude --mode auto --feedback t3 --dry-run
+design init --agents t3,claude --mode auto --feedback t3 --yes
+design doctor
+design connect t3
+```
+
+The second command accepts the selected setup without prompting. It does
+not start any model turns. Use `--setup` to include the Chromium download.
+The [connection guide](https://github.com/schlessera/agentic-design/blob/main/adapters/hosts/README.md#guided-connection)
+explains sign-in and optional automatic delivery. Running a listener or
+attaching a task can start paid turns. Keep browser links private.
+
+| Choice | Effect |
+| --- | --- |
+| `--agents codex,t3,claude,pi,other` | Choose one or more hosts. Codex, T3 and other agents use `.agents/skills` and `AGENTS.md`. Claude Code uses `.claude/skills` and `CLAUDE.md`. Pi uses `.pi/skills` or shares `.agents/skills` in mixed setups. |
+| `--skills design,explore,review,refine,deliver` | Choose individual workflows, `all` (default) or `none` for instructions only. Reload agent instructions after setup. |
+| `--mode manual` | Request design work explicitly. This is the default for a fresh setup. Existing project mandates still apply. |
+| `--mode auto` | Ask the agent to inspect UI changes. This depends on the agent following the installed instructions. |
+| `--mode required` | Require up-to-date review for delivery through Agentic Design in this project. External Git operations remain independent. |
+| `--feedback manual`, `t3` or `pi` | Choose on-demand pickup or a preferred foreground connection. Run `design connect` to start it, or add `--connect` to init. |
+
+Project setup uses the Git root or current directory. Commit the selected
+skills, instruction files, `.agentic-design/project.json` and
+`.agentic-design/onboarding.json` together if you want to share them.
+The onboarding record tracks selections, hashes and settings to restore.
+Credentials, listener sessions and personal paths stay out of project files.
+Re-run `init` to change your selection. Opening a task and installing
+instructions are independent. Existing sessions retain their own authority.
+
+Use `--global` for personal defaults. Global setup manages files under
+your home directory, including `~/.agentic-design/onboarding.json`, and
+uses the same `DESIGN_HOME` for personal settings on subsequent runs.
+Project settings take precedence. Agents with custom instruction locations
+can load the generated workflow directly. For a generic global setup use
+`~/.agents/AGENTS.md`.
+
+### Check, update or remove
+
+- `design doctor --json` checks Chromium, local tools, managed files and
+  listener status. An error produces a nonzero exit. Warnings include
+  optional setup and disconnected listeners. It does not sign in to a host.
+- After upgrading the CLI, run `design update --dry-run` and `design update`
+  to refresh the saved selection from the installed release.
+- Stop listeners with Ctrl+C. `design uninstall` removes managed skills
+  and instruction blocks and restores prior settings. It preserves tasks,
+  unrelated files and separately registered MCP servers. Add `--global`
+  to manage personal setup. Remove a global npm install separately with
+  `npm uninstall --global @schlessera/agentic-design`.
+- If a managed file or block was edited, save your edits separately
+  and restore the managed content before updating or removing it.
+  Edited content is never silently overwritten. No files are staged.
 
 ## Build from source
 

@@ -113,11 +113,14 @@ impl Hosts {
         let key = &task.id;
         match op {
             "host.status" => {
+                // Pairing a conversation can itself start a paid turn. Let the
+                // listener check the same limits before sending its marker.
+                let attach_error = available(task).err().map(|error| error.to_string());
                 let state = self.0.lock().unwrap();
                 let session = state.sessions.get(key);
                 Ok(json!({
                     "running":session.is_some(), "ready":session.is_some_and(|s| s.ready),
-                    "error":state.errors.get(key)
+                    "error":state.errors.get(key), "attachError":attach_error
                 }))
             }
             "host.attach" => {
