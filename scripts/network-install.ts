@@ -24,8 +24,8 @@ export function newer(target: string, baseline: string): boolean {
   return index !== -1 && next[index] > current[index]
 }
 
-async function download(url: string, limit: number) {
-  const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(120_000) })
+async function download(url: string, limit: number, signal = AbortSignal.timeout(120_000)) {
+  const response = await fetch(url, { redirect: 'error', signal })
   if (response.status !== 200 || !response.body || (response.url && response.url !== url))
     throw new Error('npm registry request failed for ' + url + ' (' + response.status + ')')
   const reader = response.body.getReader()
@@ -43,8 +43,8 @@ async function download(url: string, limit: number) {
   }
 }
 
-async function metadata(name: string, requested: string) {
-  const bytes = await download(registry + name + '/' + requested, MiB)
+async function metadata(name: string, requested: string, signal?: AbortSignal) {
+  const bytes = await download(registry + name + '/' + requested, MiB, signal)
   const record = JSON.parse(bytes.toString())
   if (record.name !== name || record.private || (requested !== 'latest' && record.version !== requested))
     throw new Error('Unexpected npm package for ' + name)
@@ -56,8 +56,8 @@ async function metadata(name: string, requested: string) {
   return { version, tarball, integrity }
 }
 
-export async function latest(): Promise<string> {
-  return (await metadata(cli, 'latest')).version
+export async function latest(signal?: AbortSignal): Promise<string> {
+  return (await metadata(cli, 'latest', signal)).version
 }
 
 function header(block: Buffer) {
