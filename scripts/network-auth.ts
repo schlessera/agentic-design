@@ -1,0 +1,225 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import {
+  closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
+  readdirSync, unlinkSync, writeFileSync,
+} from 'node:fs'
+import { dirname, isAbsolute, join } from 'node:path'
+
+export type Role = 'browser' | 'client' | 'worker'
+export type Device = { id: string; name: string; role: Role; createdAt: number; expiresAt: number }
+export type Profile = { origin: string; token: string; device: Device }
+
+const inviteLifetime = 5 * 60_000
+const deviceLifetime = 30 * 24 * 60 * 60_000
+const inviteError = 'Invalid, expired or already used pairing code for this role'
+const deviceError = 'Invalid, expired or revoked device credential'
+const idPattern = /^[a-f0-9]{32}$/
+const tokenPattern = /^([a-f0-9]{32})\.[a-f0-9]{64}$/
+const profilePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const random = (bytes = 32) => randomBytes(bytes).toString('hex')
+const digest = (value: string) => createHash('sha256').update(value).digest('hex')
+
+export function validateOrigin(raw: string): string {
+  const error = 'Use an HTTPS server origin or HTTP on loopback without credentials, path, query or fragment'
+  // Check the authority before URL normalizes dot segments, backslashes and numeric IPv4 aliases.
+  const match = typeof raw === 'string' &&
+    /^(https?):\/\/(\[[a-f0-9:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?\/?$/i.exec(raw)
+  if (!match || !URL.canParse(raw) || Number(match[3]) === 0) throw new Error(error)
+  const url = new URL(raw)
+  const host = match[2].toLowerCase()
+  if (url.protocol === 'http:' && !['127.0.0.1', '[::1]', 'localhost'].includes(host)) throw new Error(error)
+  if (!host.startsWith('[') && (url.hostname !== host || host.length > 253 ||
+    host.split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)))) throw new Error(error)
+  return url.origin
+}
+
+function identity({ name, role }: Pick<Device, 'name' | 'role'>) {
+  if (role !== 'browser' && role !== 'client' && role !== 'worker') throw new Error('Invalid device role')
+  if (typeof name !== 'string' || !name.trim() || name.length > 100 || /[\p{Cc}\p{Cf}]/u.test(name))
+    throw new Error('Use a device name of 1–100 printable characters')
+  return { name: name.trim(), role }
+}
+
+function device(record: Device): Device {
+  const { id, createdAt, expiresAt } = record
+  if (typeof id !== 'string' || !idPattern.test(id) || !Number.isSafeInteger(createdAt) ||
+      !Number.isSafeInteger(expiresAt) || expiresAt <= createdAt) throw new Error('Invalid device record')
+  // Only public device fields may be returned in responses and profile listings.
+  return { id, ...identity(record), createdAt, expiresAt }
+}
+
+function directory(home: string, kind: 'invites' | 'devices' | 'profiles') {
+  if (!isAbsolute(home)) throw new Error('Set DESIGN_HOME to an absolute directory')
+  const root = join(home, 'network')
+  const target = join(root, kind)
+  for (const dir of [home, root, target]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const stat = lstatSync(dir)
+    if (!stat.isDirectory() || stat.uid !== process.geteuid?.() || stat.mode & 0o077)
+      throw new Error('Use private directories owned by this user (mode 0700) in DESIGN_HOME')
+  }
+  return target
+}
+
+// Immutable records. A hard link only publishes a fully written file, and never
+// replaces an existing record created concurrently by another CLI process.
+function publish(path: string, record: object) {
+  const tmp = join(dirname(path), '.' + random(16))
+  const fd = openSync(tmp, 'wx', 0o600)
+  try {
+    writeFileSync(fd, JSON.stringify(record) + '\n')
+    fsyncSync(fd)
+    linkSync(tmp, path)
+  } finally {
+    closeSync(fd)
+    unlinkSync(tmp)
+  }
+}
+
+function read<T>(path: string): T | undefined {
+  let fd: number
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw new Error('Cannot open private network record')
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || stat.uid !== process.geteuid?.() || stat.mode & 0o077 || stat.size > 8192)
+      throw new Error('Expected a private network record (mode 0600)')
+    const data = JSON.parse(readFileSync(fd, 'utf8'))
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid network record')
+    return data
+  } catch {
+    // JSON parse errors can include the contents of a profile.
+    throw new Error('Expected a valid private network record (mode 0600)')
+  } finally {
+    closeSync(fd)
+  }
+}
+
+type Invite = Pick<Device, 'name' | 'role' | 'expiresAt'>
+type Credential = Device & { digest: string }
+
+export class Devices {
+  private readonly invites: string
+  private readonly devices: string
+
+  constructor(home: string) {
+    this.invites = directory(home, 'invites')
+    this.devices = directory(home, 'devices')
+  }
+
+  invite(role: Role, name: string): string {
+    const code = random()
+    publish(join(this.invites, digest(code)), { ...identity({ role, name }), expiresAt: Date.now() + inviteLifetime })
+    return code
+  }
+
+  pair(code: string, role: Role): { token: string; device: Device } {
+    if (typeof code !== 'string' || !/^[a-f0-9]{64}$/.test(code)) throw new Error(inviteError)
+    const path = join(this.invites, digest(code))
+    const grant = read<Invite>(path)
+    const createdAt = Date.now()
+    if (!grant || grant.role !== role || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= createdAt)
+      throw new Error(inviteError)
+    const paired = { id: random(16), ...identity(grant), createdAt, expiresAt: createdAt + deviceLifetime }
+    // Two processes may have read the invitation. Only the unlink winner can issue a credential.
+    try {
+      unlinkSync(path)
+    } catch {
+      throw new Error(inviteError)
+    }
+    const token = paired.id + '.' + random()
+    publish(join(this.devices, paired.id), { ...paired, digest: digest(token) })
+    return { token, device: paired }
+  }
+
+  check(token: string): Device {
+    const id = typeof token === 'string' && tokenPattern.exec(token)?.[1]
+    if (!id) throw new Error(deviceError)
+    const record = read<Credential>(join(this.devices, id))
+    if (!record || record.id !== id || record.expiresAt <= Date.now() ||
+        typeof record.digest !== 'string' || !/^[a-f0-9]{64}$/.test(record.digest) ||
+        !timingSafeEqual(Buffer.from(record.digest), Buffer.from(digest(token)))) throw new Error(deviceError)
+    return device(record)
+  }
+
+  active(id: string): boolean {
+    if (typeof id !== 'string' || !idPattern.test(id)) return false
+    const record = read<Credential>(join(this.devices, id))
+    return !!record && record.id === id && device(record).expiresAt > Date.now()
+  }
+
+  list(): Device[] {
+    const result: Device[] = []
+    for (const id of readdirSync(this.devices).filter(id => idPattern.test(id))) {
+      const record = read<Credential>(join(this.devices, id))
+      if (record && record.id === id) result.push(device(record))
+    }
+    return result.sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  revoke(id: string): void {
+    if (typeof id !== 'string' || !idPattern.test(id)) throw new Error('Invalid device ID')
+    try {
+      unlinkSync(join(this.devices, id))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+}
+
+function profilePath(home: string, name: string) {
+  if (typeof name !== 'string' || !profilePattern.test(name))
+    throw new Error('Use a profile name of 1–64 letters, numbers, dots, underscores or hyphens starting with a letter or number')
+  return join(directory(home, 'profiles'), name)
+}
+
+// Check before spending a one-use code. The exclusive write below still
+// protects a competing CLI that finishes pairing while this one connects.
+export function assertNewProfile(home: string, name: string): void {
+  if (lstatSync(profilePath(home, name), { throwIfNoEntry: false }))
+    throw new Error('Profile already exists')
+}
+
+function profile(record: Profile): Profile {
+  const { origin, token } = record
+  const paired = device(record.device)
+  if (typeof token !== 'string' || tokenPattern.exec(token)?.[1] !== paired.id)
+    throw new Error('Invalid profile credential')
+  return { origin: validateOrigin(origin), token, device: paired }
+}
+
+export function saveProfile(home: string, name: string, value: Profile): void {
+  const path = profilePath(home, name)
+  try {
+    publish(path, profile(value))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('Profile already exists')
+    throw error
+  }
+}
+
+export function loadProfile(home: string, name: string): Profile {
+  const record = read<Profile>(profilePath(home, name))
+  if (!record) throw new Error('Unknown profile')
+  return profile(record)
+}
+
+export function removeProfile(home: string, name: string): void {
+  unlinkSync(profilePath(home, name))
+}
+
+export function listProfiles(home: string): { name: string; origin: string; device: Device }[] {
+  const dir = directory(home, 'profiles')
+  const result = []
+  for (const name of readdirSync(dir).filter(name => profilePattern.test(name)).sort()) {
+    const record = read<Profile>(join(dir, name))
+    if (!record) continue
+    const { origin, device } = profile(record)
+    result.push({ name, origin, device })
+  }
+  return result
+}

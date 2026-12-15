@@ -4,7 +4,7 @@ import { Check, CircleAlert, Download, FileDiff, GitBranch, LoaderCircle, Refres
 import type { DesignClient, Patch, Revision, Task } from '../sdk/client'
 import { message } from './labels'
 
-const props = defineProps<{ task: Task; revision: Revision; client: DesignClient }>()
+const props = defineProps<{ task: Task; revision: Revision; client: DesignClient; server?: boolean }>()
 const emit = defineEmits<{ states: []; refresh: [] }>()
 const patch = shallowRef<Patch>()
 const scope = ref<'design' | 'feature' | 'recovery'>('design')
@@ -99,7 +99,7 @@ onMounted(inspect)
         <button class="icon" aria-label="Inspect checkout" title="Inspect checkout" :disabled="!!busy" @click="inspect"><RefreshCw /></button>
       </div>
       <p class="destination" :title="patch?.destination || task.checkout">
-        <GitBranch /> {{ patch?.destination || task.checkout }}
+        <GitBranch /> {{ server ? 'Server · ' : '' }}{{ patch?.destination || task.checkout }}
         <span v-if="patch?.branch">· {{ patch.branch }} · {{ patch.head?.slice(0, 8) }}</span>
       </p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
@@ -168,7 +168,7 @@ onMounted(inspect)
     <dialog ref="confirmation" class="agent-dialog">
       <template v-if="patch">
         <h2>{{ action === 'apply' ? 'Apply changes' : 'Undo changes' }} for {{ revision.label }}?</h2>
-        <p>{{ action === 'apply' ? 'Write the design patch to' : 'Restore the previous working files in' }} <code>{{ patch.destination }}</code>.</p>
+        <p>{{ action === 'apply' ? 'Write the design patch to' : 'Restore the previous working files in' }} <code>{{ patch.destination }}</code>{{ server ? ' on the server' : '' }}.</p>
         <p>{{ patch.files.length }} {{ patch.files.length === 1 ? 'file' : 'files' }} will change. Staging is preserved.</p>
         <footer>
           <button @click="confirmation?.close()">Cancel</button>

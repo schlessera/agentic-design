@@ -3,7 +3,7 @@ import {ref} from 'vue'
 import {Laptop,LoaderCircle,Terminal,X} from '@lucide/vue'
 import type {DesignClient,Task} from '../sdk/client'
 import {message} from './labels'
-const props=defineProps<{client:DesignClient,task:Task&{workspacePi?:boolean}}>()
+const props=defineProps<{client:DesignClient,task:Task&{workspacePi?:boolean},server?:boolean}>()
 const emit=defineEmits<{refresh:[]}>()
 const dialog=ref<HTMLDialogElement>(), busy=ref(false), error=ref(''), approved=ref(false)
 async function open(){
@@ -33,7 +33,7 @@ async function toggle(){
     <button class="close icon" aria-label="Close agent settings" :disabled="busy" @click="dialog?.close()"><X/></button>
     <h2 id="connect-title">{{task.workspacePi?'Workspace Pi':'Connect a coding agent'}}</h2>
     <template v-if="!task.workspacePi">
-      <p>Run a connection command in <strong>{{task.checkout}}</strong>. For optional project skills, run <kbd>design init</kbd> first.</p>
+      <p>Run a connection command {{server?'on the server ':''}}in <strong>{{task.checkout}}</strong>. For optional project skills, run <kbd>design init</kbd> first.</p>
       <h3>Codex in T3 Code</h3>
       <code>design connect t3 --task {{task.id}}</code>
       <p>Choose your conversation and keep the listener running. Feedback can start paid turns.</p>
@@ -45,7 +45,7 @@ async function toggle(){
       <h3>Pi</h3>
       <code>design connect pi --task {{task.id}}</code>
       <p>In a running Pi session with the extension, use <kbd>/design-attach {{task.id}}</kbd>.</p>
-      <p>Or launch a temporary Pi session here. It receives pending feedback and stops with the service.</p>
+      <p>Or launch a temporary Pi session {{server?'on the server':'here'}}. It receives pending feedback and stops with the service.</p>
       <label><input type="checkbox" v-model="approved">Allow Pi to use its configured model and tools. Charges may apply.</label>
     </template>
     <p v-else>Pi receives feedback on this task. Stopping it leaves your design and any unfinished work available here.</p>

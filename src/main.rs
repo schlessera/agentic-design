@@ -4,6 +4,7 @@ mod delivery;
 mod hosts;
 mod jobs;
 mod model;
+mod network;
 mod policy;
 mod portable;
 mod project;
@@ -59,6 +60,11 @@ const HELP: &str = r#"Agentic Design
   design offer CONNECTED_TASK_ID SAVED_TASK_ID
                                    Offer to continue work, subject to confirmation
   design call OPERATION JSON|-     Use JSON input or read stdin, print JSON output
+  design server [--port PORT]      Run a central workspace on loopback
+  design server --help             Pair devices, enable private HTTPS and manage updates
+  design client NAME studio        Open a paired server over a local browser connection
+  design client NAME mcp           Connect an agent to a paired server
+  design worker NAME               Report versions and follow server updates
   design serve [PORT]              Run the loopback service in the foreground
   design stop                      Stop this user's local service
 
@@ -337,6 +343,12 @@ fn confirmed(action: &str) -> Result<bool> {
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("--help");
+    let home = env::var_os("DESIGN_HOME").map(PathBuf::from).or_else(|| {
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/agentic-design"))
+    });
+    if let Some(home) = &home {
+        network::dispatch(home, &args)?;
+    }
     match command {
         "--help" | "-h" | "help" => {
             println!("{HELP}");
@@ -365,12 +377,7 @@ fn main() -> Result<()> {
         }
         _ => {}
     }
-    let home = if let Some(h) = env::var_os("DESIGN_HOME") {
-        PathBuf::from(h)
-    } else {
-        PathBuf::from(env::var_os("HOME").context("Set DESIGN_HOME")?)
-            .join(".local/share/agentic-design")
-    };
+    let home = home.context("Set DESIGN_HOME")?;
     // Help, discovery and a dry run must not create a service or user profile.
     if matches!(
         command,
@@ -400,6 +407,16 @@ fn main() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
+    if matches!(command, "server" | "client" | "worker")
+        && (args.iter().any(|a| matches!(a.as_str(), "--help" | "-h"))
+            || (command != "client"
+                && matches!(
+                    args.get(1).map(String::as_str),
+                    Some("install" | "status" | "uninstall")
+                )))
+    {
+        return network::run(&std::path::absolute(home)?, &args);
+    }
     fs::create_dir_all(&home)?;
     let home = home.canonicalize()?;
     ensure!(
@@ -408,6 +425,7 @@ fn main() -> Result<()> {
     );
     let second = || args.get(1).context("Missing argument, see design --help");
     match command {
+        "server" | "client" | "worker" => network::run(&home, &args)?,
         "serve" => {
             let port = args.get(1).map(|p| p.parse()).transpose()?.unwrap_or(0);
             tokio::runtime::Builder::new_multi_thread()

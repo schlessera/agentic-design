@@ -5,9 +5,10 @@ import type {DesignClient,Task} from '../sdk/client'
 import type {Package} from '../adapters/explorers/discover'
 import {hostNames,message,project} from './labels'
 
-const props=defineProps<{client:DesignClient,tasks:Task[]}>()
+const props=defineProps<{client:DesignClient,tasks:Task[],server?:boolean}>()
 const emit=defineEmits<{open:[id:string]}>()
 const modes=[{id:'repo',title:'Open checkout',icon:FolderGit2},{id:'new',title:'Start from scratch',icon:Plus},{id:'import',title:'Import',icon:FileArchive}] as const
+const availableModes=props.server?modes.filter(item=>item.id!=='import'):modes
 const labels={storybook:'Storybook',histoire:'Histoire',temporary:'Temporary Storybook',app:'Application'}
 const mode=ref<typeof modes[number]['id']>('repo')
 const name=ref(''), checkout=ref(''), template=ref(''), story=ref(''), brief=ref(''), file=ref('')
@@ -80,17 +81,18 @@ async function submit(){
     <div class="deck">
       <div class="lead">
         <h1>Design projects</h1>
-        <span><i class="online"></i> Local workspace</span>
+        <span><i class="online"></i> {{server?'Server workspace':'Local workspace'}}</span>
       </div>
       <div class="split">
         <section>
           <div class="modes">
-            <button v-for="item in modes" :key="item.id" :aria-pressed="item.id===mode" :disabled="busy" @click="mode=item.id">
+            <button v-for="item in availableModes" :key="item.id" :aria-pressed="item.id===mode" :disabled="busy" @click="mode=item.id">
               <component :is="item.icon"/>{{item.title}}
             </button>
           </div>
           <form @submit.prevent="submit">
             <fieldset :disabled="busy">
+              <p v-if="server">Projects, builds and coding agents run on the server. Use paths on that machine.</p>
               <template v-if="mode==='import'">
                 <label>Import format<select v-model="kind"><option value="session">Agentic Design session</option><option value="archive">Claude Design archive</option></select></label>
                 <label>Local file<input required v-model.trim="file" placeholder="/path/to/export.zip"></label>
@@ -98,7 +100,7 @@ async function submit(){
                 <label v-else>Matching checkout <small>Leave blank for a standalone session</small><input v-model.trim="checkout" placeholder="/path/to/checkout"></label>
               </template>
               <template v-if="mode==='repo'">
-                <label>Local Git checkout<input required v-model.trim="checkout" placeholder="/path/to/project"></label>
+                <label>{{server?'Server':'Local'}} Git checkout<input required v-model.trim="checkout" placeholder="/path/to/project"></label>
                 <p v-if="inspect">Find components, applications and stories without running project code.</p>
                 <template v-else>
                   <label>Package<select v-model="pkg"><option v-for="p in packages" :value="p.path" :key="p.path">{{p.path}} · {{p.name}} · {{p.framework}}{{p.uiSdk?' · UI SDK':''}}</option></select></label>
@@ -124,7 +126,7 @@ async function submit(){
                   </select></label>
                   <label v-if="!['static','git'].includes(starter)">Preview<select v-model="explorer"><option value="app">Application</option><option value="storybook">Storybook</option><option value="histoire">Histoire</option></select></label>
                 </div>
-                <label v-if="starter==='git'">Git template<input required v-model.trim="template" placeholder="HTTPS URL or absolute local path"></label>
+                <label v-if="starter==='git'">Git template<input required v-model.trim="template" :placeholder="server?'HTTPS URL or absolute server path':'HTTPS URL or absolute local path'"></label>
               </template>
               <template v-if="!inspect">
                 <template v-if="mode!=='import'">
@@ -132,7 +134,7 @@ async function submit(){
                   <div class="row">
                     <label v-if="brief">Alternatives<input v-model.number="count" required type="number" min="1" max="26"></label>
                     <label v-if="isolated">Build environment<select disabled><option>Docker required by project</option></select></label>
-                    <label v-else>Build environment<select v-model="execution"><option value="native">Local toolchain</option><option value="container">Docker only</option></select></label>
+                    <label v-else>Build environment<select v-model="execution"><option value="native">{{server?'Server':'Local'}} toolchain</option><option value="container">Docker only</option></select></label>
                   </div>
                   <small>Your agent can pick up the brief once connected. Starting a project doesn’t run a model.</small>
                 </template>
@@ -161,7 +163,7 @@ async function submit(){
               <p>Start from a brief or an existing interface. Compare directions, combine the parts you like, then check every state.</p>
             </div>
           </div>
-          <div class="terminal"><Terminal/><span>From a coding agent, run <code>design open . --trust</code></span></div>
+          <div class="terminal"><Terminal/><span>{{server?'On the server':'From a coding agent'}}, run <code>design open . --trust</code></span></div>
         </div>
       </div>
     </div>

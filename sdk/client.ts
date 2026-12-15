@@ -291,10 +291,12 @@ export class DesignClient {
   private endpoint: string
   private token: Promise<string>
   private images = new Map<string,string>()
+  private onUnauthorized?: () => void
 
-  constructor(endpoint?: string, bearer?: string) {
+  constructor(endpoint?: string, bearer?: string, onUnauthorized?: () => void) {
     this.endpoint = endpoint ?? location.origin
-    this.token = bearer ? Promise.resolve(bearer) : this.pair()
+    this.onUnauthorized = onUnauthorized
+    this.token = bearer === undefined ? this.pair() : Promise.resolve(bearer)
   }
 
   private async pair(): Promise<string> {
@@ -312,6 +314,7 @@ export class DesignClient {
       headers: {'Content-Type':'application/json', Authorization:'Bearer ' + bearer},
       body: JSON.stringify(input),
     })
+    if (response.status === 401 && bearer) this.onUnauthorized?.()
     const body = await response.json()
     if (!response.ok) throw new Error(body.error ?? 'Workspace unavailable')
     return body

@@ -15,7 +15,7 @@ import StatePanel from './StatePanel.vue'
 import { activeRevisions, groups, settings, stepUrl, type Tile } from './board'
 import { current, evidenceLabels, hostNames, message } from './labels'
 
-const props = defineProps<{ task: Task; client: DesignClient }>()
+const props = defineProps<{ task: Task; client: DesignClient; server?: boolean }>()
 const panelOpen = defineModel<boolean>('panelOpen', { required: true })
 const emit = defineEmits<{ refresh: []; open: [id: string, url?: string] }>()
 const board = ref<InstanceType<typeof Comparison>>()
@@ -313,7 +313,7 @@ function openExport() {
   exportError.value = ''
   artifact.value = undefined
   format.value = 'png'
-  sourceTarget.value = props.task.standalone && !archive.value &&
+  sourceTarget.value = !props.server && props.task.standalone && !archive.value &&
     locked.value?.status === 'ready' && !locked.value.superseded ? locked.value : undefined
   exportScope.value = mode.value === 'states' && cases.value.length ? 'cases' : archive.value || mode.value !== 'explore' ? 'selected' : 'round'
   exportDialog.value?.showModal()
@@ -516,7 +516,7 @@ function edit() {
         </div>
         </template>
       </nav>
-      <Adaptation :task="task" :client="client" @open="(id, url) => emit('open', id, url)" />
+      <Adaptation :task="task" :client="client" :server="server" @open="(id, url) => emit('open', id, url)" />
       <div v-if="task.reconciliation?.status" class="part-locks">
         {{ task.reconciliation.supersededBy ? 'A related task owns the accepted patch.' : 'Combined design · ' + task.reconciliation.status }}
         <button class="secondary" @click="related?.open()">Compare locks</button>
@@ -548,7 +548,7 @@ function edit() {
           @visit="visitCase" @refresh="emit('refresh')" />
         <Comparison v-if="cases.length" ref="stateBoard" v-show="mode === 'states'" :active="mode === 'states'"
           :task="task" state-mode :case-id="caseId" :capturing="capturing" @capture="capture" @activate="activate" />
-        <PatchReview v-if="mode === 'review'" :key="locked.id" :task="task" :revision="locked" :client="client"
+        <PatchReview v-if="mode === 'review'" :key="locked.id" :task="task" :revision="locked" :client="client" :server="server"
           @states="mode = 'states'" @refresh="emit('refresh')" />
       </template>
     </div>
@@ -599,7 +599,7 @@ function edit() {
           <template v-if="locked"><dt>Direction</dt><dd>{{ locked.label }}
             <button class="unlock" :disabled="saving" @click="unlock()"><LockKeyholeOpen /> Unlock</button></dd></template>
           <dt>Session</dt><dd>{{ task.sessionId }}</dd>
-          <dt>Checkout</dt><dd>{{ task.checkout }}</dd>
+          <dt>{{ server ? 'Server checkout' : 'Checkout' }}</dt><dd>{{ task.checkout }}</dd>
           <dt>Policy</dt><dd>{{ task.policy === 'verified' ? 'Confirmation required' : 'Agent report accepted' }}</dd>
           <template v-if="task.automation">
             <dt>Auto design</dt><dd>{{ task.automation.active ? 'On' : 'Off' }} · {{ task.automation.source }}</dd>
@@ -779,7 +779,7 @@ function edit() {
         </div>
       </div>
     </aside>
-    <Materials ref="materials" :task="task" :client="client" :selected="selected" :disabled="!!retry"
+    <Materials ref="materials" :task="task" :client="client" :selected="selected" :disabled="!!retry" :server="server"
       @refresh="emit('refresh')" @cite="cite" @visit="visit" />
     <FeatureTasks v-if="!task.standalone" ref="related" :task="task" :client="client" @refresh="emit('refresh')" />
     <dialog ref="referenceDialog" class="agent-dialog options" aria-labelledby="reference-title">
