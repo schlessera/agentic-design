@@ -148,8 +148,8 @@
     <rect x="28" y="274" width="1064" height="60" rx="13" fill="#ffffff" stroke="#dde2ec" stroke-width="1.2"/>
   </g>
   <circle cx="52" cy="304" r="5" fill="#14a171"/>
-  <text x="68" y="300" class="font bar-title">One durable local session · Two equal entry points</text>
-  <text x="68" y="318" class="font bar-sub">Start, give feedback, delegate, or take over from the Visual Canvas or directly inside Pi, Codex (T3 Code), MCP, or CLI — zero copy-paste handoffs.</text>
+  <text x="68" y="300" class="font bar-title">One durable session · Local or private central Studio</text>
+  <text x="68" y="318" class="font bar-sub">Drive the same task from the canvas or inside Codex (T3 Code), Claude Code, Pi, MCP, or CLI. Zero copy-paste handoffs.</text>
 
   <!-- Right-side mode badges inside bottom bar -->
   <rect x="886" y="290" width="90" height="28" rx="7" fill="#edf2ff"/>

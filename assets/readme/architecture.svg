@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">Agentic Design Local-First Architecture</title>
-  <desc id="arch-desc">One local Rust service connects the Vue browser canvas, CLI, MCP, SDK, and coding agent hosts (Pi and Codex in T3 Code) to SQLite storage, disposable source snapshots, isolated preview origins, and authorized patch delivery.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 464" width="1120" height="464" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">Agentic Design Architecture</title>
+  <desc id="arch-desc">One Rust service connects Studio, coding agents (Codex in T3 Code, Claude Code, Pi), CLI, MCP, and SDK to SQLite storage, disposable source snapshots, separate-origin previews, confirmation-gated patches, and optional private server plus outbound worker checkouts.</desc>
   <defs>
     <pattern id="archDots" width="20" height="20" patternUnits="userSpaceOnUse">
       <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
@@ -24,124 +24,138 @@
       .title { font-size: 14px; font-weight: 700; fill: #1d2332; }
       .sub { font-size: 12px; fill: #515c71; }
       .lbl { font-size: 11px; font-weight: 600; fill: #475569; }
+      .chip { font-size: 10.5px; font-weight: 700; }
     </style>
   </defs>
 
   <!-- Outer card -->
-  <rect x="1" y="1" width="1118" height="418" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
-  <rect x="2" y="2" width="1116" height="416" rx="17" fill="url(#archDots)"/>
+  <rect x="1" y="1" width="1118" height="462" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="460" rx="17" fill="url(#archDots)"/>
 
   <!-- Column headers -->
   <text x="30" y="34" class="f kicker">SURFACES &amp; CODING AGENTS</text>
-  <text x="412" y="34" class="f kicker">ONE LOCAL SERVICE (PER OS USER)</text>
+  <text x="412" y="34" class="f kicker">DESIGN SERVICE (LOCAL OR SERVER)</text>
   <text x="772" y="34" class="f kicker">ISOLATED EXECUTION &amp; CODEBASE</text>
 
   <!-- LEFT COLUMN: 3 surfaces -->
-  <!-- 1. Browser Canvas -->
+  <!-- 1. Studio Workspace -->
   <g filter="url(#shadow)">
-    <rect x="28" y="50" width="296" height="92" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+    <rect x="28" y="50" width="296" height="90" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
   </g>
-  <rect x="44" y="65" width="30" height="30" rx="8" fill="#edf2ff"/>
-  <rect x="51" y="73" width="16" height="14" rx="2.5" fill="none" stroke="#2f56d9" stroke-width="1.8"/>
-  <line x1="51" y1="78" x2="67" y2="78" stroke="#2f56d9" stroke-width="1.5"/>
-  <text x="86" y="79" class="f title">Visual Workspace (Vue UI)</text>
-  <text x="86" y="97" class="f sub">Local browser or via SSH/dev tunnel</text>
-  <text x="44" y="126" class="f" font-size="11.5" font-weight="600" fill="#2f56d9">Paired session · Explore / States / Review</text>
+  <rect x="44" y="64" width="30" height="30" rx="8" fill="#edf2ff"/>
+  <rect x="51" y="72" width="16" height="14" rx="2.5" fill="none" stroke="#2f56d9" stroke-width="1.8"/>
+  <line x1="51" y1="77" x2="67" y2="77" stroke="#2f56d9" stroke-width="1.5"/>
+  <text x="86" y="78" class="f title">Studio Workspace (Vue UI)</text>
+  <text x="86" y="96" class="f sub">Local browser, paired client, or HTTPS</text>
+  <text x="44" y="124" class="f" font-size="11.5" font-weight="600" fill="#2f56d9">Explore · States · Review · Updates</text>
 
   <!-- 2. Coding Agent + Host Bridge -->
   <g filter="url(#shadow)">
-    <rect x="28" y="164" width="296" height="106" rx="13" fill="#ffffff" stroke="#2f56d9" stroke-width="1.4"/>
+    <rect x="28" y="156" width="296" height="102" rx="13" fill="#ffffff" stroke="#2f56d9" stroke-width="1.4"/>
   </g>
-  <rect x="44" y="179" width="30" height="30" rx="8" fill="#2f56d9"/>
-  <path d="M53 190 l5 4 -5 4 M60 198 h5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="86" y="193" class="f title">Your Coding Agent</text>
-  <text x="86" y="211" class="f sub">Pi · Codex (T3 Code) · any MCP/CLI agent</text>
-  <text x="44" y="238" class="f sub">Uses its own model access &amp; vision to</text>
-  <text x="44" y="255" class="f sub">author code, self-review, and deliver PRs.</text>
+  <rect x="44" y="170" width="30" height="30" rx="8" fill="#2f56d9"/>
+  <path d="M53 181 l5 4 -5 4 M60 189 h5" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="86" y="184" class="f title">Your Coding Agent</text>
+  <text x="86" y="202" class="f sub">Codex (T3 Code) · Claude Code · Pi</text>
+  <text x="44" y="228" class="f sub">Uses its own model access and vision to</text>
+  <text x="44" y="245" class="f sub">edit source, self-review, and open PRs.</text>
 
   <!-- 3. CLI / MCP / TypeScript SDK -->
   <g filter="url(#shadow)">
-    <rect x="28" y="292" width="296" height="96" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+    <rect x="28" y="274" width="296" height="90" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
   </g>
-  <rect x="44" y="307" width="30" height="30" rx="8" fill="#eef1f6"/>
-  <path d="M52 318 l4 4 -4 4 M60 326 h5" fill="none" stroke="#334155" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="86" y="321" class="f title">CLI, stdio MCP &amp; TS SDK</text>
-  <text x="86" y="339" class="f sub">design call · design mcp · embed SDK</text>
-  <text x="44" y="368" class="f sub">Headless automation &amp; React/web embedding.</text>
+  <rect x="44" y="288" width="30" height="30" rx="8" fill="#eef1f6"/>
+  <path d="M52 299 l4 4 -4 4 M60 307 h5" fill="none" stroke="#334155" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="86" y="302" class="f title">CLI, stdio MCP &amp; TS SDK</text>
+  <text x="86" y="320" class="f sub">design init · design connect · mcp</text>
+  <text x="44" y="348" class="f sub">Headless automation, CI, and web embedding.</text>
 
   <!-- CENTER HUB: Rust Service -->
   <g filter="url(#shadow)">
-    <rect x="410" y="50" width="270" height="338" rx="16" fill="#1d2332" stroke="#2f56d9" stroke-width="2"/>
+    <rect x="410" y="50" width="270" height="314" rx="16" fill="#1d2332" stroke="#2f56d9" stroke-width="2"/>
   </g>
-  <rect x="428" y="68" width="114" height="22" rx="6" fill="#2f56d9"/>
-  <text x="485" y="83" text-anchor="middle" class="m" font-size="10.5" font-weight="700" fill="#ffffff">design (Rust)</text>
-  <text x="428" y="114" class="f" font-size="16" font-weight="700" fill="#ffffff">Local Design Service</text>
-  <text x="428" y="134" class="f" font-size="12" fill="#a8b3c7">Loopback HTTP JSON + SSE</text>
+  <rect x="428" y="66" width="114" height="22" rx="6" fill="#2f56d9"/>
+  <text x="485" y="81" text-anchor="middle" class="m" font-size="10.5" font-weight="700" fill="#ffffff">design (Rust)</text>
+  <text x="428" y="110" class="f" font-size="16" font-weight="700" fill="#ffffff">Agentic Design Service</text>
+  <text x="428" y="128" class="f" font-size="11.8" fill="#a8b3c7">Loopback HTTP · Optional HTTPS server</text>
 
   <!-- Inner modules inside Rust service -->
-  <rect x="428" y="152" width="234" height="44" rx="9" fill="#273046" stroke="#36425e"/>
-  <text x="442" y="170" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">SQLite (WAL) &amp; Evidence Store</text>
-  <text x="442" y="186" class="f" font-size="11" fill="#9fb0cc">Revisions, captures, lineage, decisions</text>
+  <rect x="428" y="144" width="234" height="44" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="442" y="162" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">SQLite (WAL) &amp; Evidence Store</text>
+  <text x="442" y="178" class="f" font-size="11" fill="#9fb0cc">Revisions, captures, lineage, decisions</text>
 
-  <rect x="428" y="206" width="234" height="44" rx="9" fill="#273046" stroke="#36425e"/>
-  <text x="442" y="224" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Task Authority &amp; Budgets</text>
-  <text x="442" y="240" class="f" font-size="11" fill="#9fb0cc">Delegation policy, locks, spend ceilings</text>
+  <rect x="428" y="196" width="234" height="44" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="442" y="214" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Task Authority &amp; Budgets</text>
+  <text x="442" y="230" class="f" font-size="11" fill="#9fb0cc">Delegation policy, locks, spend ceilings</text>
 
-  <rect x="428" y="260" width="234" height="44" rx="9" fill="#273046" stroke="#36425e"/>
-  <text x="442" y="278" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Durable Inbox &amp; Host Leases</text>
-  <text x="442" y="294" class="f" font-size="11" fill="#9fb0cc">Routes feedback · recovers disconnects</text>
+  <rect x="428" y="248" width="234" height="44" rx="9" fill="#273046" stroke="#36425e"/>
+  <text x="442" y="266" class="f" font-size="12.5" font-weight="600" fill="#eef2ff">Durable Inbox &amp; Host Leases</text>
+  <text x="442" y="282" class="f" font-size="11" fill="#9fb0cc">Routes feedback · recovers disconnects</text>
 
-  <rect x="428" y="314" width="234" height="54" rx="9" fill="#173832" stroke="#1f6d55"/>
-  <text x="442" y="334" class="f" font-size="12.5" font-weight="600" fill="#a7f3d0">Preview &amp; Job Supervisor</text>
-  <text x="442" y="351" class="f" font-size="11" fill="#7ddcc0">TS adapters · Playwright · CI verify</text>
+  <rect x="428" y="300" width="234" height="48" rx="9" fill="#173832" stroke="#1f6d55"/>
+  <text x="442" y="319" class="f" font-size="12.5" font-weight="600" fill="#a7f3d0">Preview &amp; Fleet Supervisor</text>
+  <text x="442" y="336" class="f" font-size="11" fill="#7ddcc0">Playwright · Docker · Idle-aware updates</text>
 
   <!-- RIGHT COLUMN: 3 isolated targets -->
   <!-- 1. Disposable Source Snapshots -->
   <g filter="url(#shadow)">
-    <rect x="770" y="50" width="322" height="92" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+    <rect x="770" y="50" width="322" height="90" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
   </g>
-  <rect x="786" y="65" width="76" height="20" rx="5" fill="#edf2ff"/>
-  <text x="824" y="79" text-anchor="middle" class="m" font-size="10" font-weight="700" fill="#2f56d9">ISOLATED</text>
-  <text x="786" y="106" class="f title">Disposable Source Copies</text>
-  <text x="786" y="126" class="f sub">Captures tracked + uncommitted edits per slot.</text>
+  <rect x="786" y="64" width="76" height="20" rx="5" fill="#edf2ff"/>
+  <text x="824" y="78" text-anchor="middle" class="m" font-size="10" font-weight="700" fill="#2f56d9">ISOLATED</text>
+  <text x="786" y="104" class="f title">Disposable Source Copies</text>
+  <text x="786" y="124" class="f sub">Captures tracked and uncommitted edits per slot.</text>
 
   <!-- 2. Live Previews -->
   <g filter="url(#shadow)">
-    <rect x="770" y="164" width="322" height="106" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+    <rect x="770" y="156" width="322" height="102" rx="13" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
   </g>
-  <rect x="786" y="179" width="146" height="20" rx="5" fill="#edf2ff"/>
-  <text x="859" y="193" text-anchor="middle" class="m" font-size="10" font-weight="700" fill="#2f56d9">*.localhost ORIGINS</text>
-  <text x="786" y="219" class="f title">Native or Docker Previews</text>
-  <text x="786" y="238" class="f sub">Storybook · Histoire · Temp Storybook · App</text>
-  <text x="786" y="255" class="f sub">Separate iframe origin per revision; no creds.</text>
+  <rect x="786" y="170" width="146" height="20" rx="5" fill="#edf2ff"/>
+  <text x="859" y="184" text-anchor="middle" class="m" font-size="10" font-weight="700" fill="#2f56d9">ISOLATED ORIGINS</text>
+  <text x="786" y="210" class="f title">Native or Docker Previews</text>
+  <text x="786" y="228" class="f sub">Storybook · Histoire · Temp Storybook · App</text>
+  <text x="786" y="245" class="f sub">Distinct origin per revision; no credentials in frames.</text>
 
   <!-- 3. Real Checkout / Standalone -->
   <g filter="url(#shadow)">
-    <rect x="770" y="292" width="322" height="96" rx="13" fill="#ffffff" stroke="#14825b" stroke-width="1.5"/>
+    <rect x="770" y="274" width="322" height="90" rx="13" fill="#ffffff" stroke="#14825b" stroke-width="1.5"/>
   </g>
-  <rect x="786" y="307" width="148" height="20" rx="5" fill="#e4f5ee"/>
-  <text x="860" y="321" text-anchor="middle" class="m" font-size="10" font-weight="700" fill="#14825b">CONFIRMATION GATED</text>
-  <text x="786" y="346" class="f title">Your Checkout or Standalone</text>
-  <text x="786" y="366" class="f sub">Untouched during exploration · Verified patch</text>
-  <text x="786" y="381" class="f sub">apply/undo · PNG, PDF, HTML &amp; session ZIPs.</text>
+  <rect x="786" y="288" width="148" height="20" rx="5" fill="#e4f5ee"/>
+  <text x="860" y="302" text-anchor="middle" class="m" font-size="10" font-weight="700" fill="#14825b">CONFIRMATION GATED</text>
+  <text x="786" y="326" class="f title">Checkout or Standalone Project</text>
+  <text x="786" y="346" class="f sub">Untouched until apply; verified undo and exports.</text>
 
   <!-- CONNECTORS: Left <-> Center -->
-  <path d="M 326 96 L 406 96" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)" marker-start="url(#arrB)"/>
-  <text x="366" y="88" text-anchor="middle" class="f lbl">HTTP/SSE</text>
+  <path d="M 326 95 L 406 95" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)" marker-start="url(#arrB)"/>
+  <text x="366" y="87" text-anchor="middle" class="f lbl">HTTP / HTTPS</text>
 
-  <path d="M 326 217 L 406 217" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)" marker-start="url(#arrB)"/>
-  <text x="366" y="209" text-anchor="middle" class="f lbl">Inbox / MCP</text>
+  <path d="M 326 207 L 406 207" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)" marker-start="url(#arrB)"/>
+  <text x="366" y="199" text-anchor="middle" class="f lbl">Inbox / MCP</text>
 
-  <path d="M 326 340 L 406 340" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrS)"/>
-  <text x="366" y="332" text-anchor="middle" class="f lbl">Same API</text>
+  <path d="M 326 319 L 406 319" fill="none" stroke="#64748b" stroke-width="1.8" marker-end="url(#arrS)"/>
+  <text x="366" y="311" text-anchor="middle" class="f lbl">Same API</text>
 
   <!-- CONNECTORS: Center -> Right -->
-  <path d="M 682 96 L 766 96" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)"/>
-  <text x="724" y="88" text-anchor="middle" class="f lbl">Snapshot</text>
+  <path d="M 682 95 L 766 95" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)"/>
+  <text x="724" y="87" text-anchor="middle" class="f lbl">Snapshot</text>
 
-  <path d="M 682 217 L 766 217" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)"/>
-  <text x="724" y="209" text-anchor="middle" class="f lbl">Build/Cap</text>
+  <path d="M 682 207 L 766 207" fill="none" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrB)"/>
+  <text x="724" y="199" text-anchor="middle" class="f lbl">Build / Cap</text>
 
-  <path d="M 682 340 L 766 340" fill="none" stroke="#14825b" stroke-width="2" marker-end="url(#arrG)"/>
-  <text x="724" y="332" text-anchor="middle" class="f lbl" fill="#14825b">Patch only</text>
+  <path d="M 682 319 L 766 319" fill="none" stroke="#14825b" stroke-width="2" marker-end="url(#arrG)"/>
+  <text x="724" y="311" text-anchor="middle" class="f lbl" fill="#14825b">Patch only</text>
+
+  <!-- BOTTOM BAND: Optional Private Central Studio & Outbound Workers -->
+  <g filter="url(#shadow)">
+    <rect x="28" y="384" width="1064" height="60" rx="13" fill="#ffffff" stroke="#c7d7fe" stroke-width="1.4"/>
+  </g>
+  <rect x="44" y="401" width="30" height="26" rx="7" fill="#edf2ff"/>
+  <path d="M52 414 h14 M62 410 l4 4 -4 4" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="86" y="409" class="f" font-size="13" font-weight="700" fill="#1d2332">Optional multi-machine mode · Private central Studio and outbound workers</text>
+  <text x="86" y="428" class="f sub">Share local checkout tasks over private HTTPS while keeping builds, Chromium, agents, and patch approval on their own machine.</text>
+
+  <rect x="836" y="400" width="116" height="28" rx="7" fill="#edf2ff"/>
+  <text x="894" y="418" text-anchor="middle" class="f chip" fill="#2f56d9">Outbound worker</text>
+  <rect x="960" y="400" width="116" height="28" rx="7" fill="#e4f5ee"/>
+  <text x="1018" y="418" text-anchor="middle" class="f chip" fill="#14825b">Local approval</text>
 </svg>
