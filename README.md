@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/icon.svg" width="68" height="68" alt="Agentic Design icon">
+<img src="assets/icon.svg" width="76" height="76" alt="Agentic Design logo">
 
 # Agentic Design
 

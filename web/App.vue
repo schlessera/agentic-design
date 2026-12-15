@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
-import { ChevronDown, FolderGit2, Layers, LoaderCircle, PanelRight, RefreshCw, Terminal } from '@lucide/vue'
+import { ChevronDown, FolderGit2, LoaderCircle, PanelRight, RefreshCw, Terminal } from '@lucide/vue'
+import iconUrl from '../assets/icon.svg'
 import { DesignClient, type Task } from '../sdk/client'
 import { hostNames, message, project, title } from './labels'
 import Workspace from './Workspace.vue'
@@ -107,7 +108,7 @@ onUnmounted(() => { ++sequence; clearTimeout(timer); bridge?.dispose() })
 <template>
   <header class="app-bar">
     <div class="brand">
-      <span class="mark"><Layers :size="19" :stroke-width="2.3" /></span>
+      <img class="mark" :src="iconUrl" width="32" height="32" alt="" />
       <span>Agentic Design</span>
     </div>
     <button v-if="manager && task" @click="open('')">Projects</button>
