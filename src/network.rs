@@ -4,6 +4,21 @@ use std::fs;
 use std::os::unix::{fs::MetadataExt, process::CommandExt};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+// The updater creates the marker before its last idle check and removes it
+// after swapping the active version. A failed updater cannot strand the CLI.
+pub fn check_start(home: &Path) -> Result<()> {
+    match fs::metadata(home.join("network/switching")) {
+        Ok(marker) => ensure!(
+            marker.modified()?.elapsed().unwrap_or_default() >= Duration::from_secs(60),
+            "Updating the service. Retry shortly."
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
 
 fn stable(version: &str) -> Option<[u32; 3]> {
     version

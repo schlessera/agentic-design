@@ -102,6 +102,10 @@ struct State {
 pub struct Hosts(Arc<Mutex<State>>);
 
 impl Hosts {
+    pub fn running(&self) -> bool {
+        !self.0.lock().unwrap().sessions.is_empty()
+    }
+
     pub fn call(
         &self,
         store: &Arc<Store>,

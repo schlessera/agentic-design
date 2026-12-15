@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { pilot } from './fixture.ts'
+import { offlineRegistry } from './network-update-fixture.ts'
 
 // One temporary certificate covers both test zones. Trust its key only inside
 // this Chromium process. Neither the system trust store nor DNS needs changes.
@@ -37,6 +38,7 @@ subjectAltName = DNS:studio.control.test,DNS:*.previews.test
 test('Direct HTTPS Studio renders a separate wildcard preview through a private proxy and revokes both origins',
   {timeout:60_000}, async t => {
   const p = pilot()
+  const registry = offlineRegistry(p.state)
   const cli = (...args:string[]) => execFileSync(p.env.DESIGN_BIN,['server',...args],{env:p.env,encoding:'utf8',timeout:15_000}).trim()
   const cleanup: (() => Promise<void>)[] = []
   t.after(async () => {
@@ -77,7 +79,7 @@ test('Direct HTTPS Studio renders a separate wildcard preview through a private 
   async function start(wildcard:boolean) {
     const args = ['server','--port',String(upstreamPort),'--origin',origin]
     if (wildcard) args.push('--previews',previews)
-    const child = spawn(p.env.DESIGN_BIN,args,{env:p.env,stdio:['ignore','pipe','pipe']})
+    const child = spawn(p.env.DESIGN_BIN,args,{env:{...p.env,...registry},stdio:['ignore','pipe','pipe']})
     const closed = once(child,'close')
     let log = ''
     child.stderr.setEncoding('utf8').on('data',data => log += data)

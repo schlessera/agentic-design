@@ -86,7 +86,20 @@ design server status
 
 The service restarts on exit. Startup before login requires the OS to keep that user's manager running. The installer does not change lingering. To disable and remove only the managed unit, use `design server uninstall --yes`. Profiles and projects remain. On other platforms use foreground mode with your preferred supervisor.
 
-## A5 · Coordinate upgrades from either end
+## A5 · Coordinate upgrades from Studio, the server or a worker
+
+In a paired Studio, hover over the arrow in the header or focus it with the keyboard. A blue dot means an update is available. The panel shows the release notes, a link to the full changelog and each worker and server version. The server checks the stable npm release while Studio is open, normally every 30 minutes. It fetches release notes from the project's public GitHub repository when a newer release is available.
+
+To let a trusted operator start updates, issue a new invitation on the server. Choose the command for the way that operator connects.
+
+```sh
+design server invite browser tablet --admin
+design server invite client laptop --admin
+```
+
+Existing and ordinary invitations can view update status. Only a browser or client paired with an administrator invitation can start an update in Studio. The grant belongs to the device and applies to its Studio sessions. CLI and MCP agent calls cannot start a Studio update.
+
+Click the arrow once to update to the displayed release. On a touchscreen, tap the arrow, then **Update network**. This approves that version on the server and queues connected workers with automatic updates enabled. The server verifies the release again before starting. You can close the tab after the request is accepted.
 
 A worker uses a separate invitation with permission to request an update and see versions. It cannot open projects. Pair it on each machine that should follow releases, using the same profile directory as the local installation it will update. Choose a different profile name from the Studio client.
 
@@ -108,9 +121,15 @@ For a Linux background worker, replace the last command with `design worker inst
 | Request the latest stable release | `design server upgrade --yes` | `design worker updates upgrade --yes` |
 | Accept the target once on this machine | `design server sync --yes` | `design worker updates sync --yes` |
 
-Run **one** upgrade command to set the shared target. This also queues the initiating node. Other nodes follow when started with `--auto-update` or wait for local acceptance. Keep the corresponding server or worker running to process its queue. Offline workers catch up on reconnect. A client without a worker can run `design client office sync --yes`. Restart existing client Studio and MCP processes to pick up their new version.
+Alternatively, run **one** upgrade command. It sets the same shared target and queues the initiating node. If a worker requests the release and the server is in manual mode, approve it in Studio or run `design server sync --yes`. Keep the corresponding server or worker running to process its queue.
 
-Each machine fetches the official npm CLI and matching native binary, checks SHA-512 integrity and version, and stages the pair in `DESIGN_HOME/network/releases`. No global installation is overwritten. On activation the server and worker restart through the original launcher. Active builds, project refreshes and managed Pi sessions defer activation. Stop a managed Pi session to let the upgrade finish. Downloads require access to the public npm registry. Failed downloads retry and leave the installed release active.
+Workers update one at a time in pairing order. Each must report back on the requested release before the next machine starts. The server restarts last. A participating worker that goes offline pauses the rollout until it reconnects. A worker already offline when the rollout starts can catch up afterwards. Manual workers need local approval with `design worker updates sync --yes`. A client without a worker can run `design client office sync --yes` after the server finishes. Reopen existing client Studio and MCP processes when convenient to load the new software.
+
+Each machine fetches the official npm CLI and matching native binary, checks SHA-512 integrity and version, and stages the pair in `DESIGN_HOME/network/releases`. No global installation is overwritten. Downloads require access to the public npm registry. Failed downloads retry and leave the installed release active.
+
+Activation waits for idle. The panel shows why a machine is waiting. Active requests, builds, refreshes and agent work can delay the restart. Finish and stop a workspace-managed Pi session when ready. Close any direct local workspace tabs opened with `design studio` or a local task link. Their polling keeps the local service busy for 30 seconds after the last request. CLI edits between commands have a 30-second grace period and draft files remain on disk.
+
+A network Studio tab can stay open. Recent editing pauses activation for 15 seconds. The tab reconnects to the same address after the server restarts, keeping the open project, live previews and unsent feedback in the tab. Leave the tab open to retain unsent changes. Saved work and rollout progress survive closing the tab.
 
 If an upgrade needs recovery, stop the managed processes and use `DESIGN_SKIP_UPGRADE=1 design --version` to check the original installer version. The same override works for other commands. Keep the original installation available. A launcher override does not revert project data. Use `design update` separately to refresh project skills.
 

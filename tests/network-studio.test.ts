@@ -8,12 +8,14 @@ import { test } from 'node:test'
 import { chromium, type Page } from 'playwright'
 import type { DesignEvent, Task } from '../sdk/client.ts'
 import { pilot } from './fixture.ts'
+import { offlineRegistry } from './network-update-fixture.ts'
 
-// Run both gateways through the shipped CLI. Only the checkout's preview
-// adapter is a fixture. The client never gets the server's service directory.
+// Run both gateways through the shipped CLI. The client never gets the
+// server's service directory.
 test('Server Studio and a paired client share live revisions, with independent browser access and revocation',
   {timeout: 90_000}, async t => {
   const p = pilot()
+  const registry = offlineRegistry(p.state)
   const clientEnv = {...p.env, DESIGN_HOME:join(p.state,'client')}
   const browser = await chromium.launch()
   const stops: (() => Promise<void>)[] = []
@@ -25,7 +27,7 @@ test('Server Studio and a paired client share live revisions, with independent b
   const cli = (args:string[], env = p.env, input?:string) =>
     execFileSync(p.env.DESIGN_BIN,args,{env,input,encoding:'utf8',timeout:15_000}).trim()
   async function start(args:string[], env = p.env) {
-    const child = spawn(p.env.DESIGN_BIN,args,{env,stdio:['ignore','pipe','pipe']})
+    const child = spawn(p.env.DESIGN_BIN,args,{env:{...env,...registry},stdio:['ignore','pipe','pipe']})
     const closed = once(child,'close')
     let log = ''
     child.stderr.setEncoding('utf8').on('data', data => log += data)

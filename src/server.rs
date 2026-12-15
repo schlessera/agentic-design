@@ -24,25 +24,100 @@ use std::{
 use tower::ServiceExt;
 use tower_http::services::ServeDir;
 
+// Only a private studio.url call may mark a gateway session. Local Studio,
+// task and embedded sessions would lose their port and pairing on restart.
+#[derive(Clone)]
+struct Workspace {
+    scope: String,
+    network: bool,
+}
+
+// Schedule under the request's drain read lock. A drain holds the write lock,
+// so no new jobs can join while it checks for outstanding guards. Dropping
+// the guard also covers early returns, cancellation and thread unwinding.
+#[derive(Default)]
+pub(crate) struct Background(Arc<()>);
+
+impl Background {
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let pending = self.0.clone();
+        std::thread::spawn(move || {
+            let _guard = pending;
+            job();
+        });
+    }
+
+    fn active(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+}
+
 pub struct Service {
     pub(crate) store: Arc<Store>,
     pub(crate) jobs: Jobs,
     hosts: crate::hosts::Hosts,
     drain: RwLock<Option<Instant>>,
+    previews: Background,
+    pub(crate) refreshes: Background,
+    local_workspace: Mutex<Option<Instant>>,
     host: String,
     secret: String,
-    codes: Mutex<HashMap<String, (String, Instant)>>,
-    sessions: Mutex<HashMap<String, String>>,
+    codes: Mutex<HashMap<String, (Workspace, Instant)>>,
+    sessions: Mutex<HashMap<String, Workspace>>,
     embeds: Mutex<HashMap<String, (String, Instant)>>,
 }
 
 impl Service {
     fn pair_url(&self, task: &str) -> String {
+        self.issue_url(task, false)
+    }
+
+    fn issue_url(&self, task: &str, network: bool) -> String {
         let code = id();
         let mut codes = self.codes.lock().unwrap();
         codes.retain(|_, (_, time)| time.elapsed() < Duration::from_secs(300));
-        codes.insert(code.clone(), (task.into(), Instant::now()));
+        codes.insert(
+            code.clone(),
+            (
+                Workspace {
+                    scope: task.into(),
+                    network,
+                },
+                Instant::now(),
+            ),
+        );
         format!("http://{}/?task={task}#pair={code}", self.host)
+    }
+
+    fn touch_workspace(&self, workspace: &Workspace) {
+        if !workspace.network {
+            *self.local_workspace.lock().unwrap() = Some(Instant::now());
+        }
+    }
+
+    fn busy_reason(&self) -> Result<Option<&'static str>> {
+        // Inspect live work, not durable draft/refresh flags left by a crash.
+        if self.previews.active() {
+            return Ok(Some("Preview build in progress"));
+        }
+        if self.refreshes.active() {
+            return Ok(Some("Source refresh in progress"));
+        }
+        if self.hosts.running() {
+            return Ok(Some("Workspace Pi is running"));
+        }
+        if self
+            .local_workspace
+            .lock()
+            .unwrap()
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(30))
+        {
+            return Ok(Some("Local workspace is open"));
+        }
+        if self.store.agent_busy()? {
+            return Ok(Some("Agent work in progress"));
+        }
+        Ok(None)
     }
 
     fn start_project(self: &Arc<Self>, task: Task, private: bool) -> Result<Value> {
@@ -50,7 +125,7 @@ impl Service {
         view["url"] = json!(self.pair_url(&task.id));
         if task.baseline {
             let service = self.clone();
-            std::thread::spawn(move || {
+            self.previews.spawn(move || {
                 if let Err(e) =
                     service
                         .jobs
@@ -69,19 +144,10 @@ impl Service {
         // delegated calls. Expire the pause if the updater itself dies.
         if op == "service.drain" && token == self.secret {
             let Ok(mut drain) = self.drain.try_write() else {
-                return Ok(json!({"ready":false}));
+                return Ok(json!({"ready":false,"reason":"Service request in progress"}));
             };
-            for id in self.store.ids()? {
-                let t = self.store.get(&id)?;
-                if t.workspace_pi
-                    || t.refresh["status"] == "building"
-                    || t.revisions.iter().any(|r| r.status == "building")
-                    || (t.host != "cli"
-                        && t.events.iter().any(|e| e.status == "received")
-                        && self.store.view(&t, false)?["connected"] == true)
-                {
-                    return Ok(json!({"ready":false}));
-                }
+            if let Some(reason) = self.busy_reason()? {
+                return Ok(json!({"ready":false,"reason":reason}));
             }
             *drain = Some(Instant::now());
             return Ok(json!({"ready":true}));
@@ -92,7 +158,7 @@ impl Service {
             "Updating the service. Retry shortly."
         );
         if op == "workspace.pair" {
-            let (task, when) = self
+            let (workspace, when) = self
                 .codes
                 .lock()
                 .unwrap()
@@ -102,28 +168,34 @@ impl Service {
                 when.elapsed() < Duration::from_secs(300),
                 "Pairing link expired. Request a new link."
             );
+            self.touch_workspace(&workspace);
             let token = id();
-            self.sessions.lock().unwrap().insert(token.clone(), task);
+            self.sessions
+                .lock()
+                .unwrap()
+                .insert(token.clone(), workspace);
             return Ok(json!({"token":token}));
         }
         let private = token == self.secret;
         let scope = if private {
             None
         } else {
-            Some(
-                self.sessions
-                    .lock()
-                    .unwrap()
-                    .get(token)
-                    .context("Reconnect using design url TASK_ID")?
-                    .clone(),
-            )
+            let workspace = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(token)
+                .context("Reconnect using design url TASK_ID")?
+                .clone();
+            self.touch_workspace(&workspace);
+            Some(workspace.scope)
         };
         let store = &self.store;
         let manager = scope.as_deref() == Some("*");
         let scope = scope.filter(|_| !manager);
         if op == "studio.url" && private {
-            return Ok(json!({"url":self.pair_url("*").replace("?task=*","?studio=1")}));
+            let url = self.issue_url("*", input["network"] == true);
+            return Ok(json!({"url":url.replace("?task=*","?studio=1")}));
         }
         if op == "workspace.info" {
             return Ok(json!({"manager":manager,"version":1}));
@@ -320,7 +392,7 @@ impl Service {
                     .capture(store, &candidate, input, op == "preview.foundations")
             }
             "task.get" => {
-                crate::refresh::watch(self.clone(), &task);
+                crate::refresh::watch(self, &task);
                 store.view(&task, private)
             }
 
@@ -555,6 +627,10 @@ async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Respons
 pub async fn serve(home: &Path, port: u16) -> Result<()> {
     let lock = fs::File::create(home.join("service.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("A service is already running")?;
+    crate::network::check_start(home)?;
+    // A foreground launcher might have crossed a version switch before
+    // taking the service lock. Re-resolve the runtime under that lock.
+    crate::network::dispatch(home, &["serve".into(), port.to_string()])?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
     let service = Arc::new(Service {
@@ -562,6 +638,9 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
         jobs: Jobs::default(),
         hosts: crate::hosts::Hosts::default(),
         drain: RwLock::default(),
+        previews: Background::default(),
+        refreshes: Background::default(),
+        local_workspace: Mutex::default(),
         host: format!("127.0.0.1:{port}"),
         secret: id(),
         codes: Mutex::default(),

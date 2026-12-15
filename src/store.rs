@@ -16,11 +16,13 @@ use std::{
 };
 
 const PERMISSIONS: [&str; 2] = ["preview", "review"];
+const LEASE: Duration = Duration::from_secs(30);
 
 struct Link {
     connection: String,
     claim: String,
     last_seen: Instant,
+    dispatched: Option<(String, Instant)>,
     offers: HashSet<String>,
 }
 
@@ -30,7 +32,21 @@ fn fingerprint(value: &str) -> String {
 
 impl Link {
     fn active(&self) -> bool {
-        self.last_seen.elapsed() < Duration::from_secs(30)
+        self.last_seen.elapsed() < LEASE
+    }
+
+    fn busy(&self, task: &Task) -> bool {
+        let Some(claim) = self.claim_for(task) else {
+            return false;
+        };
+        task.events.iter().any(|e| {
+            (e.status == "received" && e.received_by.as_ref() == Some(&claim))
+                || (e.status != "acted"
+                    && self
+                        .dispatched
+                        .as_ref()
+                        .is_some_and(|(id, when)| e.id == *id && when.elapsed() < LEASE))
+        })
     }
 
     fn claim_for(&self, task: &Task) -> Option<String> {
@@ -94,6 +110,7 @@ pub struct Store {
     boot: String,
     port: u16,
     links: Mutex<HashMap<String, Link>>,
+    cli_work: Mutex<HashMap<String, Instant>>,
 }
 
 fn load(db: &Connection, id: &str) -> Result<Task> {
@@ -156,6 +173,7 @@ impl Store {
             boot: id(),
             port,
             links: Mutex::default(),
+            cli_work: Mutex::default(),
         };
         for key in store.ids()? {
             store.update(&key, |t| {
@@ -206,6 +224,19 @@ impl Store {
 
     pub fn get(&self, task: &str) -> Result<Task> {
         load(&self.db.lock().unwrap(), task)
+    }
+
+    pub fn agent_busy(&self) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let links = self.links.lock().unwrap();
+        for (id, link) in links.iter().filter(|(_, link)| link.active()) {
+            if link.busy(&load(&db, id)?) || assigned(&db, id)?.iter().any(|t| link.busy(t)) {
+                return Ok(true);
+            }
+        }
+        let mut cli = self.cli_work.lock().unwrap();
+        cli.retain(|_, when| when.elapsed() < LEASE);
+        Ok(!cli.is_empty())
     }
 
     // The receipt, inbox entry and response reservation are all in this same
@@ -269,7 +300,18 @@ impl Store {
                 }
                 return change(t);
             }
-            change(t)
+            let result = change(t)?;
+            // CLI agents edit durable working copies between requests and do
+            // not heartbeat. Give recent reservations a bounded grace period.
+            if t.host == "cli" {
+                let mut cli = self.cli_work.lock().unwrap();
+                if t.events.iter().any(|event| event.status == "received") {
+                    cli.insert(t.id.clone(), Instant::now());
+                } else {
+                    cli.remove(&t.id);
+                }
+            }
+            Ok(result)
         })
     }
 
@@ -929,6 +971,7 @@ impl Store {
                     connection: connection.clone(),
                     claim: claim.clone(),
                     last_seen: Instant::now(),
+                    dispatched: None,
                     offers: HashSet::new(),
                 },
             );
@@ -961,6 +1004,16 @@ impl Store {
                     })?;
                     Some((work, event, claim))
                 });
+                // Allow delivery to finish before host.received. Repeated polls
+                // of a blocked conversation must not renew this window forever.
+                if let Some((_, event, _)) = &next
+                    && link
+                        .dispatched
+                        .as_ref()
+                        .is_none_or(|(id, _)| id != &event.id)
+                {
+                    link.dispatched = Some((event.id.clone(), Instant::now()));
+                }
                 drop(links);
                 drop(db);
                 let Some((task, event, claim)) = next else {
@@ -1125,6 +1178,36 @@ pub fn observation_context(
 mod tests {
     use super::*;
     use std::{env, process};
+
+    #[test]
+    fn polling_a_blocked_host_does_not_make_saved_work_permanently_busy() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_owned();
+        let store = Store::open(root.clone(), 0)?;
+        let config = json!({"host":"t3","sessionId":"test","marker":"bound","brief":"Design"});
+        let task = Task::new(&config, root, "base".into(), "index".into())?;
+        store.insert(&task)?;
+        let id = &task.id;
+        let mut lease = store.inbox(id, "host.connect", &config)?;
+        store.inbox(id, "host.next", &lease)?;
+        assert!(store.agent_busy()?);
+        {
+            let mut links = store.links.lock().unwrap();
+            let link = links.get_mut(id).unwrap();
+            link.dispatched.as_mut().unwrap().1 -= LEASE;
+        }
+        store.inbox(id, "host.next", &lease)?;
+        assert!(!store.agent_busy()?);
+        lease["eventId"] = json!(task.events[0].id);
+        store.inbox(id, "host.received", &lease)?;
+        assert!(store.agent_busy()?);
+        store.inbox(id, "host.connect", &config)?;
+        assert!(
+            !store.agent_busy()?,
+            "The new listener has not taken ownership"
+        );
+        Ok(())
+    }
 
     #[test]
     fn crash_before_feedback_commit() -> Result<()> {
