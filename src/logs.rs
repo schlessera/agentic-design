@@ -30,6 +30,10 @@ const MAX_LINE: usize = 4096;
 const MAX_BYTES: u64 = 256 << 20;
 const DEFAULT_BYTES: u64 = 16 << 20;
 const BATCH: usize = 64;
+// Interactive commands log inline. The background writer can wait through
+// a burst of rotations without adding lock latency to the requests it records.
+const DIRECT_LOCK_WAIT: Duration = Duration::from_millis(25);
+const QUEUED_LOCK_WAIT: Duration = Duration::from_millis(500);
 const API_STAGES: [(&str, &str); 3] = [
     ("queueMs", "queueUs"),
     ("handlerMs", "handlerUs"),
@@ -141,7 +145,7 @@ impl Writer {
         }
     }
 
-    fn append(&mut self, lines: &[Vec<u8>]) -> Result<()> {
+    fn append(&mut self, lines: &[Vec<u8>], lock_wait: Duration) -> Result<()> {
         if self.size == 0 || lines.is_empty() {
             return Ok(());
         }
@@ -155,8 +159,7 @@ impl Writer {
         // A stalled logger must not hang a command or service shutdown.
         let start = Instant::now();
         while let Err(e) = fs2::FileExt::try_lock_exclusive(&lock) {
-            if e.kind() != io::ErrorKind::WouldBlock || start.elapsed() >= Duration::from_millis(25)
-            {
+            if e.kind() != io::ErrorKind::WouldBlock || start.elapsed() >= lock_wait {
                 return Err(e.into());
             }
             thread::sleep(Duration::from_millis(1));
@@ -256,7 +259,7 @@ pub fn start(home: &Path, buffered: bool) {
                         }
                     }
                 }
-                if writer.append(&batch).is_err() {
+                if writer.append(&batch, QUEUED_LOCK_WAIT).is_err() {
                     DROPPED.fetch_add(batch.len() as u64, Ordering::Relaxed);
                 }
                 batch.clear();
@@ -355,7 +358,9 @@ fn submit(mut fields: Value) {
     let Some(line) = encode(fields) else { return };
     let failed = match sink {
         Sink::Queued(tx) => tx.try_send(Message::Line(line)).is_err(),
-        Sink::Direct(home) => Writer::new(home, budget()).append(&[line]).is_err(),
+        Sink::Direct(home) => Writer::new(home, budget())
+            .append(&[line], DIRECT_LOCK_WAIT)
+            .is_err(),
     };
     if failed {
         DROPPED.fetch_add(lost + 1, Ordering::Relaxed);
@@ -389,6 +394,31 @@ mod tests {
     use std::{fs::FileTimes, os::unix::fs::PermissionsExt};
 
     #[test]
+    fn queued_writer_can_outwait_an_interactive_lock_timeout() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))?;
+        let mut writer = Writer::new(home.path(), DEFAULT_BYTES);
+        let batch = [b"{}\n".to_vec()];
+        writer.append(&batch, DIRECT_LOCK_WAIT)?;
+        let lock = file(&writer.dir.join("writer.lock"), true)?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let err = writer.append(&batch, DIRECT_LOCK_WAIT).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                thread::sleep(DIRECT_LOCK_WAIT * 2);
+                drop(lock);
+            });
+            writer.append(&batch, QUEUED_LOCK_WAIT)
+        })?;
+        assert_eq!(fs::read(segment(&writer.dir, 0))?, b"{}\n{}\n");
+        Ok(())
+    }
+
+    #[test]
     fn bounded_rotation_survives_concurrent_writers_and_partial_lines() -> Result<()> {
         let home = tempfile::tempdir()?;
         fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))?;
@@ -402,7 +432,7 @@ mod tests {
                     for i in 0..15 {
                         let batch = (0..20).map(|k|encode(json!({"event":"test.run","source":"core",
                             "pid":pid,"timeUs":now(),"durationMs":i*20+k,"outcome":"ok","secret":"canary"})).unwrap()).collect::<Vec<_>>();
-                        writer.append(&batch).unwrap();
+                        writer.append(&batch, QUEUED_LOCK_WAIT).unwrap();
                     }
                 });
             }
@@ -429,7 +459,7 @@ mod tests {
         let stale = segment(&dir, 3);
         file(&stale, true)?.set_times(FileTimes::new().set_modified(UNIX_EPOCH))?;
         let mut writer = Writer::new(root, budget);
-        writer.append(&[b"{}\n".to_vec()])?;
+        writer.append(&[b"{}\n".to_vec()], QUEUED_LOCK_WAIT)?;
         assert!(!stale.exists());
         Ok(())
     }
@@ -447,7 +477,7 @@ mod tests {
             "queueUs":[400,250,100],"handlerUs":[9000,1550,2800],"encodeUs":[85,185,170]
         }))
         .unwrap();
-        writer.append(&[batch])?;
+        writer.append(&[batch], QUEUED_LOCK_WAIT)?;
         let result = query(root, &json!({"summary":true,"sinceUs":end-2000}))?;
         let group = &result["summary"][0];
         assert_eq!(group["event"], "api.request");
@@ -476,7 +506,7 @@ mod tests {
                 .unwrap()
             })
             .collect::<Vec<_>>();
-        writer.append(&rows)?;
+        writer.append(&rows, QUEUED_LOCK_WAIT)?;
         let summary = query(root, &json!({"summary":true,"limit":1}))?;
         let group = &summary["summary"][0];
         assert_eq!(group["count"], 100);
