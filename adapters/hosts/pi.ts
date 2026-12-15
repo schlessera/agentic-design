@@ -96,7 +96,7 @@ export default function designPi(pi: Pi, rpc: Call = call) {
     await previous?.close();
   }
 
-  async function start(ctx: Context, reconnect: boolean, expected?: string, retries = 21) {
+  async function start(ctx: Context, reconnect: boolean, expected?: string, retries = 21, onlyIfIdle = false) {
     const run = generation + 1;
     await stop();
     if (run !== generation) return;
@@ -141,7 +141,7 @@ export default function designPi(pi: Pi, rpc: Call = call) {
       return rpc<T>(op, input);
     };
     const transport = process.env.DESIGN_PI_MANAGED === "workspace" ? managed : rpc;
-    const connection = await connect(task, piDestination(task, pi, ctx, () => generation === run), transport, automatic);
+    const connection = await connect(task, piDestination(task, pi, ctx, () => generation === run), transport, automatic || onlyIfIdle);
     if (run !== generation) {
       await connection.close();
       return;
@@ -153,12 +153,23 @@ export default function designPi(pi: Pi, rpc: Call = call) {
   }
 
   pi.on("session_start", async (_, ctx) => {
+    // Consume this launch request once. Switching branches or opening another
+    // design in the same terminal must never repeat an initial attachment.
+    const taskId = process.env.DESIGN_PI_CONNECT_TASK;
+    const mode = process.env.DESIGN_PI_CONNECT_MODE;
+    if (taskId && mode && !process.env.DESIGN_PI_MANAGED) {
+      delete process.env.DESIGN_PI_CONNECT_TASK;
+      delete process.env.DESIGN_PI_CONNECT_MODE;
+      if (mode === "resume") return start(ctx, true, taskId, 0, true);
+      if (mode !== "temporary" && mode !== "persistent") throw new Error("Invalid Pi connection mode");
+      return bind(ctx, mode, { taskId }, true);
+    }
     // The RPC supervisor explicitly selects one task after verifying get_state.
     if (!process.env.DESIGN_PI_MANAGED) await start(ctx, false);
   });
   pi.on("session_shutdown", stop);
 
-  async function bind(ctx: Context, mode: Task["mode"], target: { taskId: string } | { policy: string }) {
+  async function bind(ctx: Context, mode: Task["mode"], target: { taskId: string } | { policy: string }, onlyIfIdle = false) {
     const previous = binding(ctx);
     if (previous && !previous.paused) throw new Error("Already bound. Use /design-connect or /design-disconnect first.");
     const sessionId = ctx.sessionManager.getSessionId();
@@ -175,7 +186,7 @@ export default function designPi(pi: Pi, rpc: Call = call) {
       throw new Error("Pi session or task changed during binding");
     }
     pi.appendEntry(bindingKey, { id: result.id, mode, marker, sessionId });
-    await start(ctx, true, result.id);
+    await start(ctx, true, result.id, 0, onlyIfIdle);
   }
 
   pi.registerCommand("design-bind", {

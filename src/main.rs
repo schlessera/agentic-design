@@ -31,6 +31,12 @@ const SERVICE_PROTOCOL: u64 = 1;
 
 const HELP: &str = r#"Agentic Design
   design --version                 Print the installed release version
+  design init [--global]           Choose agent skills, inspection and feedback
+  design connect [t3|pi|mcp]       Connect a coding task or get MCP setup details
+  design doctor [--json]           Check dependencies, skills and live connections
+  design update [--global]         Refresh installed skills from this release
+  design uninstall [--global]      Remove managed onboarding files and settings
+  design init --help               Show selection, preview and automation flags
   design runtime                   Print the runtime directory
   design setup                     Install Chromium for previews and captures
   design studio                    Start a local workspace or reopen a project
@@ -365,6 +371,30 @@ fn main() -> Result<()> {
         PathBuf::from(env::var_os("HOME").context("Set DESIGN_HOME")?)
             .join(".local/share/agentic-design")
     };
+    // Help, discovery and a dry run must not create a service or user profile.
+    if matches!(
+        command,
+        "init" | "update" | "uninstall" | "doctor" | "connect"
+    ) {
+        let host =
+            command == "connect" && matches!(args.get(1).map(String::as_str), Some("t3" | "pi"));
+        let mut node = Command::new("node");
+        node.arg("--experimental-strip-types")
+            .arg(worker(if host {
+                "adapters/hosts/connect.ts"
+            } else {
+                "scripts/onboard.ts"
+            }))
+            .args(&args[usize::from(host)..])
+            .env("DESIGN_ROOT", std::path::absolute(root())?)
+            .env("DESIGN_BIN", env::current_exe()?)
+            .env("DESIGN_HOME", std::path::absolute(&home)?);
+        if command == "doctor" {
+            let status = running(&home).map(|(_, info)| info);
+            node.env("DESIGN_SERVICE_STATUS", serde_json::to_string(&status)?);
+        }
+        return Err(node.exec()).context("Start Agentic Design onboarding with Node.js");
+    }
     // Private application data including working snapshots, receipts and the
     // loopback API capability must never be readable by other OS users.
     unsafe {

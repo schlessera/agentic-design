@@ -95,6 +95,21 @@ async function check(mode:'global'|'npx'|'missing') {
         error.stderr.includes(native) && /optional/i.test(error.stderr))
       return
     }
+    await design('init','--project','--agents','t3','--feedback','t3','--yes')
+    assert.ok(existsSync(join(cwd,'.agents/skills/agentic-design/SKILL.md')))
+    assert.match(await design('connect','t3','--help'), /design connect t3/)
+    const mcp = JSON.parse(await design('connect','mcp','--json')).mcpServers['agentic-design']
+    if (mode==='npx') assert.deepEqual(mcp,{command:'npx',args:['--yes',spec,'mcp']})
+    else assert.equal(mcp.args.at(-1),'mcp')
+    if (browser) {
+      const report = JSON.parse(await design('doctor','--json'))
+      assert.equal(report.ok,true)
+      assert.ok(report.checks.some((c:{name:string,status:string})=>c.name==='MCP' && c.status==='ok'))
+    }
+    assert.match(await design('update','--dry-run'),/up to date/)
+    await design('uninstall','--yes')
+    assert.ok(!existsSync(join(cwd,'AGENTS.md')))
+    assert.ok(!existsSync(join(env.DESIGN_HOME,'service.json')))
     const studio = new URL(await design())
     assert.equal(studio.hostname,'127.0.0.1')
     assert.ok(studio.searchParams.has('studio') && studio.hash.startsWith('#pair='))

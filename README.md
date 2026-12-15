@@ -7,7 +7,7 @@
 **A local spatial design workspace driven by your coding agent.**  
 Explore real UI directions side by side, cover every state in place, and land one verified Git patch—without throwaway mockups or design handoffs.
 
-[![Version](https://img.shields.io/badge/version-0.1.1-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
+[![Version](https://img.shields.io/badge/version-0.2.0-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
 [![License](https://img.shields.io/badge/license-Apache--2.0-14825b?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/React_%26_Vue-Storybook_%26_Histoire-334155?style=flat-square)](docs/product-spec.md)
 [![Platforms](https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_WSL2-local--first-64748b?style=flat-square)](packaging/README.md)
@@ -114,7 +114,19 @@ Once every required state passes visual review in both **Component** and **Scree
 
 ## Quick start
 
-> [Install via npm](#install-via-npm-or-github-releases), start from source or [build a local archive](packaging/README.md#build-from-source). The workspace runs locally without a model provider. Generating new designs requires a coding agent. [Native macOS validation](packaging/README.md#native-macos-release-check) and [WSL2 distribution-restart recovery](packaging/README.md#native-wsl2-release-check) remain pending.
+Run this in your project on the machine where the coding agent works. Use Node.js 22.18+ and Git on macOS, glibc Linux or WSL2.
+
+```sh
+npx @schlessera/agentic-design init
+```
+
+Choose your agents and skills, review the proposed files and confirm. Setup can install Chromium. Reload your agent's instructions or start a fresh session in the checkout. Then try asking
+
+> Use Agentic Design to compare three ways of presenting the empty state. Reuse our components, show me the live alternatives and let me choose.
+
+For automatic canvas feedback in **T3 Code**, open a writable Codex conversation in this checkout and run `npx @schlessera/agentic-design connect t3`. Select the design and conversation, approve pairing and keep the terminal open. See [onboarding and lifecycle](packaging/README.md#agent-onboarding) and [guided connections](adapters/hosts/README.md#guided-connection).
+
+To try Studio without changing your project, [install via npm](#install-via-npm-or-github-releases), start from source or [build a local archive](packaging/README.md#build-from-source). The workspace runs locally without a model provider. Generating new designs requires a coding agent.
 
 ### Start from source
 
@@ -186,9 +198,9 @@ Connect an existing agent persistently across sessions or temporarily for a sing
 
 | Agent / Host | Connection | Guide |
 | :--- | :--- | :--- |
-| **Pi** *(terminal or canvas-launched)* | Launch Pi with `-e "$APP/adapters/hosts/pi.ts"` and run `/design-attach TASK_ID`, or start a temporary Pi session directly from the canvas after confirmation. | [Pi setup](adapters/hosts/README.md#pi-terminal) |
-| **Codex in T3 Code** | Run the T3 listener over T3’s outside-agent MCP interface so canvas feedback queues safely on the bound Codex thread without answering unrelated prompts. | [T3 Code setup](adapters/hosts/README.md#codex-in-t3-code) |
-| **Any MCP or CLI agent** | Run `design mcp` as a local stdio MCP server, or call `design call OPERATION -` with JSON on stdin. Unclaimed requests stay in the task inbox until picked up. | [MCP & SDK](packaging/README.md#agent-tools) |
+| **Pi** | Run `design connect pi` or start a temporary Pi session from the canvas after confirmation. | [Pi setup](adapters/hosts/README.md#pi-terminal) |
+| **Codex in T3 Code** | Run `design connect t3`. The listener queues feedback on the selected Codex conversation and holds it during unrelated prompts. | [T3 Code setup](adapters/hosts/README.md#codex-in-t3-code) |
+| **Codex, Claude Code and other agents** | Run `design init` for skills and `design connect mcp` for optional stdio registration. Agents can also use the CLI directly. Unclaimed requests stay in the task inbox. | [MCP & SDK](packaging/README.md#agent-tools) |
 
 - **Delegation and takeover:** Projects with a strict [automation policy](docs/automation.md) can require explicit confirmation before an agent locks a direction: `design confirm TASK_ID decision.set '{"decision":"agent"}'` (use `"reviewer"` to reserve the next choice). Delegation never authorizes checkout writes.
 - **Session handoff:** If an agent disconnects, run `design resume TASK_ID` or click **Choose another agent** on the canvas to review and confirm a replacement without losing rounds, evidence, or pending feedback.

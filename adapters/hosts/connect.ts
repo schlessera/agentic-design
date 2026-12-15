@@ -1,0 +1,326 @@
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { realpathSync } from "node:fs";
+import { dirname } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { available } from "../../scripts/onboard-config.ts";
+import { BindingError, call } from "./inbox.ts";
+import { listenT3, waitingForInput, type DesignTask, type ThreadPage, type Tools } from "./t3.ts";
+
+const help = `Connect a design in the current checkout to a coding session.
+
+  design connect t3 [--task ID | --new --trust] [--persistent]
+                    [--url URL | -- PROXY ARGS...]
+                    [--environment ID] [--project ID] [--thread ID] [--marker VALUE]
+  design connect pi [--task ID | --new --trust] [--persistent]
+
+Choose a design interactively or supply --task. --new --trust authorizes
+project code for a new design. Connections default to temporary. A saved
+task reconnects only to the same coding session with its original mode.
+Canvas requests can start model turns and incur charges.
+
+T3 uses the installed mcp-remote with T3_MCP_URL, --url or a prompted URL.
+If missing, a terminal can offer to run a pinned proxy via npx after approval.
+Alternatively, supply an authorized stdio proxy after --. Select a writable
+Codex conversation and approve a pairing message, paste one yourself or
+use --marker with an existing value. Ctrl+C disconnects the listener.
+Pi opens a terminal with the design extension and connects the selected task.`;
+
+const checkout = realpathSync(process.cwd());
+
+function argumentsFor(argv: string[]) {
+  const [host, ...rest] = argv;
+  const sep = rest.indexOf("--");
+  const { values } = parseArgs({
+    args: sep === -1 ? rest : rest.slice(0, sep),
+    options: {
+      task: { type: "string" }, new: { type: "boolean" }, trust: { type: "boolean" },
+      persistent: { type: "boolean" }, url: { type: "string" }, environment: { type: "string" },
+      project: { type: "string" }, thread: { type: "string" }, marker: { type: "string" },
+    },
+  });
+  const proxy = sep === -1 ? [] : rest.slice(sep + 1);
+  if (!["t3", "pi"].includes(host) || (values.new && values.task) || (values.trust && !values.new) ||
+      (sep !== -1 && (!proxy[0] || values.url)) ||
+      (host === "pi" && (proxy.length || values.url || values.environment || values.project || values.thread || values.marker)) ||
+      Object.values(values).some(value => typeof value === "string" && (!value.trim() || /[\r\n]/.test(value)))) {
+    throw new Error(help);
+  }
+  return { ...values, host, proxy };
+}
+type Options = ReturnType<typeof argumentsFor>;
+
+// Project names, task briefs and thread titles are user content. Keep one option per line.
+function label(text: string) {
+  return text.replace(/\p{C}/gu, " ").replace(/\s+/g, " ").slice(0, 100);
+}
+
+let input: ReturnType<typeof createInterface> | undefined;
+let lines: AsyncIterator<string> | undefined;
+
+async function ask(question: string) {
+  input ??= createInterface({ input: process.stdin, crlfDelay: Infinity });
+  lines ??= input[Symbol.asyncIterator]();
+  process.stderr.write(question + " ");
+  const answer = await lines.next();
+  if (answer.done) throw new Error("No answer. Run design connect in a terminal or supply the missing options.");
+  return answer.value.trim();
+}
+
+async function choose<T>(question: string, rows: T[], describe: (row: T) => string) {
+  console.error(question);
+  rows.forEach((value, i) => console.error(`  ${i + 1}. ${describe(value)}`));
+  for (;;) {
+    const value = await ask("Enter a number or q to cancel.");
+    if (!value || value.toLowerCase() === "q") throw new Error("Canceled.");
+    if (/^[1-9]\d*$/.test(value) && Number(value) <= rows.length) return rows[Number(value) - 1];
+  }
+}
+
+function samePath(path: string, target: string) {
+  try { return realpathSync(path) === target; } catch { return false; }
+}
+
+function eligible(task: DesignTask, host: string) {
+  return !task.transferred && !task.connected && !task.options?.archive &&
+    (task.host === "cli" || task.host === host) && samePath(task.checkout, checkout);
+}
+
+async function checkAttachment(taskId: string) {
+  const status = await call<{ attachError: string | null }>("host.status", { taskId });
+  if (status.attachError !== null) throw new BindingError(status.attachError || "Cannot confirm host policy. Check the service version.");
+}
+
+async function selectTask(options: Options) {
+  let taskId = options.task;
+  if (!taskId && !options.new) {
+    const tasks = (await call<DesignTask[]>("task.list", {})).filter(t => eligible(t, options.host));
+    const selected = await choose("Choose a design in " + label(checkout), [...tasks, null],
+      task => task ? `${label(task.name || "Untitled")} · ${label(task.events?.[0]?.text || "No brief")} · ${task.host} · ${task.id.slice(0, 8)}`
+        : "Start a new design here");
+    taskId = selected?.id;
+  }
+  if (!taskId) {
+    if (!options.trust && await ask(`Allow project code to run in previews for ${label(checkout)}? Type yes to trust.`) !== "yes") {
+      throw new Error("Canceled.");
+    }
+    const task = await call<DesignTask & { url: string }>("task.bind", { trusted: true, checkout });
+    console.log(`Design task ${task.id}\nPrivate one-use canvas link\n${task.url}`);
+    return task;
+  }
+  const task = await call<DesignTask>("task.get", { taskId });
+  if (task.id !== taskId || !eligible(task, options.host)) {
+    throw new Error("Choose an unconnected design in this checkout, using its original host if already bound.");
+  }
+  if (task.host !== "cli" && options.persistent && task.mode !== "persistent") {
+    throw new Error("This design has a temporary connection. Reconnect without --persistent.");
+  }
+  return task;
+}
+
+type Project = { id: string; workspaceRoot: string; title: string; deletedAt?: string; archivedAt?: string };
+type Thread = Pick<ThreadPage["thread"], "threadId" | "providerInstanceId" | "projectId" | "readOnly" | "archived" | "title"> & {
+  branch?: string; status: string;
+};
+
+// t3_thread_list omits worktreePath. Match the project using the main checkout,
+// then check the selected thread's actual path before asking for a marker.
+function mainCheckout() {
+  try {
+    const common = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+    return dirname(realpathSync(common));
+  } catch { return checkout; }
+}
+
+async function pages<T>(tools: Tools, name: "projects" | "threads", params: object) {
+  const rows: T[] = [];
+  let cursor = 0;
+  for (;;) {
+    const page = await tools<{ projects: T[]; threads: T[]; nextCursor: number | null }>(
+      name === "projects" ? "t3_project_list" : "t3_thread_list", { ...params, limit: 100, cursor });
+    rows.push(...page[name]);
+    if (page.nextCursor == null) return rows;
+    if (page.nextCursor <= cursor) throw new Error("T3 returned an invalid pagination cursor.");
+    cursor = page.nextCursor;
+  }
+}
+
+function writable(thread: Thread, projectId: string) {
+  return thread.projectId === projectId && thread.providerInstanceId === "codex" && !thread.archived && !thread.readOnly;
+}
+
+async function chooseThread(tools: Tools, environmentId: string, projectId?: string) {
+  if (!projectId) {
+    const root = mainCheckout();
+    const projects = (await pages<Project>(tools, "projects", { environmentId })).filter(p =>
+      !p.deletedAt && !p.archivedAt && (samePath(p.workspaceRoot, checkout) || samePath(p.workspaceRoot, root)));
+    if (!projects.length) throw new Error("No matching T3 project. Check the environment or specify --project.");
+    projectId = (projects.length === 1 ? projects[0] : await choose("Choose a T3 project", projects,
+      p => `${label(p.title)} · ${label(p.workspaceRoot)}`)).id;
+  }
+  const threads = (await pages<Thread>(tools, "threads", { environmentId, projectId }))
+    .filter(t => writable(t, projectId));
+  if (!threads.length) throw new Error("Open a writable Codex thread in this T3 project and try again.");
+  return choose("Choose a Codex thread in this checkout", threads,
+    t => `${label(t.title || "Untitled")} · ${label(t.branch || "no branch")} · ${label(t.status)} · ${label(t.threadId).slice(-8)}`);
+}
+
+async function proxyCommand(options: Options) {
+  if (options.proxy.length) return options.proxy;
+  const raw = options.url || process.env.T3_MCP_URL ||
+    await ask("Paste the MCP URL from T3 Settings → Sharing & access.");
+  const url = URL.parse(raw);
+  if (!url || url.username || url.password || url.search || url.hash ||
+      (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
+    throw new Error("Use an HTTPS or localhost T3 MCP URL without credentials, query or fragment.");
+  }
+  if (available("mcp-remote")) return ["mcp-remote", url.href];
+  if (!process.stdin.isTTY || !available("npx")) {
+    throw new Error("Install mcp-remote on PATH or supply an authorized stdio proxy after --.");
+  }
+  const version = "mcp-remote@0.18.3";
+  if (await ask(`mcp-remote is missing. Allow npx to download and run ${version} for this connection? Type yes to approve.`) !== "yes") {
+    throw new Error("Canceled.");
+  }
+  return ["npx", "--yes", version, url.href];
+}
+
+function allowPairing(thread: ThreadPage["thread"]) {
+  if (waitingForInput(thread)) throw new BindingError("T3 is waiting for input. Resolve its question or approval before pairing.");
+}
+
+async function pairThread(
+  tools: Tools, task: DesignTask, target: { environmentId: string; threadId: string },
+  read: (signal: AbortSignal) => Promise<ThreadPage>, signal: AbortSignal,
+) {
+  const answer = await ask("Send a pairing message to this thread? This may start a paid turn. Type yes to queue, Enter to paste manually or q to cancel.");
+  if (signal.aborted || !["", "yes", "no"].includes(answer)) throw new Error("Canceled.");
+  // Keep the pairing request stable across retries, even when the queue reply is lost.
+  const digest = createHash("sha256").update(JSON.stringify([task.id, task.marker, target.environmentId, target.threadId])).digest("hex");
+  const marker = answer === "yes" ? digest.slice(0, 32) : randomUUID();
+  const message = `[agentic-design:${marker}]\nPair this design. Wait for the next design request.`;
+  if (answer === "yes") {
+    const seen = (page: ThreadPage) => page.items.some(item =>
+      item.sourceThreadId === target.threadId && item.visibility === "local" && item.type === "user_message" &&
+      ["running", "completed"].includes(item.status) && item.text === message);
+    const current = await call<DesignTask>("task.get", { taskId: task.id });
+    if (current.host !== "cli" || current.marker !== task.marker || !eligible(current, "t3")) {
+      throw new BindingError("The chosen design changed. Reconnect from the task chooser.");
+    }
+    await checkAttachment(task.id);
+    const page = await read(signal);
+    if (seen(page)) return marker;
+    allowPairing(page.thread);
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    try {
+      const sent = await tools<{ threadId: string; delivery: string }>("t3_thread_send", {
+        ...target, clientRequestId: "design-pair-" + digest, mode: "queue", message,
+      }, deadline);
+      if (sent.threadId !== target.threadId || !["queued", "started"].includes(sent.delivery)) {
+        throw new BindingError("Unexpected T3 response. Check the original thread.");
+      }
+      console.error("Waiting for T3 to confirm the pairing message…");
+      for (;;) {
+        const next = await read(deadline);
+        if (seen(next)) return marker;
+        allowPairing(next.thread);
+        await delay(750, undefined, { signal: deadline });
+      }
+    } catch (error) {
+      if (signal.aborted || error instanceof BindingError) throw error;
+      console.error("Pairing was not confirmed. Check for a queued message before posting. Wait for it or cancel and reconnect later.");
+    }
+  }
+  console.error("If the pairing message is absent, post these two lines in that thread. Posting may start a paid turn.");
+  console.error(message);
+  if (signal.aborted || await ask("Press Enter after posting, or q to cancel.")) throw new Error("Canceled.");
+  return marker;
+}
+
+async function t3(options: Options, task: DesignTask) {
+  console.error("Sign in through the MCP proxy. Credentials stay with the proxy. Allow reading projects and threads and queuing turns.");
+  const proxy = await proxyCommand(options);
+  await listenT3(task, proxy, async (tools, signal) => {
+    signal.addEventListener("abort", () => input?.close(), { once: true });
+    const env = await tools<{ environmentId: string; label: string }>("t3_environment_read", { environmentId: options.environment });
+    const { environmentId } = env;
+    if (!environmentId || (options.environment && options.environment !== environmentId)) throw new Error("Different T3 environment.");
+    console.error(`T3 environment · ${label(env.label || environmentId)} · ${label(environmentId)}`);
+
+    const resume = task.host === "t3";
+    const selected = options.thread || (resume ? task.sessionId : undefined);
+    const choice = selected ? undefined : await chooseThread(tools, environmentId, options.project);
+    const sessionId = selected ?? choice!.threadId;
+    const target = { environmentId, threadId: sessionId };
+    const { thread } = await tools<ThreadPage>("t3_thread_read", { ...target, limit: 1 }, signal);
+    const projectId = options.project ?? choice?.projectId ?? thread.projectId;
+    if (!sessionId || thread.threadId !== sessionId || !writable(thread, projectId)) {
+      throw new Error("Select a writable Codex thread in the chosen project.");
+    }
+    const project = await tools<Project>("t3_project_read", { environmentId, projectId });
+    if (project.id !== projectId || project.archivedAt || project.deletedAt ||
+        !samePath(thread.worktreePath ?? project.workspaceRoot, checkout)) {
+      throw new Error("The selected thread uses a different checkout or inactive project. Choose the thread owning this directory.");
+    }
+    console.error(`T3 project · ${label(project.title || projectId)}\nCodex thread · ${label(thread.title || sessionId)} · ${label(sessionId)}`);
+    let marker = options.marker ?? task.marker;
+    if (!resume && !options.marker) {
+      allowPairing(thread);
+      marker = await pairThread(tools, task, target, async abort => {
+        const project = await tools<Project>("t3_project_read", { environmentId, projectId }, abort);
+        const page = await tools<ThreadPage>("t3_thread_read", { ...target, limit: 100, maxCharsPerItem: 4000 }, abort);
+        if (project.id !== projectId || project.archivedAt || project.deletedAt ||
+            page.thread.threadId !== sessionId || !writable(page.thread, projectId) ||
+            !samePath(page.thread.worktreePath ?? project.workspaceRoot, checkout)) {
+          throw new BindingError("The T3 destination changed. Select the intended thread again.");
+        }
+        return page;
+      }, signal);
+    }
+    input?.close();
+    return { environmentId, projectId, sessionId, marker, mode: resume ? task.mode : options.persistent ? "persistent" : "temporary" };
+  });
+}
+
+async function pi(options: Options, task: DesignTask) {
+  input?.close();
+  const extension = fileURLToPath(new URL(import.meta.url.endsWith(".js") ? "./pi.js" : "./pi.ts", import.meta.url));
+  const resume = task.host === "pi";
+  const args = ["--extension", extension, ...(resume ? ["--session", task.sessionId] : [])];
+  const mode = resume ? "resume" : options.persistent ? "persistent" : "temporary";
+  console.error(`Starting Pi for ${label(task.name || task.id)}. Use /design-disconnect to pause delivery.`);
+  const child = spawn("pi", args, {
+    stdio: "inherit", env: { ...process.env, DESIGN_PI_CONNECT_TASK: task.id, DESIGN_PI_CONNECT_MODE: mode },
+  });
+  let stopping = false;
+  const stop = () => { stopping = true; child.kill("SIGTERM"); };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  const [status, signal] = await once(child, "exit");
+  if (!stopping && status !== 0 && signal !== "SIGINT") throw new Error("Pi stopped. Check the selected session and extension.");
+}
+
+async function main([host, ...args]: string[]) {
+  if (!host || ["-h", "--help"].includes(host) || ["-h", "--help"].includes(args[0])) {
+    console.log(help);
+    return;
+  }
+  const options = argumentsFor([host, ...args]);
+  console.error("Connecting can deliver saved feedback and start paid model turns. Checkout · " + label(checkout));
+  const task = await selectTask(options);
+  if (task.host === "cli") await checkAttachment(task.id);
+  if (host === "t3") await t3(options, task);
+  else await pi(options, task);
+}
+
+main(process.argv.slice(2)).catch(error => {
+  if (error.code === "ENOENT") {
+    console.error("Install " + (error.path || "the selected host command") + " on PATH before connecting.");
+  } else console.error(error.stderr?.trim() || error.message);
+  process.exitCode = 1;
+}).finally(() => input?.close());

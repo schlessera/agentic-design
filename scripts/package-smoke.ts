@@ -34,6 +34,16 @@ export async function smoke(archive: string) {
     node(join(unpacked,'install.mjs'),install)
     rmSync(unpacked,{recursive:true})
     assert.match(run('design','--help'), /Agentic Design/)
+    assert.match(run('design','connect','t3','--help'), /design connect t3/)
+    run('design','init','--agents','t3,claude','--skills','design,review','--mode','auto','--yes')
+    for (const dir of ['.agents','.claude']) {
+      assert.ok(existsSync(join(work,dir,'skills/agentic-design-review/SKILL.md')))
+      assert.ok(!existsSync(join(work,dir,'skills/agentic-design-explore/SKILL.md')))
+    }
+    assert.match(run('design','update','--dry-run'), /up to date/)
+    run('design','uninstall','--yes')
+    assert.ok(!existsSync(join(work,'AGENTS.md')))
+    assert.ok(!existsSync(join(env.DESIGN_HOME,'service.json')))
     assert.match(readFileSync(join(install,'LICENSE'),'utf8'), /Apache License/)
     const notices = readFileSync(join(install,'THIRD_PARTY_NOTICES.txt'),'utf8')
     for (const name of ['rusqlite','@fontsource-variable/inter','@modelcontextprotocol/sdk','playwright','@ui-sdk/core'])

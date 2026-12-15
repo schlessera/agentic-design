@@ -14,7 +14,42 @@ Binding with `--trust` or `trusted: true` authorizes project execution.
 Sending a brief or feedback can start an agent turn using the host's model
 access. The bridge has no apply or publish operation.
 
+## Guided connection
+
+Run one of these commands **from the checkout root**. Use the same environment,
+OS user and design profile as the coding agent. For a standalone task, use the
+directory shown by **Connect agent**. If the project has a feedback preference
+from `design init`, running `design connect` selects that host.
+
+```sh
+design connect t3
+design connect pi
+```
+
+Select an existing design by its name and brief, or choose **Start a new
+design here**. Creating a design asks permission to run project code and
+prints a private, single-use canvas link. If the link expires, run
+`design url TASK_ID`. A saved design can have pending requests. Connecting
+may start paid turns immediately. The default lifetime is temporary. Add
+`--persistent` to the first connection to remember the selection across
+sessions. A listener still has to run to deliver feedback.
+
+To skip task selection, pass `--task TASK_ID` or `--new --trust`. The latter
+authorizes project execution. A saved binding reconnects to its original
+session. If it is gone, use the [handoff flow](#continue-a-saved-design-with-another-agent).
+
+For agents that pick up work when prompted, `design connect mcp` prints
+instructions for giving existing tasks to an MCP client. Registering those
+tools alone leaves saved feedback in the inbox until the agent checks it.
+
 ## Pi terminal
+
+`design connect pi` starts the installed `pi` with the extension for this
+launch. It attaches your selection or resumes the bound session after
+checking its branch and task marker. Keep Pi running. An empty session
+may be unavailable after closing until Pi has recorded a conversation.
+
+### Manual Pi setup
 
 Start Pi from the checkout root with the extension.
 
@@ -74,6 +109,38 @@ supervisor reports outstanding interactive questions on stderr. Use the
 terminal route for tasks requiring interactive dialogs.
 
 ## Codex in T3 Code
+
+**A1** Open a writable Codex conversation for this checkout in T3 Code. Run
+`design connect t3` and choose the design. Copy the environment's **MCP URL**
+from **Settings → Sharing & access** into the terminal prompt. Use HTTPS
+or a loopback URL. Leave credentials out of the URL.
+
+**A2** The listener uses an installed `mcp-remote`. In an interactive terminal
+without that executable, the listener can offer to run `mcp-remote@0.18.3`
+via `npx` after your approval. The proxy handles sign-in and stores its own
+credentials. Follow its instructions and grant access to read projects and
+threads and queue new turns at the chosen thread's permission level.
+
+**A3** Check the environment, select the project if prompted, then choose the
+thread. Type `yes` to queue a short pairing message there. This can start a
+paid turn. The listener checks the worktree and outstanding questions before
+sending, then waits for the message to appear in that thread. Press Enter
+instead to paste the displayed message yourself. Use `q` to cancel. Resolve
+open questions or approvals in T3 before pairing.
+
+**A4** Wait for the connection message. If T3 takes longer than 15 seconds,
+check for a queued message before posting manually. You can cancel, wait
+for it to arrive, then retry with the same design and thread. Keep the
+terminal open for canvas feedback. Ctrl+C disconnects.
+
+For a fixed endpoint, supply `--url URL` or set `T3_MCP_URL`. To use your own
+authorized stdio proxy, supply its executable and arguments after `--` instead.
+Scripted connections can specify `--environment ID`, `--project ID`,
+`--thread ID` and `--marker VALUE`. The marker must already appear on its own
+line in that thread as `[agentic-design:VALUE]`. On reconnect the saved thread
+and marker are reused automatically. Use the same endpoint and environment.
+
+### Manual T3 setup
 
 Use T3's [outside-agent MCP interface](https://github.com/pingdotgg/t3code/blob/25673d88e3d1f98103ba8bc3e561832bb9e1203f/docs/user/outside-agents.md).
 Select a writable Codex thread, its environment ID and project ID. The

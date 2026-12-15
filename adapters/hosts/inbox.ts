@@ -72,7 +72,13 @@ export function deliveryKey(task: Task, event: Notice) {
 // All user-provided text is data in the design request. It is never executed by the bridge.
 export function message(task: Task, event: Notice) {
   const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
-  const cli = quote(process.env.DESIGN_BIN || "design");
+  // T3 runs commands in a different process from the listener. The npm
+  // launcher supplies the runtime location alongside the native executable.
+  const cli = [
+    ...(task.host === "t3" ? ["DESIGN_HOME", "DESIGN_ROOT"].flatMap(name =>
+      process.env[name] ? [name + "=" + quote(process.env[name])] : []) : []),
+    quote(process.env.DESIGN_BIN || "design"),
+  ].join(" ");
   const taskId = event.taskId ?? task.id;
   const reservation = { taskId, eventId: event.id, claimId: event.claimId };
   const reply = `Send your answer to the canvas using ${cli} call feedback.reply with one JSON argument containing taskId, eventId, claimId and text. Explain tradeoffs and recommend a direction when asked. Stop without generating or locking a design.`;
