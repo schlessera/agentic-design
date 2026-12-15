@@ -49,6 +49,7 @@ type Rollout = {target:string, started:number, workers:string[], release?:Releas
 // restart. A request still sending its body or streaming a response should.
 class GatewayActivity {
   beforeRestart?:()=>void
+  busy?:()=>boolean
   private requests = 0
   private activeUntil = 0
   private draining?:Promise<void>
@@ -64,7 +65,7 @@ class GatewayActivity {
   }
   interaction() { this.activeUntil = Date.now() + 15_000 }
   begin() {
-    if (this.requests) return 'Finishing active requests'
+    if (this.requests || this.busy?.()) return 'Finishing active requests'
     if (Date.now() < this.activeUntil) return 'Studio is in use'
     this.draining = new Promise(resolve => { this.release = resolve })
   }
@@ -244,11 +245,14 @@ async function switchIdle(home:string, target:string, permitted?:()=>Promise<boo
   }
 }
 
-function restart(port?:string) {
+function restart(port?:string,workerSession?:string) {
   const launcher = process.env.DESIGN_LAUNCHER || process.env.DESIGN_BIN!
   const root = process.env.DESIGN_LAUNCHER_ROOT || process.env.DESIGN_ROOT!
   const env = {...process.env, DESIGN_ROOT:root} as Record<string,string>
   delete env.DESIGN_SKIP_UPGRADE
+  // Continue the drained worker connection across exec without waiting for
+  // its old lease to expire. Starting a second worker gets a fresh session.
+  if (workerSession) env.DESIGN_WORKER_SESSION = workerSession
   const args = process.argv.slice(2)
   if (port) args.push('--port',port)
   process.execve!(launcher,[launcher,...args],env)
@@ -278,7 +282,8 @@ export async function action(home:string, command:string, apply:boolean, profile
 
 // A slow download must not interrupt Studio or prevent the next heartbeat.
 // The daemon restarts through the same launcher and CLI arguments on activation.
-export async function follow(home:string,automatic:boolean,signal:AbortSignal,source:Fleet|Profile) {
+export async function follow(home:string,automatic:boolean,signal:AbortSignal,source:Fleet|Profile,
+  connector?:{session:string,begin():Promise<string|undefined>,resume():void}) {
   const fleet = source instanceof Fleet ? source : undefined
   const profile = source as Profile
   const id = fleet ? 'server' : profile.device.id
@@ -300,7 +305,7 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
       else if (!automatic && !requested) phase = 'available'
       else if (staged === target) {
         phase = 'waiting for idle'
-        reason = fleet?.gateway.begin()
+        reason = fleet ? fleet.gateway.begin() : await connector?.begin()
         try {
           if (!reason && !signal.aborted) {
             reason = await switchIdle(home,target,async () => {
@@ -309,7 +314,7 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
               fleet?.gateway.beforeRestart?.()
               return true
             })
-            if (!reason && !signal.aborted) restart(fleet?.port)
+            if (!reason && !signal.aborted) restart(fleet?.port,connector?.session)
           }
           if (reason) {
             phase = 'waiting for idle'
@@ -317,6 +322,7 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
           }
         } finally {
           fleet?.gateway.resume()
+          connector?.resume()
         }
       } else if (!downloading && Date.now() >= retryAfter) {
         phase = 'downloading'

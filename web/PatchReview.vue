@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { Check, CircleAlert, Download, FileDiff, GitBranch, LoaderCircle, RefreshCw, ShieldCheck, Undo2 } from '@lucide/vue'
 import type { DesignClient, Patch, Revision, Task } from '../sdk/client'
 import { message } from './labels'
@@ -14,6 +14,9 @@ const confirmation = ref<HTMLDialogElement>()
 const action = ref<'apply' | 'undo'>('apply')
 const ownership = ref<Record<string, string>>({})
 const key = 'design.patch.' + props.task.id + '.' + props.revision.id
+const machine = computed(() => props.task.worker?.name ?? (props.server ? 'Server' : ''))
+const localApproval = computed(() => props.task.worker && !props.task.worker.allowApply)
+const offline = computed(() => props.task.worker?.online === false)
 const outstanding = computed(() => (props.task.cases ?? []).filter(c => c.required !== false && c.status !== 'ready'))
 const gaps = computed(() => [...new Set([...(patch.value?.gaps ?? []), ...(props.task.gaps ?? [])])])
 const unresolved = computed(() => patch.value?.disputed.some(path => !ownership.value[path]))
@@ -35,12 +38,13 @@ function lineType(text: string) {
 }
 
 async function run(label: string, operation: () => Promise<Patch>) {
-  if (busy.value) return
+  if (busy.value || offline.value) return
   busy.value = label
   error.value = ''
   try {
     const result = await operation()
     if (result.revisionId !== props.revision.id) throw new Error('The active revision changed. Prepare it again.')
+    if (props.task.worker && !/^[a-f0-9]{64}$/.test(result.patchId)) throw new Error('Invalid patch ID from the worker.')
     patch.value = result
     sessionStorage.setItem(key, result.patchId)
     emit('refresh')
@@ -73,7 +77,7 @@ function ask(next: typeof action.value) {
 async function confirmChange() {
   const p = patch.value!
   const undo = action.value === 'undo'
-  if (busy.value || (undo ? !p.canUndo : !p.canApply)) return
+  if (busy.value || offline.value || localApproval.value || (undo ? !p.canUndo : !p.canApply)) return
   confirmation.value?.close()
   await run(undo ? 'Restoring files' : 'Applying changes', () => props.client.call('patch.' + action.value, {
     taskId: props.task.id, revisionId: p.revisionId, patchId: p.patchId, confirm: true,
@@ -88,6 +92,12 @@ function download() {
   setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 onMounted(inspect)
+// A modal dialog escapes an inert ancestor. Close it before pausing and
+// recheck the same patch on return without replaying application or undo.
+watch(offline, paused => {
+  if (paused) confirmation.value?.close()
+  else if (patch.value) inspect()
+})
 </script>
 
 <template>
@@ -99,7 +109,7 @@ onMounted(inspect)
         <button class="icon" aria-label="Inspect checkout" title="Inspect checkout" :disabled="!!busy" @click="inspect"><RefreshCw /></button>
       </div>
       <p class="destination" :title="patch?.destination || task.checkout">
-        <GitBranch /> {{ server ? 'Server · ' : '' }}{{ patch?.destination || task.checkout }}
+        <GitBranch /> {{ machine ? machine + ' · ' : '' }}{{ patch?.destination || task.checkout }}
         <span v-if="patch?.branch">· {{ patch.branch }} · {{ patch.head?.slice(0, 8) }}</span>
       </p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
@@ -121,10 +131,17 @@ onMounted(inspect)
           <button v-if="!patch.canUndo && !patch.supersededBy && !['present','drifted','recovery'].includes(patch.status)" class="secondary" :disabled="!!busy" @click="verify">
             <ShieldCheck /> Verify patch
           </button>
-          <button v-if="patch.canApply && !gaps.length" class="primary" :disabled="!!busy" @click="ask('apply')">Apply patch…</button>
-          <button v-if="patch.canUndo" class="secondary" :disabled="!!busy" @click="ask('undo')"><Undo2 /> Undo…</button>
+          <button v-if="!localApproval && patch.canApply && !gaps.length" class="primary" :disabled="!!busy" @click="ask('apply')">Apply patch…</button>
+          <button v-if="!localApproval && patch.canUndo" class="secondary" :disabled="!!busy" @click="ask('undo')"><Undo2 /> Undo…</button>
           <button class="secondary" :disabled="!!busy || !diff" @click="download"><Download /> Download diff</button>
         </div>
+        <p v-if="task.worker && localApproval" class="local-approval">
+          Approve checkout changes locally on {{ machine }}.
+          <template v-if="patch.canUndo || (patch.canApply && !gaps.length)">
+            Run this command there to review and confirm.
+            <code>design {{ patch.canUndo ? 'undo' : 'apply' }} {{ task.worker.taskId }} {{ patch.patchId }}</code>
+          </template>
+        </p>
         <div class="checks">
           <details v-for="(check, index) in patch.checks" :key="index">
             <summary><Check v-if="['passed','pass','verified'].includes(check.status)" class="reviewed" />
@@ -168,7 +185,7 @@ onMounted(inspect)
     <dialog ref="confirmation" class="agent-dialog">
       <template v-if="patch">
         <h2>{{ action === 'apply' ? 'Apply changes' : 'Undo changes' }} for {{ revision.label }}?</h2>
-        <p>{{ action === 'apply' ? 'Write the design patch to' : 'Restore the previous working files in' }} <code>{{ patch.destination }}</code>{{ server ? ' on the server' : '' }}.</p>
+        <p>{{ action === 'apply' ? 'Write the design patch to' : 'Restore the previous working files in' }} <code>{{ patch.destination }}</code>{{ task.worker ? ' on ' + machine : server ? ' on the server' : '' }}.</p>
         <p>{{ patch.files.length }} {{ patch.files.length === 1 ? 'file' : 'files' }} will change. Staging is preserved.</p>
         <footer>
           <button @click="confirmation?.close()">Cancel</button>
@@ -188,6 +205,8 @@ h2 { font-size: 18px; letter-spacing: -.03em }
 .destination, .base-note { color: var(--muted); font-size: 12px; margin: 5px 0 14px }
 .status-pill { background: #e7ebf3; font-weight: 580; font-size: 12px; color: #4a556d; border-radius: 6px; padding: 3px 8px; text-transform: capitalize }
 .verified, .applied, .present { background: #ddf5eb; color: #15654b }
+.local-approval { background: var(--pale); padding: 10px 12px; margin-top: 12px; border-radius: 8px }
+.local-approval code { min-width: 0; padding: 6px 0 0; user-select: all }
 .attention, .failed, .drifted, .recovery { color: #9a4f18 }
 .checks, .file-list { margin: 14px 0 }
 .checks details { max-width: 100% }

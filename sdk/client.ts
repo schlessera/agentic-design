@@ -137,6 +137,8 @@ export interface MaterialDetail {
 }
 export interface Task {
   id: string
+  // Use id for workspace calls. Only the worker's local CLI uses worker.taskId.
+  worker?: { id: string; name: string; taskId: string; online: boolean; allowApply: boolean }
   checkout: string
   host: 't3' | 'pi' | 'cli'
   sessionId: string
@@ -287,6 +289,14 @@ declare global {
   interface Window { __designCapture?: (revisionId: string, caseId?: string) => Promise<string> }
 }
 
+export class DesignRequestError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 export class DesignClient {
   private endpoint: string
   private token: Promise<string>
@@ -315,9 +325,11 @@ export class DesignClient {
       body: JSON.stringify(input),
     })
     if (response.status === 401 && bearer) this.onUnauthorized?.()
-    const body = await response.json()
-    if (!response.ok) throw new Error(body.error ?? 'Workspace unavailable')
-    return body
+    if (!response.ok) {
+      const body = await response.json().catch(() => undefined)
+      throw new DesignRequestError(response.status, body?.error ?? 'Workspace unavailable')
+    }
+    return response.json()
   }
 
   async call<T>(operation: string, input: object): Promise<T> {

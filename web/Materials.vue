@@ -30,7 +30,8 @@ const node = ref(0)
 const element = computed(() => detail.value?.structure[node.value])
 const note = ref('')
 const items = computed(() => screen.value === 'library' ? library.value : props.task.materials ?? [])
-const publicAllowed = computed(() => props.task.options?.publicResearch !== false)
+const publicAllowed = computed(() => !props.task.worker && props.task.options?.publicResearch !== false)
+const offline = computed(() => props.task.worker?.online === false)
 
 function open(id?: string) {
   error.value = ''
@@ -63,7 +64,7 @@ async function imageData(image: File) {
   })
 }
 async function request(action: string, operation: () => Promise<void>) {
-  if (busy.value) return
+  if (busy.value || offline.value) return
   busy.value = action
   error.value = ''
   try { await operation() }
@@ -145,21 +146,22 @@ function cite() {
       <h2 id="materials-title">{{ screen === 'inspect' ? material?.title : screen === 'add' ? 'Add a reference' : 'References' }}</h2>
       <button class="icon" aria-label="Close references" :disabled="!!busy" @click="modal?.close()"><X /></button>
     </header>
+    <p v-if="offline" role="status" class="warning">References will be available when {{ task.worker?.name }} reconnects.</p>
     <template v-if="screen === 'task' || screen === 'library'">
       <nav>
         <button :disabled="!!busy" :aria-pressed="screen === 'task'" @click="error = ''; screen = 'task'">This task</button>
-        <button :disabled="!!busy" :aria-pressed="screen === 'library'" @click="showLibrary">Saved library</button>
-        <button :disabled="!!busy" class="secondary" @click="create"><Plus /> Add</button>
+        <button v-if="!task.worker" :disabled="!!busy" :aria-pressed="screen === 'library'" @click="showLibrary">Saved library</button>
+        <button :disabled="!!busy || offline" class="secondary" @click="create"><Plus /> Add</button>
       </nav>
-      <p v-if="!items.length">{{ screen === 'task' ? 'Add an image or capture a page for your agent.' : 'Save a reference here to reuse it across projects.' }}</p>
+      <p v-if="!items.length">{{ task.worker ? 'Add an image for your agent.' : screen === 'task' ? 'Add an image or capture a page for your agent.' : 'Save a reference here to reuse it across projects.' }}</p>
       <section v-for="item in items" :key="item.id">
         <div><strong>{{ item.title }}</strong><small>{{ item.url || item.path || 'Uploaded image' }}</small></div>
-        <button v-if="screen === 'task'" :disabled="!!busy" @click="inspect(item.id)">Inspect</button>
+        <button v-if="screen === 'task'" :disabled="!!busy || offline" @click="inspect(item.id)">Inspect</button>
         <button v-else :disabled="!!busy" @click="use(item.id)">Add to task</button>
       </section>
     </template>
     <form v-if="screen === 'add'" @submit.prevent="add">
-      <nav>
+      <nav v-if="!task.worker">
         <button type="button" :aria-pressed="source === 'upload'" @click="source = 'upload'">Upload</button>
         <button v-if="!server" type="button" :aria-pressed="source === 'file'" @click="source = 'file'">Project file</button>
         <button v-if="publicAllowed" type="button" :aria-pressed="source === 'url'" @click="source = 'url'">Web page</button>
@@ -179,8 +181,8 @@ function cite() {
         <label class="inline"><input v-model="authorized" type="checkbox" required /> I have permission to capture this page.</label>
       </template>
       <footer>
-        <button type="button" :disabled="!!busy" @click="showLibrary">Saved library</button>
-        <button class="primary" :disabled="!!busy"><ImagePlus /> {{ source === 'url' ? 'Capture page' : 'Add image' }}</button>
+        <button v-if="!task.worker" type="button" :disabled="!!busy" @click="showLibrary">Saved library</button>
+        <button class="primary" :disabled="!!busy || offline"><ImagePlus /> {{ source === 'url' ? 'Capture page' : 'Add image' }}</button>
       </footer>
     </form>
     <template v-if="screen === 'inspect' && material && detail">
@@ -210,10 +212,10 @@ function cite() {
         <label>How did this influence {{ selected.label }}?
           <input v-model="note" placeholder="How the pattern fits your project" required />
         </label>
-        <button class="secondary" :disabled="!!busy || !note.trim()"><Link2 /> Link to {{ selected.label }}</button>
+        <button class="secondary" :disabled="!!busy || offline || !note.trim()"><Link2 /> Link to {{ selected.label }}</button>
       </form>
       <footer>
-        <button :disabled="!!busy || saved" @click="save"><Check v-if="saved" /><BookmarkPlus v-else /> {{ saved ? 'Saved' : 'Save to library' }}</button>
+        <button v-if="!task.worker" :disabled="!!busy || saved" @click="save"><Check v-if="saved" /><BookmarkPlus v-else /> {{ saved ? 'Saved' : 'Save to library' }}</button>
         <button class="primary" :disabled="!!busy || disabled" @click="cite">Use in message</button>
       </footer>
     </template>

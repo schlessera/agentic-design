@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { ChevronDown, FolderGit2, LoaderCircle, LogOut, PanelRight, RefreshCw, Terminal } from '@lucide/vue'
 import iconUrl from '../assets/icon.svg'
-import { DesignClient, type Task } from '../sdk/client'
+import { DesignClient, DesignRequestError, type Task } from '../sdk/client'
 import { hostNames, message, project, title } from './labels'
 import Workspace from './Workspace.vue'
 import Launch from './Launch.vue'
@@ -66,6 +66,7 @@ const ready = ref(false)
 const error = ref('')
 const panelOpen = ref(!matchMedia('(max-width: 860px)').matches)
 const story = computed(() => title(task.value?.story ?? ''))
+const taskLabel = (t: Task) => t.worker ? t.worker.name + ' · ' + project(t) : project(t)
 
 let timer: ReturnType<typeof setTimeout>
 let sequence = 0
@@ -109,17 +110,36 @@ async function refresh(list = false) {
     }
     const next = selected.value ? await client.value.get(selected.value) : undefined
     if (ticket !== sequence) return
-    task.value = next
+    // The relay can briefly return an offline snapshot without preview URLs
+    // during an upgrade. Keep existing frames mounted but hidden and inert.
+    // Keep new receipts that reached the server just before disconnection.
+    // Once online, Comparison replaces only frames whose URLs changed.
+    const previous = task.value
+    task.value = next?.worker?.online === false && previous?.id === next.id &&
+        previous.worker?.id === next.worker.id && previous.worker.taskId === next.worker.taskId
+      ? {...previous, connected:false, worker:next.worker, events:next.events}
+      : next
     if (next && !announced) {
       announced = true
       bridge?.send('agentic-design/ready')
     }
     error.value = ''
-    document.title = next ? `${project(next)} · Agentic Design` : 'Agentic Design'
+    document.title = next ? `${taskLabel(next)} · Agentic Design` : 'Agentic Design'
   } catch (reason) {
     if (ticket === sequence) {
       if (!error.value) bridge?.send('agentic-design/error')
       error.value = message(reason)
+      const previous = task.value
+      if (previous?.worker) {
+        if (reason instanceof DesignRequestError && [401,403,404].includes(reason.status)) {
+          // Access ended. Do not retain revoked previews or the saved view.
+          task.value = undefined
+          tasks.value = tasks.value.filter(t => t.id !== previous.id)
+          document.title = 'Agentic Design'
+        } else {
+          task.value = {...previous, connected:false, worker:{...previous.worker,online:false}}
+        }
+      }
     }
   } finally {
     if (ticket === sequence) {
@@ -170,7 +190,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <header class="app-bar">
+  <header class="app-bar" :class="{shared:task?.worker}">
     <div class="brand">
       <img class="mark" :src="iconUrl" width="34" height="34" alt="" />
       <span>Agentic Design</span>
@@ -178,12 +198,12 @@ onUnmounted(() => {
     <button v-if="manager && selected" @click="open('')">Projects</button>
     <label v-if="task || (!manager && tasks.length)" class="picker task-picker">
       <FolderGit2 :size="16" />
-      <span>{{ task ? project(task) : 'Choose task' }}</span>
+      <span :title="task && taskLabel(task)">{{ task ? taskLabel(task) : 'Choose task' }}</span>
       <ChevronDown v-if="tasks.length > 1 || !task" :size="14" />
       <select v-if="tasks.length > 1 || !task" aria-label="Coding task" :value="selected" @focus="refresh(true)" @change="switchTask">
         <option value="" disabled>Choose task</option>
         <option v-for="item in tasks" :key="item.id" :value="item.id">
-          {{ project(item) }} · {{ hostNames[item.host] }} · {{ item.id }}
+          {{ taskLabel(item) }} · {{ hostNames[item.host] }} · {{ item.id }}
         </option>
       </select>
     </label>
@@ -193,7 +213,7 @@ onUnmounted(() => {
         <i :class="{ online: task.connected && !error }"></i>
         {{ hostNames[task.host] }}
       </span>
-      <AgentMenu v-if="!task.options?.archive" :server="server" :client="client" :task="task" @refresh="refresh()" />
+      <AgentMenu v-if="!task.options?.archive" :key="task.id" :server="server" :client="client" :task="task" @refresh="refresh()" />
       <button class="icon" aria-label="Toggle conversation" title="Toggle conversation"
         :aria-expanded="panelOpen" @click="panelOpen = !panelOpen">
         <PanelRight :size="18" />
@@ -208,7 +228,7 @@ onUnmounted(() => {
     <button @click="refresh(true)"><RefreshCw /> Retry now</button>
   </div>
   <ServerPair v-if="server && !client" :gateway="gateway" :busy="!ready" :error="error" @pair="initialize" />
-  <Workspace v-else-if="task && client" :key="task.id" :task="task" :client="client" :server="server" v-model:panel-open="panelOpen"
+  <Workspace v-else-if="task && client" :key="task.id" :task="task" :client="client" :server="server" :interrupted="!!error" v-model:panel-open="panelOpen"
     @refresh="refresh()" @open="open" />
   <Launch v-else-if="manager && client && ready && (!error || server && listed) && !selected" :server="server" :tasks="tasks" :client="client" @open="open" />
   <main v-else class="welcome dots">
@@ -238,5 +258,7 @@ onUnmounted(() => {
 @media (max-width: 550px) {
   .app-bar:has(.forget) { gap: 3px; padding: 0 6px }
   .app-bar:has(.forget) .connection { display: none }
+  .shared .brand, .shared .task-picker > svg:first-child { display: none }
+  .shared .task-picker { padding-inline: 3px; gap: 3px; flex: 1 }
 }
 </style>

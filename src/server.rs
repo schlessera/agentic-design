@@ -392,7 +392,11 @@ impl Service {
                     .capture(store, &candidate, input, op == "preview.foundations")
             }
             "task.get" => {
-                crate::refresh::watch(self, &task);
+                // A worker can report its shared task index while no canvas
+                // is open. Listing a checkout must not launch preview builds.
+                if input["watch"] != false {
+                    crate::refresh::watch(self, &task);
+                }
                 store.view(&task, private)
             }
 

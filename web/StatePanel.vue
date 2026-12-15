@@ -13,6 +13,7 @@ const props = defineProps<{
   observation?: Observation
 }>()
 const emit = defineEmits<{ refresh: []; visit: [id: string] }>()
+const offline = computed(() => props.task.worker?.online === false)
 const cases = computed(() => props.task.cases ?? [])
 const queue = computed(() => reviewQueue(cases.value))
 const pending = computed(() => cases.value.filter(c => c.status !== 'ready'))
@@ -103,7 +104,7 @@ function newCase() {
   editor.value?.showModal()
 }
 async function add() {
-  if (!title.value.trim() || busy.value) return
+  if (offline.value || !title.value.trim() || busy.value) return
   const item: CaseInput = {
     id: crypto.randomUUID(), title: title.value.trim(), width: width.value, height: height.value, theme: theme.value,
     view: view.value, required: required.value, story: view.value === 'component' ? story.value || undefined : undefined,
@@ -140,7 +141,7 @@ async function openReview() {
 async function submit() {
   const c = props.selected
   const obs = evidence.value
-  if (!c?.revisionId || !obs || !shot.value || !note.value.trim() || busy.value) return
+  if (offline.value || !c?.revisionId || !obs || !shot.value || !note.value.trim() || busy.value) return
   busy.value = true
   try {
     await props.client.reviewCase(props.task.id, c.id, c.revisionId, obs.id, note.value.trim(), passed.value)
@@ -212,7 +213,8 @@ watch([() => props.selected?.revisionId, () => props.selected?.id, () => JSON.st
       </div>
       <label class="inline"><input v-model="required" type="checkbox" /> Required for delivery</label>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
-      <footer><button type="button" @click="editor?.close()">Cancel</button><button class="primary" :disabled="busy || !title.trim()">Add case</button></footer>
+      <p v-if="offline" role="status" class="warning">Waiting for {{ task.worker?.name }} to reconnect.</p>
+      <footer><button type="button" @click="editor?.close()">Cancel</button><button class="primary" :disabled="offline || busy || !title.trim()">Add case</button></footer>
     </form>
   </dialog>
   <dialog ref="review" class="agent-dialog options" aria-labelledby="review-title">
@@ -232,7 +234,8 @@ watch([() => props.selected?.revisionId, () => props.selected?.id, () => JSON.st
       </template>
       <p v-else>Use the camera on this case to capture the view before recording a check. Exact captures require a managed browser.</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
-      <footer><button type="button" @click="review?.close()">Close</button><button v-if="evidence" class="primary" :disabled="busy || !shot || !note.trim()">Record review</button></footer>
+      <p v-if="offline" role="status" class="warning">Waiting for {{ task.worker?.name }} to reconnect.</p>
+      <footer><button type="button" @click="review?.close()">Close</button><button v-if="evidence" class="primary" :disabled="offline || busy || !shot || !note.trim()">Record review</button></footer>
     </form>
   </dialog>
   <dialog ref="history" class="agent-dialog options case-history" aria-labelledby="history-title" @close="previous = ''">

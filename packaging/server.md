@@ -4,11 +4,11 @@ Use one installation of `@schlessera/agentic-design` on each machine that needs 
 
 | Role | Runs here |
 | --- | --- |
-| Server | Studio, SQLite, checkouts, preview builds, Chromium, host listeners and patch delivery |
+| Server | Studio, the shared project list and the full local workflow for server checkouts |
 | Client | A browser connection, CLI calls and optional stdio MCP for an agent |
-| Worker | A background process that reports its installed version and follows requested releases |
+| Worker | Version reporting and updates, with optional task sharing for a local checkout |
 
-This is centralized execution. Open a checkout on the server, including any uncommitted changes **there**. Run the coding agent with access to that same checkout. Local changes on a separate laptop stay on that laptop. To use a single computer as before, run `design studio`.
+By default, open a checkout on the server and run the coding agent there. [A7](#a7--review-a-checkout-on-another-machine) describes the hybrid workflow for a checkout on another machine. To use a single computer independently, run `design studio`.
 
 ## A1 · Start the server
 
@@ -58,7 +58,7 @@ Visit `https://design.example.com` and enter the browser invitation. Each revisi
 
 ## A3 · Use T3 Code, Pi or the CLI
 
-For automatic feedback, start the listener from the server checkout, using the same profile as the server. The coding conversation must have access to that checkout and the server's task files.
+For automatic feedback, start the listener on the machine that owns the checkout, using the same profile as that machine's design task. The coding conversation needs access to its checkout and task files.
 
 ```sh
 design connect t3 --url http://127.0.0.1:3773/mcp --task TASK_ID
@@ -72,7 +72,7 @@ For manual review from a paired computer, run `design client office call task.li
 {"mcpServers":{"agentic-design":{"command":"design","args":["client","office","mcp"]}}}
 ```
 
-Remote agent tools support feedback, comparison, inline evidence, checks and delegated decisions. Draft editing, builds from working directories and host attachment require access on the server. The MCP tools cannot approve checkout writes. Use the paired Studio or a terminal on the server for reviewer decisions. Session imports and source ZIP exports stay local to the server.
+Remote agent tools support feedback, comparison, inline evidence, checks and delegated decisions. Draft editing, builds from working directories and host attachment require access on the checkout machine. The MCP tools cannot approve checkout writes. Use the paired Studio or a terminal on the checkout machine for reviewer decisions. Session imports and source ZIP exports stay local.
 
 ## A4 · Keep it running
 
@@ -101,7 +101,7 @@ Existing and ordinary invitations can view update status. Only a browser or clie
 
 Click the arrow once to update to the displayed release. On a touchscreen, tap the arrow, then **Update network**. This approves that version on the server and queues connected workers with automatic updates enabled. The server verifies the release again before starting. You can close the tab after the request is accepted.
 
-A worker uses a separate invitation with permission to request an update and see versions. It cannot open projects. Pair it on each machine that should follow releases, using the same profile directory as the local installation it will update. Choose a different profile name from the Studio client.
+A worker uses a separate invitation with permission to request an update and see versions. It cannot open server projects. Pair it on each machine that should follow releases, using the same profile directory as the local installation it will update. Choose a different profile name from the Studio client.
 
 ```sh
 # On the server
@@ -138,3 +138,46 @@ If an upgrade needs recovery, stop the managed processes and use `DESIGN_SKIP_UP
 Only issue browser and client codes to trusted operators. Both grant full Studio access to every project in the profile, including permission to authorize server-side builds, paid agent sessions and patch application. A paired client has Studio access even though its agent tools are narrower. Use a dedicated OS user and profile when appropriate.
 
 `design server devices` lists device IDs, roles and expiry. Credentials expire after 30 days. Run `design server revoke DEVICE_ID` to cut access, including previously issued preview links. To renew a client or worker, forget its old local profile and pair a fresh invitation. `design client forget office` and `design worker forget updates` remove only the local copy. **Forget this browser** clears its local session. For a lost device always revoke on the server.
+
+## A7 · Review a checkout on another machine
+
+Task sharing requires version 0.4.0 or later on the server, the checkout machine and any client running Studio. Existing 0.3.1 workers keep their update-only permissions. Pair a new worker with `--share` to enable task sharing.
+
+Suppose your laptop has a local branch with uncommitted changes. Pair the laptop as a worker and share just that design task. Review it beside server projects in the same Studio. The laptop runs the builds, Chromium, the coding agent and patch verification. Each task has one authoritative checkout and one local design service. You can run the worker behind a firewall because it initiates all requests to the server. Allow up to 64 MiB per POST on `/network/worker/result` for large comparisons and exports. Individual worker preview files and downloads are limited to 32 MiB.
+
+**A7.1 · Pair once.** On the server, issue a separate worker invitation with permission to publish tasks.
+
+```sh
+design server invite worker laptop --share
+```
+
+On the laptop, use the same private `DESIGN_HOME` for the worker and local coding commands. Paste the invitation at the pairing prompt. The worker can replace an update-only worker on this machine. Keep one running worker per profile.
+
+```sh
+design worker pair projects https://design.example.ts.net
+design worker projects --auto-update
+```
+
+Leave that process running or use `design worker install projects --auto-update --yes` with a Linux user service. Omit `--auto-update` for manual activation. A separate client or browser pairing is needed for Studio access.
+
+**A7.2 · Select a task.** In another terminal on the laptop, open a trusted Git checkout or use an existing local task. Run `design setup` on this machine if you have not installed Chromium. Copy the local ID printed by `design open`.
+
+```sh
+design open . --trust
+design worker projects share TASK_ID
+design worker projects shares
+```
+
+Only share with a trusted server. All of its Studio reviewers can see the task, conversation, paths, preview assets, evidence and patch diffs, including uncommitted feature changes. They can request refreshes, make design decisions and run configured verification checks. Feedback can start paid turns when a local agent is connected. The checkout and Git index stay on the laptop.
+
+**A7.3 · Review and deliver.** Open Studio through [A2](#a2--connect-across-a-tailnet). Choose the project marked **Worker · laptop**. Use the shared `id` returned by `share` for paired CLI or MCP calls. On the laptop, keep using the original `taskId` for local calls, drafting and `design connect t3 --task TASK_ID` or `design connect pi --task TASK_ID`. Host attachment, cross-task operations and project administration stay local.
+
+Prepare and verify the patch in Studio. By default run `design apply TASK_ID PATCH_ID` on the laptop to review and approve the change. To allow Studio reviewers to confirm application and undo on the laptop, share with `--allow-apply`. Changing this permission requires unsharing and sharing again. The same source drift, review and delivery checks apply either way.
+
+**A7.4 · Disconnect or withdraw.** The server retains the last reviewer view under its private `DESIGN_HOME/network/shared`. While the worker is offline you can read the last synced conversation and keep drafting in the open tab. Live previews, sending and delivery require the worker. If a response is lost, inspect the task or patch on reconnect. Retrying the same feedback request returns the original receipt. Back up the worker profile and checkout separately.
+
+```sh
+design worker projects unshare TASK_ID
+```
+
+Unsharing removes local permission immediately. Work already running may finish. If the server is unreachable, reconnect the worker to remove the cached view or revoke the worker on the server. Sharing again gives the task a new network ID. Old links stay invalid.

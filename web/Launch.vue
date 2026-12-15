@@ -30,7 +30,7 @@ const selected=computed(()=>packages.value.find(p=>p.path===pkg.value))
 const inspect=computed(()=>mode.value==='repo' && (inspected.value!==checkout.value || !inspected.value))
 const containerRequired=ref(false)
 const isolated=computed(()=>mode.value==='repo' && containerRequired.value && !inspect.value)
-const recent=computed(()=>props.tasks.filter(t=>[t.id,t.name,t.checkout,t.story,t.events[0]?.text].some(v=>v?.toLowerCase().includes(query.value.toLowerCase()))))
+const recent=computed(()=>props.tasks.filter(t=>[t.id,t.name,t.checkout,t.story,t.events[0]?.text,t.worker?.name,t.worker?.taskId].some(v=>v?.toLowerCase().includes(query.value.toLowerCase()))))
 const ambiguous=computed(()=>selected.value?.explorers.includes('histoire') && selected.value.explorers.includes('storybook'))
 watch([mode,checkout,file,template,starter,kind],()=>{error.value='';trusted.value=false})
 watch([selected,ambiguous],()=>{
@@ -92,7 +92,7 @@ async function submit(){
           </div>
           <form @submit.prevent="submit">
             <fieldset :disabled="busy">
-              <p v-if="server">Projects, builds and coding agents run on the server. Use paths on that machine.</p>
+              <p v-if="server">Use server paths here. To work on another machine’s checkout, share the task from that machine.</p>
               <template v-if="mode==='import'">
                 <label>Import format<select v-model="kind"><option value="session">Agentic Design session</option><option value="archive">Claude Design archive</option></select></label>
                 <label>Local file<input required v-model.trim="file" placeholder="/path/to/export.zip"></label>
@@ -149,11 +149,14 @@ async function submit(){
           <div class="recent"><h2>Recent projects</h2><span>{{tasks.length}}</span></div>
           <label v-if="tasks.length>4" class="search"><Search/><input placeholder="Filter projects" aria-label="Filter projects" v-model="query"></label>
           <div class="list">
-            <button class="project" v-for="task in recent" :key="task.id" @click="emit('open',task.integration?.active && task.integration.targetTaskId || task.id)">
+            <button class="project" v-for="task in recent" :key="task.id" @click="emit('open',!task.worker && task.integration?.active && task.integration.targetTaskId || task.id)">
               <span class="badge"><Layers v-if="task.standalone"/><FolderGit2 v-else/></span>
               <span><strong>{{task.name||project(task)}}</strong>
                 <small>{{task.events[0]?.text||(task.story==='auto'?task.checkout:task.story)}}</small>
-                <small>{{hostNames[task.host]}} · {{task.integration?.missing?'Implementation missing':task.integration?.active?'Checkout active':task.connected?'Connected':task.lockedId?'Direction locked':task.standalone?'Standalone':'Checkout'}}</small>
+                <small v-if="task.worker" :class="{warning:!task.worker.online}">
+                  Worker · {{ task.worker.name }} · {{ task.worker.online ? 'Online' : 'Offline' }} · {{hostNames[task.host]}}
+                </small>
+                <small v-else>{{ server ? 'Server · ' : '' }}{{hostNames[task.host]}} · {{task.integration?.missing?'Implementation missing':task.integration?.active?'Checkout active':task.connected?'Connected':task.lockedId?'Direction locked':task.standalone?'Standalone':'Checkout'}}</small>
               </span><ArrowUpRight/>
             </button>
             <p v-if="tasks.length && !recent.length">No matching projects.</p>
@@ -164,6 +167,13 @@ async function submit(){
             </div>
           </div>
           <div class="terminal"><Terminal/><span>{{server?'On the server':'From a coding agent'}}, run <code>design open . --trust</code></span></div>
+          <details v-if="server" class="sharing">
+            <summary>Share a checkout from another machine</summary>
+            <p>Open the project on a paired worker that allows task sharing. Run these commands there with its profile name and local task ID.</p>
+            <code>design worker NAME share TASK_ID</code>
+            <code>design worker NAME</code>
+            <p>Keep the worker running for live previews and feedback. Confirm checkout writes on the worker by default.</p>
+          </details>
         </div>
       </div>
     </div>
@@ -198,6 +208,8 @@ h2{font-size:17px;font-weight:620;letter-spacing:-.03em}.recent{margin:8px 0 16p
 .badge{padding:10px;border-radius:10px;background:var(--pale);color:var(--blue);display:flex}
 .history-list{min-width:0}.list{max-height:62vh;overflow:auto}
 .terminal{margin-top:22px;align-items:baseline}.terminal code{white-space:nowrap}
+.sharing{margin-top:12px}.sharing summary{color:var(--blue)}.sharing p{margin:8px 0}
+.sharing code{display:block;font-size:12px;overflow-wrap:anywhere}
 .search{gap:0}.search svg{position:absolute;margin-left:10px;color:var(--muted)}.search input:not([type=checkbox]){margin-top:0;padding-left:34px}
 .no-projects{background:white;border:1px solid var(--line);border-radius:13px;padding:14px 14px 22px;text-align:center}
 .no-projects p{padding:0 12px}.no-projects h3{margin:20px auto 5px;font-weight:580;font-size:15px;letter-spacing:-.02em}

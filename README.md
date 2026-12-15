@@ -7,7 +7,7 @@
 **A local spatial design workspace driven by your coding agent.**  
 Explore real UI directions side by side, cover every state in place, and land one verified Git patch—without throwaway mockups or design handoffs.
 
-[![Version](https://img.shields.io/badge/version-0.3.1-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
+[![Version](https://img.shields.io/badge/version-0.4.0-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
 [![License](https://img.shields.io/badge/license-Apache--2.0-14825b?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/React_%26_Vue-Storybook_%26_Histoire-334155?style=flat-square)](docs/product-spec.md)
 [![Platforms](https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_WSL2-local--first-64748b?style=flat-square)](packaging/README.md)
@@ -127,7 +127,7 @@ Choose your agents and skills, review the proposed files and confirm. Setup can 
 
 For automatic canvas feedback in **T3 Code**, open a writable Codex conversation in this checkout and run `npx @schlessera/agentic-design connect t3`. Select the design and conversation, approve pairing and keep the terminal open. See [onboarding and lifecycle](packaging/README.md#agent-onboarding) and [guided connections](adapters/hosts/README.md#guided-connection).
 
-To share a workspace across machines, [run a private server](packaging/server.md). The same CLI runs the server, opens a paired client and coordinates updates from either a server or a worker. Checkouts and builds stay on the server.
+To share a workspace across machines, [run a private server](packaging/server.md). The same CLI runs the server, opens a paired client and coordinates updates. Checkouts and builds run on the server by default. A [worker can share a local task](packaging/server.md#a7--review-a-checkout-on-another-machine) for central review while keeping its checkout, builds, agent and patch delivery on the originating machine.
 
 To try Studio without changing your project, [install via npm](#install-via-npm-or-github-releases), start from source or [build a local archive](packaging/README.md#build-from-source). The workspace runs locally without a model provider. Generating new designs requires a coding agent.
 

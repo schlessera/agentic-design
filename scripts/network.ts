@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline'
-import { assertNewProfile, listProfiles, loadProfile, removeProfile, saveProfile, validateOrigin, type Role } from './network-auth.ts'
+import { assertNewProfile, listProfiles, loadProfile, removeProfile, saveProfile, Shares, validateOrigin, type Role } from './network-auth.ts'
+import { Connector, sharing } from './network-connector.ts'
 import { listen } from './network-gateway.ts'
 import { serverOptions } from './network-options.ts'
 import { service } from './network-service.ts'
@@ -10,7 +11,7 @@ const help = `Agentic Design ${version} · central workspace
 
   design server [--port 4545] [--origin HTTPS_URL] [--previews https://*.preview.example.com] [--auto-update]
   design server invite browser|client DEVICE_NAME [--admin]
-  design server invite worker DEVICE_NAME
+  design server invite worker DEVICE_NAME [--share]
   design server devices
   design server revoke DEVICE_ID
   design client pair NAME URL             Read a client invitation from stdin
@@ -20,6 +21,8 @@ const help = `Agentic Design ${version} · central workspace
   design client profiles | forget NAME
   design worker pair NAME URL             Read a worker invitation from stdin
   design worker NAME [--auto-update]      Report version and follow network updates
+  design worker NAME share TASK_ID [--allow-apply]
+  design worker NAME shares | unshare TASK_ID
   design worker profiles | forget NAME
 
   design server versions | upgrade [--yes] | sync [--yes]
@@ -32,7 +35,11 @@ const help = `Agentic Design ${version} · central workspace
 Server listens on 127.0.0.1. Terminate private HTTPS at a proxy that preserves
 Host. Direct HTTPS browser access needs a separate wildcard preview domain.
 Browser and client invitations grant Studio access to all projects on this
-server. Add --admin to let Studio start an update. Worker invitations grant version status and rollout requests only.
+server. Add --admin to let Studio start an update. Worker invitations grant
+version status and rollout requests. Add --share to allow publishing selected
+local tasks. Run the worker to connect them. All Studio reviewers can see
+shared tasks, submit feedback and verify patches on this machine. Only use
+--allow-apply if they may also approve local patch writes and undo.
 Upgrade checks the official npm release. Add --yes to set the network target.
 Nodes opt in with --auto-update or sync --yes. Local design update refreshes
 skills. Use a separate DESIGN_HOME for each server or worker on one machine.`
@@ -68,8 +75,8 @@ async function main(mode:string,args:string[]) {
   }
   if (mode === 'server') {
     const fleet = new Fleet(home)
-    if (first === 'invite' && (args.length === 3 || args.length === 4 && fourth === '--admin'))
-      return console.log(fleet.devices.invite(second as Role,third,fourth === '--admin'))
+    if (first === 'invite' && (args.length === 3 || args.length === 4 && ['--admin','--share'].includes(fourth)))
+      return console.log(fleet.devices.invite(second as Role,third,fourth === '--admin',fourth === '--share'))
     if (first === 'devices' && args.length === 1) return print(fleet.devices.list())
     if (first === 'revoke' && args.length === 2) { fleet.devices.revoke(second); return print({revoked:second}) }
     if (['upgrade','versions','sync'].includes(first)) {
@@ -92,16 +99,26 @@ async function main(mode:string,args:string[]) {
   const name = first === 'forget' ? second : first
   const profile = loadProfile(home,name)
   if (profile.device.role !== mode) throw new Error('Choose a ' + mode + ' profile')
-  if (first === 'forget' && args.length === 2) { removeProfile(home,name); return print({forgotten:name}) }
+  if (first === 'forget' && args.length === 2) {
+    if (profile.device.share && new Shares(home,profile.device).list().length)
+      throw new Error('Unshare local tasks before forgetting this worker')
+    removeProfile(home,name)
+    return print({forgotten:name})
+  }
   if (['versions','sync'].includes(second) || mode === 'worker' && second === 'upgrade') {
     if (args.length !== 2 && !(args.length === 3 && second !== 'versions' && third === '--yes')) throw usage()
     return print(await action(home,second,third === '--yes',profile))
   }
   if (mode === 'worker') {
+    if (['share','shares','unshare'].includes(second)) return print(await sharing(home,profile,args.slice(1)))
     if (args.length !== 1 && !(args.length === 2 && second === '--auto-update')) throw usage()
     signals()
     console.log('Following ' + profile.origin + ' from ' + profile.device.name)
-    return follow(home,second === '--auto-update',abort.signal,profile)
+    const connector = profile.device.share ? new Connector(home,profile) : undefined
+    try {
+      await Promise.all([follow(home,second === '--auto-update',abort.signal,profile,connector),connector?.run(name,abort.signal)])
+    } finally { abort.abort() }
+    return
   }
   if (second === 'studio' && args.length === 2) {
     await rpc(profile,'/network/studio',{op:'workspace.info',input:{}})
