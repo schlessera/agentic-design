@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 356" width="1120" height="356" role="img" aria-labelledby="wf-title wf-desc">
+  <title id="wf-title">Agentic Design Workflow Loop</title>
+  <desc id="wf-desc">Four stages: Explore live rounds, Combine and converge, Lock and complete states, Verify and land one patch, all operating one shared local session from either the canvas or your coding agent.</desc>
+  <defs>
+    <pattern id="dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.7"/>
+    </pattern>
+    <filter id="cardShadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#14203d" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2f56d9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#14825b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .step-num { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; }
+      .card-title { font-size: 15px; font-weight: 700; fill: #1d2332; }
+      .card-body { font-size: 12.5px; fill: #515c71; }
+      .chip-text { font-size: 10.5px; font-weight: 700; }
+      .bar-title { font-size: 13px; font-weight: 700; fill: #1d2332; }
+      .bar-sub { font-size: 12px; fill: #515c71; }
+    </style>
+  </defs>
+
+  <!-- Outer Studio Card (works cleanly on both light and dark GitHub themes) -->
+  <rect x="1" y="1" width="1118" height="354" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1116" height="352" rx="17" fill="url(#dots)"/>
+
+  <!-- Top Stage Group Labels -->
+  <rect x="28" y="20" width="514" height="24" rx="12" fill="#edf2ff" stroke="#d5e0fd"/>
+  <text x="285" y="36" text-anchor="middle" class="font step-num" fill="#2f56d9">CANVAS 1 · EXPLORE IN CHRONOLOGICAL ROUNDS</text>
+
+  <rect x="578" y="20" width="244" height="24" rx="12" fill="#e4f5ee" stroke="#c3e8d9"/>
+  <text x="700" y="36" text-anchor="middle" class="font step-num" fill="#14825b">CANVAS 2 · STATE COVERAGE</text>
+
+  <rect x="850" y="20" width="242" height="24" rx="12" fill="#eef1f6" stroke="#d9dfe9"/>
+  <text x="971" y="36" text-anchor="middle" class="font step-num" fill="#334155">DELIVERY · VERIFIED GIT PATCH</text>
+
+  <!-- STAGE 1: Explore -->
+  <g filter="url(#cardShadow)">
+    <rect x="28" y="58" width="242" height="196" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="44" y="74" width="104" height="22" rx="6" fill="#edf2ff"/>
+  <text x="96" y="89" text-anchor="middle" class="mono chip-text" fill="#2f56d9">01 · ROUND 1</text>
+  <text x="44" y="118" class="font card-title">Explore live directions</text>
+  <text x="44" y="140" class="font card-body">Compare <tspan font-weight="600" fill="#1d2332">Current</tspan> beside</text>
+  <text x="44" y="158" class="font card-body"><tspan font-weight="600" fill="#2f56d9">1a–1e</tspan> running your project’s</text>
+  <text x="44" y="176" class="font card-body">real components &amp; stories.</text>
+  <!-- Mini visual strip -->
+  <g transform="translate(44, 194)">
+    <rect x="0" y="0" width="38" height="42" rx="6" fill="#f1f5f9" stroke="#cbd5e1"/>
+    <text x="19" y="25" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#64748b">Cur</text>
+    <rect x="44" y="0" width="36" height="42" rx="6" fill="#f8faff" stroke="#bfcffb"/>
+    <text x="62" y="25" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2f56d9">1a</text>
+    <rect x="86" y="0" width="36" height="42" rx="6" fill="#edf2ff" stroke="#2f56d9" stroke-width="1.4"/>
+    <text x="104" y="25" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2f56d9">1b</text>
+    <rect x="128" y="0" width="36" height="42" rx="6" fill="#f8faff" stroke="#bfcffb"/>
+    <text x="146" y="25" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2f56d9">1c</text>
+    <rect x="170" y="0" width="36" height="42" rx="6" fill="#edf2ff" stroke="#2f56d9" stroke-width="1.4"/>
+    <text x="188" y="25" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#2f56d9">1d</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="274" y1="156" x2="296" y2="156" stroke="#2f56d9" stroke-width="2" marker-end="url(#arrowBlue)"/>
+
+  <!-- STAGE 2: Combine -->
+  <g filter="url(#cardShadow)">
+    <rect x="300" y="58" width="242" height="196" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="316" y="74" width="104" height="22" rx="6" fill="#edf2ff"/>
+  <text x="368" y="89" text-anchor="middle" class="mono chip-text" fill="#2f56d9">02 · ROUND 2</text>
+  <text x="316" y="118" class="font card-title">Combine &amp; converge</text>
+  <text x="316" y="140" class="font card-body">“Keep the header of <tspan font-weight="600" fill="#2f56d9">1b</tspan> and</text>
+  <text x="316" y="158" class="font card-body">footer of <tspan font-weight="600" fill="#2f56d9">1d</tspan>. Try 3 middles.”</text>
+  <text x="316" y="176" class="font card-body">Lineage links every revision.</text>
+  <!-- Mini convergence chips -->
+  <g transform="translate(316, 192)">
+    <rect x="0" y="0" width="96" height="22" rx="6" fill="#edf2ff" stroke="#c7d7fe"/>
+    <text x="48" y="14.5" text-anchor="middle" class="font" font-size="10.5" font-weight="600" fill="#2f56d9">1b · header</text>
+    <rect x="104" y="0" width="106" height="22" rx="6" fill="#e4f5ee" stroke="#a7e3cc"/>
+    <!-- Crisp vector padlock icon -->
+    <g transform="translate(113, 5.5)" fill="none" stroke="#14825b" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1" y="5" width="7" height="5.2" rx="1.2"/>
+      <path d="M2.5 5V3.3a2 2 0 0 1 4 0V5"/>
+    </g>
+    <text x="164" y="14.5" text-anchor="middle" class="font" font-size="10.5" font-weight="600" fill="#14825b">1d · footer</text>
+    <path d="M 48 22 C 48 34, 96 28, 96 36" fill="none" stroke="#2f56d9" stroke-width="1.4" stroke-dasharray="3 2.5"/>
+    <path d="M 157 22 C 157 34, 114 28, 114 36" fill="none" stroke="#14825b" stroke-width="1.4" stroke-dasharray="3 2.5"/>
+    <rect x="78" y="31" width="54" height="17" rx="5" fill="#14825b"/>
+    <text x="105" y="43" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#ffffff">→ 2b</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="546" y1="156" x2="574" y2="156" stroke="#14825b" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- STAGE 3: Lock & States -->
+  <g filter="url(#cardShadow)">
+    <rect x="578" y="58" width="244" height="196" rx="14" fill="#ffffff" stroke="#14825b" stroke-width="1.6"/>
+  </g>
+  <rect x="594" y="74" width="104" height="22" rx="6" fill="#e4f5ee"/>
+  <text x="646" y="89" text-anchor="middle" class="mono chip-text" fill="#14825b">03 · LOCK 2b</text>
+  <text x="594" y="118" class="font card-title">Complete every state</text>
+  <text x="594" y="140" class="font card-body">Inventory stories, breakpoints,</text>
+  <text x="594" y="158" class="font card-body">themes, focus &amp; error states.</text>
+  <text x="594" y="176" class="font card-body">Refine in place with history.</text>
+  <!-- Mini 3x2 state grid -->
+  <g transform="translate(594, 194)">
+    <rect x="0" y="0" width="66" height="19" rx="5" fill="#e4f5ee" stroke="#b6e7d4"/>
+    <text x="33" y="13" text-anchor="middle" class="font" font-size="10" font-weight="600" fill="#14825b">✓ Default</text>
+    <rect x="73" y="0" width="66" height="19" rx="5" fill="#e4f5ee" stroke="#b6e7d4"/>
+    <text x="106" y="13" text-anchor="middle" class="font" font-size="10" font-weight="600" fill="#14825b">✓ Phone</text>
+    <rect x="146" y="0" width="66" height="19" rx="5" fill="#e4f5ee" stroke="#b6e7d4"/>
+    <text x="179" y="13" text-anchor="middle" class="font" font-size="10" font-weight="600" fill="#14825b">✓ Dark</text>
+    <rect x="0" y="25" width="66" height="19" rx="5" fill="#e4f5ee" stroke="#b6e7d4"/>
+    <text x="33" y="38" text-anchor="middle" class="font" font-size="10" font-weight="600" fill="#14825b">✓ Error</text>
+    <rect x="73" y="25" width="66" height="19" rx="5" fill="#e4f5ee" stroke="#b6e7d4"/>
+    <text x="106" y="38" text-anchor="middle" class="font" font-size="10" font-weight="600" fill="#14825b">✓ Focus</text>
+    <rect x="146" y="25" width="66" height="19" rx="5" fill="#edf2ff" stroke="#c7d7fe"/>
+    <text x="179" y="38" text-anchor="middle" class="font" font-size="10" font-weight="600" fill="#2f56d9">Screen</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="826" y1="156" x2="846" y2="156" stroke="#14825b" stroke-width="2" marker-end="url(#arrowGreen)"/>
+
+  <!-- STAGE 4: Verify & Land Patch -->
+  <g filter="url(#cardShadow)">
+    <rect x="850" y="58" width="242" height="196" rx="14" fill="#ffffff" stroke="#e2e5eb" stroke-width="1.2"/>
+  </g>
+  <rect x="866" y="74" width="104" height="22" rx="6" fill="#eef1f6"/>
+  <text x="918" y="89" text-anchor="middle" class="mono chip-text" fill="#334155">04 · DELIVER</text>
+  <text x="866" y="118" class="font card-title">Verify &amp; land one patch</text>
+  <text x="866" y="140" class="font card-body">Review design vs. full-feature</text>
+  <text x="866" y="158" class="font card-body">diff, run project checks, apply</text>
+  <text x="866" y="176" class="font card-body">safely or open an agent PR.</text>
+  <!-- Mini diff pill -->
+  <g transform="translate(866, 194)">
+    <rect x="0" y="0" width="210" height="44" rx="8" fill="#182032"/>
+    <text x="12" y="17.5" class="mono" font-size="9.8" fill="#6ee7b7">+ ModelPicker.tsx (verified)</text>
+    <text x="12" y="34" class="mono" font-size="9.8" fill="#93c5fd">+ stories &amp; interaction tests</text>
+  </g>
+
+  <!-- Bottom Shared Foundation Bar -->
+  <g filter="url(#cardShadow)">
+    <rect x="28" y="274" width="1064" height="60" rx="13" fill="#ffffff" stroke="#dde2ec" stroke-width="1.2"/>
+  </g>
+  <circle cx="52" cy="304" r="5" fill="#14a171"/>
+  <text x="68" y="300" class="font bar-title">One durable local session · Two equal entry points</text>
+  <text x="68" y="318" class="font bar-sub">Start, give feedback, delegate, or take over from the Visual Canvas or directly inside Pi, Codex (T3 Code), MCP, or CLI — zero copy-paste handoffs.</text>
+
+  <!-- Right-side mode badges inside bottom bar -->
+  <rect x="886" y="290" width="90" height="28" rx="7" fill="#edf2ff"/>
+  <text x="931" y="308" text-anchor="middle" class="font chip-text" fill="#2f56d9">Interactive</text>
+  <rect x="984" y="290" width="92" height="28" rx="7" fill="#e4f5ee"/>
+  <text x="1030" y="308" text-anchor="middle" class="font chip-text" fill="#14825b">Delegated</text>
+</svg>

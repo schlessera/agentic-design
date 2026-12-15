@@ -1,29 +1,130 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<div align="center">
+
+<img src="assets/icon.svg" width="68" height="68" alt="Agentic Design icon">
 
 # Agentic Design
 
-Use your coding agent to explore real UI alternatives, compare them on a local canvas and turn a chosen direction into a reviewable patch. The workspace runs the project's components, stories and screens. Give feedback in words or point to a region. Each reference keeps its revision and observed state.
+**A local spatial design workspace driven by your coding agent.**  
+Explore real UI directions side by side, refine every state in place, and land one verified Git patch—without throwaway mockups or design handoffs.
 
-**0.1.0 · Local release candidate** · [Apache-2.0](LICENSE) · [Install a package](packaging/README.md) · [Connect an agent](adapters/hosts/README.md) · [Automation](docs/automation.md) · [Release checks](docs/milestones.md)
+[![Version](https://img.shields.io/badge/version-0.1.0_RC-2f56d9?style=flat-square)](docs/milestones.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-14825b?style=flat-square)](LICENSE)
+[![Stack](https://img.shields.io/badge/React_%26_Vue-Storybook_%26_Histoire-334155?style=flat-square)](docs/product-spec.md)
+[![Platforms](https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_WSL2-local--first-64748b?style=flat-square)](packaging/README.md)
 
-The installer has been exercised on Linux x64 and WSL2, including a Windows Edge session that recovered after restarting the service. [Native macOS validation](packaging/README.md#native-macos-release-check) and [recovery after restarting the WSL2 distribution](packaging/README.md#native-wsl2-release-check) remain pending. The local workspace can run independently of a model provider. Generating new designs requires a coding agent.
+[Why It’s Different](#why-agentic-design-is-different) ·
+[Use Cases](#what-you-can-use-it-for) ·
+[Visual Walkthrough](#how-it-works-one-conversation-two-canvases) ·
+[Quick Start](#quick-start) ·
+[Architecture](#architecture-and-local-first-security) ·
+[Docs](#documentation)
 
-## Install a release
+<br>
 
-The first public packages are pending. To try the current version, [start from source](#start-from-source) or [build a local archive](packaging/README.md#build-from-source).
+<img src="assets/readme/hero.png" width="100%" alt="Agentic Design flow: source code expands into live numbered UI alternatives (1a–1d), combines selected parts into a locked direction (2b), and lands as a verified Git patch">
 
-Once published, use Node.js 22.18+ and npm on macOS or glibc Linux, including WSL2. npm installs the prebuilt Rust CLI for your CPU. Run setup once to install Playwright Chromium, then open the private link printed by the second command.
+</div>
 
-```sh
-npx @schlessera/agentic-design setup
-npx @schlessera/agentic-design
-```
+---
 
-For regular use, install the `design` command with `npm install --global @schlessera/agentic-design`. Run `design setup` and `design studio`. Each [GitHub release](https://github.com/schlessera/agentic-design/releases) also offers a [standalone archive](packaging/README.md#install-from-an-archive) with the same binary.
+## The Point
 
-## Start from source
+Designing UI with coding agents usually leaves you stuck between two bad options:
 
-Use stable Rust with Cargo, a C compiler, Git, Node.js 22.18+ and npm. ZIP imports, project exports and private sessions also need Python 3.9+. Install any system libraries required by Playwright Chromium and the package manager used by your project.
+- **Chatting with a coding agent in place** lets you try one edit at a time in your working tree—hard to compare layout tradeoffs, easy to tangle experiments with real work, and exhausting to steer through screenshots.
+- **Standalone design tools & hosted AI builders** generate disposable mockups outside your codebase—fake components, missing states and keyboard behavior, no awareness of uncommitted edits, and a painful handoff where an engineer or second agent has to rebuild everything from scratch.
+
+**Agentic Design puts your coding agent in charge of a live, local spatial canvas backed by your real code.**
+
+- **Real components from Round 1** — Every preview (`Current`, `1a–1e`, `2a–2c`) runs your project’s actual **React or Vue** components, **Storybook** stories, **Histoire** variants, or application screens—including uncommitted working changes—without touching your Git tree or staging area.
+- **Steer in words, not drag-and-drop** — Interact with live previews side by side, click any region to attach an exact reference, and say *"Keep the header of `1b` and the footer of `1d`."* Your agent authors the source, visually self-reviews each candidate before reveal, and tracks every revision.
+- **One session, zero lock-in** — Work from the visual canvas or directly inside **Pi**, **Codex in T3 Code**, **MCP**, or the **CLI**. Uses your coding agent’s existing model access, runs locally on your machine, and ships under **Apache-2.0**.
+
+---
+
+## Why Agentic Design Is Different
+
+| Capability | Vector Design Tools *(Figma, Penpot)* | Hosted AI UI Builders *(v0, Lovable, Claude Design)* | Chat-Only Coding Agents | Storybook / Histoire Alone | **Agentic Design** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Runs your **real components, tokens & dirty checkout** | — | Partial / sync | Yes (1 at a time) | Yes (1 at a time) | **Yes — isolated copy per variant** |
+| **Live side-by-side rounds** with synchronized clicks | Static frames | Single preview | — | — | **Yes (`Current` + `1a–1e` → `2a–2c`)** |
+| **Visual self-review gate** before alternatives appear | — | — | Manual | — | **Yes — Component & Screen views** |
+| **In-place State Canvas** for edge cases, themes & widths | Manual variants | — | Manual | Catalog only | **Yes — stable positions & history** |
+| **Zero-handoff verified Git patch** (app + stories + tests) | Handoff needed | Copy / export | Direct edit | — | **Yes — Design vs. Full-feature diff** |
+| **Local-first, Apache-2.0**, bring your own agent & model | Cloud / self-host | Hosted / locked | Local | Local | **Yes — Rust service + SQLite** |
+
+### Three deliberate product bets
+
+1. **No direct manipulation of pixels.** You never waste time nudging layers in a parallel design document that drifts from production. Clicking a region on the canvas never mutates code—it attaches an exact `(task, revision, view, state, region)` reference to your next message so the agent updates the real source.
+2. **Two canvases, one continuous thread.** Exploring ideas adds chronological rounds (`1a–1e`, then `2a–2c`). Locking a direction (`2b`) switches to a dedicated **State Canvas** where every functional state, theme, and viewport updates *in place* with before/after comparison—never cluttering the board with throwaway duplicates.
+3. **Your working tree stays untouched until you confirm.** Every alternative builds in a disposable snapshot of your tracked and non-ignored working files. Exploring, locking, and delegating design choices never write to your checkout, stage files, commit, or open PRs without explicit authorization.
+
+---
+
+## What You Can Use It For
+
+| Use Case | How Agentic Design Helps |
+| :--- | :--- |
+| **Redesign an existing UI in an active repo** | Open any local checkout with zero repo config—even with uncommitted edits in progress. Compare 5 live layouts against your `Current` UI, combine the best pieces, verify stories & tests, and inspect a clean diff separating *Design changes* from the *Full feature*. |
+| **Prototype from a blank brief—then adapt to a repo** | Start standalone with **HTML+CSS**, **React**, **Vue**, either framework with **[UI SDK](https://ui-sdk.dev/)**, or any trusted **Git template**—no Git repo needed. Explore visual identity alongside your screens, then export a source ZIP / interactive HTML prototype or **Adapt to a checkout** while comparing side by side. |
+| **Point-and-design from your running app or explorer** | Drop the dev-only inspector (`sdk/inspector.ts`) into your app, Storybook, or Histoire. Click **Inspect → Design this** on any live element to open the workspace anchored to that exact component, viewport, theme, and state. |
+| **Delegate routine UI work unattended** | Let your agent pick among reversible visual directions within configurable **round, alternative, time, and hard spending-ceiling budgets** ([Automation & Budgets](docs/automation.md)). Intervene anytime—saying *"Let me choose"* immediately reserves the decision for you. |
+| **Enforce visual review discipline in CI** | Require automatic visual checks on user-visible changes (even catalog/copy edits that subtly break layouts) and validate unsigned local review evidence in CI with `design ci -`—no model API keys required in CI. |
+| **Embed in developer tools or recover archives** | Drive every workspace operation headlessly via `design mcp`, `design call`, or the framework-independent **TypeScript SDK**, embed the complete workspace in a React/web host, or import downloaded **Claude Design** HTML/ZIP archives locally. |
+
+---
+
+## How It Works: One Conversation, Two Canvases
+
+<p align="center">
+  <img src="assets/readme/workflow-loop.svg" width="100%" alt="Workflow diagram: 1. Explore live directions in Round 1, 2. Combine and converge in Round 2, 3. Lock direction and complete every state on Canvas 2, 4. Verify checks and land one Git patch">
+</p>
+
+> Want to click through the full flow offline first? Open the interactive [Brain Kit Model Picker walkthrough](docs/research/brain-kit-walkthrough.html).
+
+### 1. Explore & Combine Live Directions
+
+Ask for several directions from either the canvas or your coding conversation—for example: *"Make it obvious which model this chat uses and which changes apply only to the next message. Give me four directions."*
+
+The agent builds each alternative in an isolated copy of your project, visually inspects the render before revealing it, and mounts live previews side by side next to **Current UI**. Toggle **Component** (isolated story) vs. **Screen** (full app context), switch themes and viewports together, and interact across all tiles synchronously (or turn sync off for independent testing).
+
+When you spot parts you like, name them in plain English—or click a region to attach exact preference and constraint tags—and generate the next round with clickable lineage:
+
+<p align="center">
+  <img src="assets/readme/workspace-explore.png" width="100%" alt="Agentic Design Explore Canvas showing Current UI beside Round 2 alternatives 2a, locked 2b, and 2c with dashed lineage curves from Round 1 and conversation reference tags for 1b header and 1d footer">
+</p>
+
+- Choose **Ask only** when you want critique, tradeoffs, or a recommendation without spending a round.
+- Take **exact frame captures** (via `design browser TASK_ID`) whenever transient hover/open menu state matters, or run `design compare TASK_ID 2` from the terminal for labeled captures and a direct link to round 2.
+- Lock a single part (like a footer) while keeping exploration open, or lock the whole direction (`2b`) to move to state coverage.
+
+### 2. Lock a Direction & Complete Every State
+
+Locking **2b** (`design lock TASK_ID 2b` or the **Lock** button) opens the **State Canvas**. The agent inventories your stories, app call sites, breakpoints, themes, keyboard flows, and error/empty cases into stable tile positions.
+
+Refine any case in place—for instance, *"In the unavailable state, explain why I can’t switch. Keep everything else as it is."*—while keeping its position, comments, and previous revision available for before/after comparison. If the underlying repository changes while the task is open, previews automatically refresh and mark themselves **Awaiting review** without waking the agent or spending model tokens.
+
+<p align="center">
+  <img src="assets/readme/workspace-states.png" width="100%" alt="Agentic Design State Canvas showing verified live states of direction 2b across Dark Desktop, Pending Override, and Paper Phone Handoff Unavailable sheet">
+</p>
+
+### 3. Verify & Land One Clean Patch
+
+Once every required state passes visual review in both **Component** and **Screen** views, switch to **Review**. Inspect the exact **Design changes** (against your captured working snapshot) or the **Full feature** (against the base Git commit), run project verification checks (typecheck, unit/interaction tests, explorer builds) against the replayed patch, and apply or undo with explicit confirmation (`design apply TASK_ID PATCH_ID` / `design undo TASK_ID PATCH_ID`)—or let your coding agent handle commits and PRs under its original permissions.
+
+<p align="center">
+  <img src="assets/readme/workspace-review.png" width="100%" alt="Agentic Design Patch Review showing verified status, passing visual and project checks, Design changes vs Full feature diff toggle, and Apply patch confirmation">
+</p>
+
+---
+
+## Quick Start
+
+> **Status (`0.1.0` local release candidate):** Public npm packages are pending publication. You can run the full release candidate today from source (below) or [build a local archive](packaging/README.md#build-from-source). Linux x64 and WSL2 (including Windows Edge session recovery after service restart) have been exercised; [native macOS validation](packaging/README.md#native-macos-release-check) and [WSL2 distribution-restart recovery](packaging/README.md#native-wsl2-release-check) remain pending. The local workspace runs independently of any model provider; generating designs requires a coding agent.
+
+### Start from source (available now)
+
+**Prerequisites:** Stable Rust + Cargo, a C compiler, Git, Node.js `22.18+`, npm, and Playwright Chromium system libraries. Python `3.9+` is also needed for ZIP imports, project exports, and private session transfers.
 
 ```sh
 npm ci
@@ -35,34 +136,93 @@ export PATH="$APP/target/debug:$PATH"
 design studio
 ```
 
-Open the printed private link. Choose **Open checkout** to discover React or Vue packages, Storybook stories and Histoire variants before running project code. Choose a package and example when discovery is ambiguous. A temporary Storybook can render components from supported projects without installing an explorer in the checkout.
+Open the private one-use pairing link printed in your terminal to launch the local project chooser:
 
-Choose **Start from scratch** for HTML, React, Vue, either framework with [UI SDK](https://ui-sdk.dev/), or a trusted Git template. There is no Current tile by default. You can also disable Current for a new feature in an existing checkout. Personal defaults live in `$DESIGN_HOME/settings.json`, for example `{"newProject":{"starter":"react-ui-sdk","explorer":"storybook","execution":"native"}}`.
+<p align="center">
+  <img src="assets/readme/studio-launch.png" width="88%" alt="Agentic Design Studio project chooser showing Open checkout, Start from scratch, Import tabs and Recent projects list">
+</p>
 
-The CLI offers the same starting points. Choose the command for your project.
+- **Open checkout** — Discovers React or Vue packages, Storybook stories, and Histoire variants *before running any project code*. Projects without an explorer can preview components immediately using a temporary Storybook without touching the checkout.
+- **Start from scratch** — Create a persistent standalone project with HTML+CSS, React, Vue, React/Vue + [UI SDK](https://ui-sdk.dev/), or a trusted Git template (no `Current` baseline tile by default; you can also disable `Current` for greenfield features inside an existing repo). Personal defaults live in `$DESIGN_HOME/settings.json`, e.g. `{"newProject":{"starter":"react-ui-sdk","explorer":"storybook","execution":"native"}}`.
+- **Import** — Reopen a portable Agentic Design session ZIP (standalone or paired with a matching checkout) or inspect a downloaded **Claude Design** HTML/ZIP archive.
+
+### Install via npm or GitHub Release *(once published)*
+
+Requires Node.js `22.18+` on macOS or glibc Linux (including WSL2). npm installs the prebuilt native Rust binary for your platform with no compile step:
 
 ```sh
-design discover /path/to/checkout
-design open /path/to/checkout --trust '{"brief":"Explore a clearer model picker","count":5}'
-design new react-ui-sdk --trust '{"name":"Journal","brief":"Design the saved pages view","count":5,"options":{"explorer":"storybook"}}'
+# Try without global install
+npx @schlessera/agentic-design setup
+npx @schlessera/agentic-design
+
+# Or install the `design` CLI globally
+npm install --global @schlessera/agentic-design
+design setup
+design studio
 ```
 
-Use the returned task ID with `design browser TASK_ID` for a managed Chromium window with exact frame captures. `design url TASK_ID` prints a fresh one-use link. Pairing links expire in five minutes and should stay private. A browser without the capture binding can use live previews, but cannot take exact frame captures. A replay is identified separately.
+Standalone archives are also planned for each [GitHub release](https://github.com/schlessera/agentic-design/releases) ([archive instructions](packaging/README.md#install-from-an-archive)).
 
-## Explore, choose and deliver
+### Prefer the CLI?
 
-1. **A1** Connect the coding task. With Pi running in the project through the [extension](adapters/hosts/README.md#pi-terminal), use `/design-attach TASK_ID`. With Codex in T3 Code, use the [T3 listener](adapters/hosts/README.md#codex-in-t3-code). The canvas can also launch a temporary Pi session after confirmation. A connected host can spend model access. Without a listener, requests stay in the task inbox for a CLI or MCP agent.
-2. **A2** Ask for five directions. Try the same menu, viewport and theme across Current and **1a–1e**. Turn sync off for independent interactions. Choose **Ask only** for advice without using a round. Give feedback such as “Keep the header of 1b and the footer of 1d. Show three variations.” Select exact captures when the transient state matters. Use `design compare TASK_ID 2` for labeled captures and a link to the second round.
-3. **A3** Lock a part or a whole direction on the canvas or with `design lock TASK_ID 2b`. Have the agent inventory the states and edge cases. Refine them in place. The previous revision stays available. A checkout change triggers a fresh comparison while the task is open. Refreshed results need another review before locking or delivery.
-4. **A4** Review the design diff alongside the full feature. Have the agent run project checks against the replayed patch. `design apply TASK_ID PATCH_ID` displays the diff and asks for confirmation. `design undo TASK_ID PATCH_ID` checks the destination again. The coding agent can use its own authorized delivery tools. Commit, PR and merge permissions come from the original coding task.
+Every starting point is available directly from your terminal or coding agent:
 
-For unattended work, delegate the choice in the task. The [project policy](docs/automation.md) can require user confirmation. To confirm from the terminal, use `design confirm TASK_ID decision.set '{"decision":"agent"}'`. Use `"reviewer"` to reserve the next choice. Delegation cannot authorize checkout writes. Use `design resume TASK_ID` or **Choose another agent** to review and confirm a replacement for a disconnected session.
+```sh
+# Inspect a checkout before authorizing code execution
+design discover /path/to/checkout
 
-A locked standalone project can be downloaded as a source ZIP. **Adapt to a checkout** opens a linked task for the target project. Apply and verify its patch with project checks at the destination before switching. Reverting the implementation keeps the checkout active and the original available.
+# Open a trusted checkout with an initial design brief
+design open /path/to/checkout --trust '{"brief":"Explore a clearer model picker","count":5}'
 
-## Start from a running example
+# Start a standalone project without Git
+design new react-ui-sdk --trust '{"name":"Journal","brief":"Design the saved pages view","count":5,"options":{"explorer":"storybook"}}'
 
-The optional [development inspector](sdk/inspector.ts) adds **Inspect** and **Design this** inside a Storybook preview, Histoire sandbox or app. Load it in the frame that renders the component. This Vite example assumes the packaged SDK is available at `/sdk/` on a private development host. Supply a function that obtains a fresh one-use task URL from your trusted local integration. Keep pairing codes and service credentials out of application bundles.
+# Open a managed Chromium window (supports exact frame captures) or print a fresh 5-min pairing link
+design browser TASK_ID
+design url TASK_ID
+```
+
+> **Note:** Pairing links expire in 5 minutes and should stay private. Regular browsers work for live previews, while exact frame captures require the managed Chromium binding from `design browser TASK_ID` (replayed captures are identified separately).
+
+---
+
+## Connect Your Coding Agent
+
+Agentic Design works with your coding agent’s existing model access—either persistently across sessions or temporarily for a single task:
+
+| Agent / Host | How to Connect | Details |
+| :--- | :--- | :--- |
+| **Pi (terminal or canvas-launched)** | Run Pi with the extension (`pi -e "$APP/adapters/hosts/pi.ts"`) and enter `/design-attach TASK_ID`, or launch a temporary Pi session directly from the canvas after confirmation. | [Pi setup guide](adapters/hosts/README.md#pi-terminal) |
+| **Codex in T3 Code** | Attach the T3 listener via T3’s outside-agent MCP interface so canvas feedback queues safely on the bound Codex thread without answering unrelated prompts. | [T3 Code setup guide](adapters/hosts/README.md#codex-in-t3-code) |
+| **Any MCP or CLI agent** | Run `design mcp` as a local stdio MCP server, or call `design call OPERATION -` with JSON on stdin. Unclaimed requests wait durably in the task inbox. | [MCP & SDK guide](packaging/README.md#agent-tools) |
+
+- **Delegating decisions:** For unattended runs, delegate reversible choices in the task; projects with a strict [automation policy](docs/automation.md) can require explicit confirmation via `design confirm TASK_ID decision.set '{"decision":"agent"}'` (use `"reviewer"` to reserve the next choice). Delegation never authorizes checkout writes.
+- **Recovering a disconnected agent:** Run `design resume TASK_ID` or click **Choose another agent** on the canvas to review and confirm a replacement session without losing rounds, images, or pending feedback.
+- **Standalone → Checkout continuity:** Download a locked standalone design as a source ZIP, or click **Adapt to a checkout** to open a linked task for your repository. Once the adapted patch is applied and verified in the destination checkout, the project transitions cleanly while keeping original revisions in history.
+
+---
+
+## Architecture and Local-First Security
+
+<p align="center">
+  <img src="assets/readme/architecture.svg" width="100%" alt="Architecture diagram: Browser Canvas, Coding Agents, and CLI/MCP/SDK all talk to one local Rust service backed by SQLite, isolated disposable source copies, separate-origin native or Docker previews, and confirmation-gated patch delivery">
+</p>
+
+- **One local Rust service per OS user** — Coordinates durable SQLite (WAL) state, SHA-256 evidence storage, task authority, budgets, and TypeScript worker processes (`Storybook`, `Histoire`, `Playwright`). All data lives privately under `$DESIGN_HOME` (default `~/.local/share/agentic-design`, outside your repository). Back up cleanly with `design call service.backup '{"path":"/absolute/new/directory"}'`.
+- **Trust boundary & optional Docker isolation** — **Only run trusted projects.** Native builds execute with your OS permissions and copy tracked plus non-ignored working files (keep secrets out of working inputs). To isolate builds and project checks in Docker, build the preview image and select **Docker only** in the UI or `"execution": "container"` in settings (Chromium and your coding agent stay on the host; a missing engine leaves isolated work safely retryable):
+  ```sh
+  docker build -f packaging/container/Dockerfile -t agentic-design-preview:1 .
+  ```
+- **Isolated preview origins & remote tunnels** — Binds to loopback only and serves each revision on its own `*.localhost` origin with zero service credentials inside preview frames. For remote dev machines, run `design serve PORT` in the foreground over your existing secure tunnel (keeping browser and preview origins distinct). Stop listeners before `design stop`.
+- **Portable exports & Claude Design archive recovery** — Export PNG, PDF, or a runnable single-HTML ZIP from the canvas (serve extracted HTML over local HTTP), or transfer a full private session with `design call session.export '{"taskId":"TASK_ID"}'`. **Claude Design archive** import preserves original files, bundles local React, React DOM, Babel, and Lucide runtimes for supported pages, opens one interactive page at a time via **Find a page**, and reports missing assets or unsupported external dependencies *(exercised on a standalone HTML export and two 141-page ZIP exports from one project; not guaranteed for every export format)*.
+
+---
+
+## Integrating With Your App, Explorer, or Tools
+
+### Launch “Design this” from a running app, Storybook, or Histoire
+
+Add the optional development-only [inspector](sdk/inspector.ts) inside the frame rendering your component to enable **Inspect** and **Design this** in dev builds (excluded from production; keep pairing codes and service credentials out of application bundles):
 
 ```js
 if (import.meta.env.DEV) {
@@ -71,49 +231,44 @@ if (import.meta.env.DEV) {
     async launch(selection) {
       const link = await freshWorkspaceURL()
       window.location.assign(designURL(link, selection))
-    }
+    },
   })
   import.meta.hot?.dispose(dispose)
 }
 ```
 
-For custom controls, supply `story`, `variant`, `controls` or `theme` callbacks. The workspace attempts to restore the example, viewport, scalar inputs and supported interactions. A missing equivalent stays unverified. See the [browser examples](tests/explorers-browser.test.ts).
+Supply `story`, `variant`, `controls`, or `theme` callbacks for custom controls—the workspace restores matching state and flags unverified differences ([browser examples](tests/explorers-browser.test.ts)). For repositories with no explorer yet, start with temporary Storybook and optionally propose permanent setup with `node "$APP/adapters/explorers/adopt.ts" RESERVED_DIR` on an editable reservation (it stops before writing if Docker is required and a lockfile must change).
 
-For a project with no explorer, use temporary Storybook first. To propose permanent setup, run `node "$APP/adapters/explorers/adopt.ts" RESERVED_DIR` on an editable reservation after agreeing to the change. Review the configuration and new story in the patch. When Docker is required and a lockfile must change, prepare the setup and lockfile together in a project container. The helper stops before writing in that case.
+### Embed the workspace or script it headlessly
 
-## Agent interface
+The [TypeScript SDK and full workspace embed](packaging/README.md#headless-sdk-and-full-workspace) share the same service contract as the CLI and MCP server—with zero UI framework dependency in target applications. See [EmbeddedWorkspace.jsx](examples/embedded-react/EmbeddedWorkspace.jsx) for embedding the Vue workspace inside a React host.
 
-Run `design mcp` as a local stdio MCP server, or use `design call OPERATION -` with JSON on stdin. The [TypeScript SDK and full workspace embed](packaging/README.md#headless-sdk-and-full-workspace) share this service. The [React host example](examples/embedded-react/EmbeddedWorkspace.jsx) embeds the Vue workspace. Target applications need no workspace framework dependency.
+<details>
+<summary><strong>Agent operation contract (MCP, CLI &amp; CI verification)</strong></summary>
+
+<br>
+
+Run `design mcp` for stdio MCP or `design call OPERATION -` with JSON on stdin (include the active listener’s `claimId` on bound tasks; run `design --help` for the full operation list). MCP intentionally omits trust grants, host controls, and checkout write approvals—use the private CLI for verification and approval commands.
 
 | Step | Service operations | Agent action |
-| --- | --- | --- |
-| A5 | `task.get`, `feedback.submit`, `evidence.read`, `feedback.reply` | Read the brief and exact references. Use a stable `requestId` for retries. For advice alone, submit with `ask: true` and reply with `eventId` and `text`. |
-| A6 | `round.reserve` | Pass `taskId` and `eventId`. Edit each returned slot's private `dir`. A retry returns the same slots. |
-| A7 | `preview.build`, `review.record` | Build each `revisionId`. Inspect the PNG and diff. Record `observationId` and `note`, plus `screenObservationId` and `screenNote` for the screen. For defects before reveal, record `passed: false`, repeat the reservation, fix the returned copy and review the new build. |
-| A8 | `direction.lock`, `state.inventory`, `state.capture`, `state.review` | Respect who holds the choice. Review the locked revision against its actual stories and callers. Check gaps before delivery. |
-| A9 | `patch.prepare`, `patch.verify`, `patch.inspect` | Pass `taskId`, `revisionId` and the prepared `patchId` to verification. Supply authorized project checks as argument arrays in `commands`. Inspect before retrying an interrupted write. |
+| :--- | :--- | :--- |
+| **A5** | `task.get`, `feedback.submit`, `evidence.read`, `feedback.reply` | Read the brief and exact references. Use a stable `requestId` for retries. For advice only, submit with `ask: true` and reply with `eventId` and `text`. |
+| **A6** | `round.reserve` | Pass `taskId` and `eventId`. Edit each returned slot’s private `dir`. Retrying returns the same slots. |
+| **A7** | `preview.build`, `review.record` | Build each `revisionId`, inspect the PNG and diff, and record `observationId` + `note` (plus `screenObservationId` + `screenNote` for Screen view). On defects before reveal, record `passed: false`, re-reserve, fix the returned copy, and review the new build. |
+| **A8** | `direction.lock`, `state.inventory`, `state.capture`, `state.review` | Respect who holds the choice. Review the locked revision against real stories and callers and check gaps before delivery. |
+| **A9** | `patch.prepare`, `patch.verify`, `patch.inspect` | Pass `taskId`, `revisionId`, and `patchId` to verification with authorized project checks in `commands`. Inspect before retrying an interrupted write. |
 
-Include the active listener's `claimId` on bound tasks. Run `design --help` for operations. See the [Brain Kit driver](scripts/brain-kit-v1.ts) and [delivery checks](tests/delivery-record.test.ts) for working calls. MCP omits trust grants, host controls and checkout write approvals. Use the private CLI for verification commands.
+- **Working examples:** [Brain Kit driver](scripts/brain-kit-v1.ts) · [Delivery record checks](tests/delivery-record.test.ts)
+- **Unsigned CI verification:** `delivery.record` proposes Markdown rationale or unsigned CI evidence. Run `design ci -` with `checkout`, `repository`, protected `base`, and submitted `head` commits (plus optional external `record`). By default it reads `.agentic-design/review.json` against rules from the protected base’s `.agentic-design/ci.json` ([CI fixture](tests/delivery-ci.test.ts); reviewer identity is self-reported).
 
-`delivery.record` can propose Markdown rationale or produce unsigned CI evidence. `design ci -` takes `checkout`, `repository`, protected `base` and submitted `head` commit IDs, plus an optional external `record`. By default it reads committed evidence from `.agentic-design/review.json`. Rules come from the protected base's `.agentic-design/ci.json`. The [CI fixture](tests/delivery-ci.test.ts) shows how the verifier checks the proposed merge and reports missing or stale cases. Reviewer identity is self-reported.
+</details>
 
-## Local execution and storage
+<details>
+<summary><strong>Development verification &amp; Brain Kit pilot</strong></summary>
 
-**Only run trusted projects.** Native builds run with your OS permissions and network access. The service copies tracked and non-ignored working files, including uncommitted changes. Keep secrets out of those inputs. For Docker-only builds and project checks, build the local image and select Docker in the workspace or use `"execution":"container"` in the task or project settings.
+<br>
 
-```sh
-docker build -f packaging/container/Dockerfile -t agentic-design-preview:1 .
-```
-
-A missing engine or image leaves isolated work retryable. Chromium and the agent still run on the host. The service starts on loopback and uses a separate `*.localhost` origin per preview. For an existing secure development tunnel, run `design serve PORT` in the foreground on the checkout machine and forward that same loopback port. Browser and preview origins must remain distinct. Stop listeners before `design stop`.
-
-Use the same private `DESIGN_HOME` outside the target checkout for the CLI and host. It defaults to `~/.local/share/agentic-design`. For an independent backup, pause edits and run `design call service.backup '{"path":"/absolute/new/directory"}'`. Inspect it by starting the CLI with the restored directory as `DESIGN_HOME`. Back up external Git checkouts separately.
-
-Export PNG, PDF or a single interactive HTML ZIP from the canvas. Serve the extracted HTML over local HTTP. Use `design call session.export '{"taskId":"TASK_ID"}'` for a private transfer containing sources, evidence and feedback. **Import** in Studio accepts a session ZIP and matching checkout, or just a ZIP for standalone work. Use **Claude Design archive** for a trusted HTML file or ZIP. Recovered pages are read-only and report missing assets and unsupported material.
-
-The archive importer keeps the original files and prepares a separate preview copy. **Find a page** opens one interactive page at a time. The importer supplies local copies of the matching React, React DOM, Babel and Lucide scripts for supported Claude Design pages. Offline inspection reports other external dependencies, including fonts, which can affect appearance. Interactive previews run trusted project code. These checks covered a standalone HTML export and two 141-page ZIP exports from one project. They do not establish compatibility with every export format.
-
-## Verification
+Build the debug CLI (`cargo build --locked`) before running the Node test suite:
 
 ```sh
 cargo fmt --check
@@ -125,8 +280,26 @@ DESIGN_PACKAGE_BROWSER=1 npm run package
 DESIGN_PACKAGE_BROWSER=1 npm run package:npm:smoke
 ```
 
-Build the debug CLI before the Node tests. Pi tests use offline fixtures and skip if Pi is absent. T3 tests use a local MCP fixture. Set `DESIGN_EXPLORER_TESTS=1` for framework builds, `DESIGN_CONTAINER_TESTS=1` for the Docker image and `DESIGN_REACT_EMBED_TESTS=1` after packaging for the React host. Some integration tests need cached npm dependencies. See the [release guide](packaging/release.md) for cross-platform builds and publication.
+- Pi tests use offline fixtures and skip if Pi is absent; T3 tests use a local MCP fixture.
+- Optional integration flags: `DESIGN_EXPLORER_TESTS=1` (framework builds), `DESIGN_CONTAINER_TESTS=1` (Docker preview image), and `DESIGN_REACT_EMBED_TESTS=1` (React host after packaging). Some integration tests require cached npm dependencies. See the [release guide](packaging/release.md) for cross-platform builds and publication.
+- **Brain Kit pilot:** With Bun `1.4.4` and a trusted disposable [Brain Kit checkout at `211bacc`](https://github.com/schlessera/brain-kit/tree/211bacc269cc864a5d32c57a52d5d903e2f08c66), run `npm run pilot:v1 -- "$BRAIN_KIT" --trust`. It builds six live previews, combines references, locks **2b**, and verifies states with scripted edits and real browser checks (private report and captures saved under `.local-tools/native-v1-*`).
 
-With Bun 1.4.4 and a trusted disposable [Brain Kit checkout at 211bacc](https://github.com/schlessera/brain-kit/tree/211bacc269cc864a5d32c57a52d5d903e2f08c66), run `npm run pilot:v1 -- "$BRAIN_KIT" --trust`. The exercise builds six live previews, combines references, locks **2b** and checks states. It uses scripted edits and real browser checks. Inspect the private report and captures under `.local-tools/native-v1-*`.
+</details>
 
-[Product specification](docs/product-spec.md) · [Architecture](docs/architecture.md) · [Research and decisions](docs/research/README.md)
+---
+
+## Documentation
+
+| Document | What’s Inside |
+| :--- | :--- |
+| [Product Specification](docs/product-spec.md) | Complete workflows (`W1–W7`), acceptance criteria, and scope commitments |
+| [Architecture](docs/architecture.md) | Local Rust service, operation contract, host bridges, preview isolation, and embedding |
+| [Automation & Budgets](docs/automation.md) | Mandatory visual checks, delegation policies, exploration limits, and hard spending ceilings |
+| [Connecting an Agent](adapters/hosts/README.md) | Step-by-step setup for Pi, managed Pi RPC, Codex in T3 Code, and session handoff |
+| [Installation & Packaging](packaging/README.md) | npm, standalone archives, SDK & embedded workspace, and macOS/WSL2 release checks |
+| [Milestones](docs/milestones.md) | First-release validation criteria and later-release roadmap |
+| [Research & Decisions](docs/research/README.md) | Decisions `D1–D96`, competitive survey, and the [interactive walkthrough](docs/research/brain-kit-walkthrough.html) |
+
+---
+
+Licensed under the [Apache License 2.0](LICENSE).
