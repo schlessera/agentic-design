@@ -147,6 +147,8 @@ design worker projects share TASK_ID
 design worker projects shares
 ```
 
+With a sharing worker paired, `design url`, `design open`, `design new` and the `task.bind`, `project.create` and `workspace.url` calls share the task automatically and return its central link, `ORIGIN/?studio=1&task=NETWORK_ID`. Use `design url TASK_ID --local` or set `DESIGN_LOCAL_LINKS=1` for this machine's one-use link. With several sharing workers, set `DESIGN_WORKER=NAME`; otherwise links stay local. Archived tasks always stay local.
+
 > **Trust boundary:** Only share with a trusted server. Every Studio reviewer on that server can see the shared task, conversation, file paths, previews, evidence, and patch diffs (including uncommitted changes), request refreshes, lock directions, and run configured verification checks. Feedback can trigger paid turns when a local agent is connected. Individual worker preview files and downloads are capped at **32 MiB**, and the proxy should allow up to **64 MiB** per `POST` on `/network/worker/result`.
 
 ### 3. Review centrally, approve writes locally

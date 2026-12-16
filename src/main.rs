@@ -58,7 +58,8 @@ const HELP: &str = r#"Agentic Design
   design mcp                       Run the stdio agent interface
   design open CHECKOUT --trust [JSON]  Build the existing UI in a private copy
   design compare TASK_ID [ROUND]  Show labelled captures and a link to this round
-  design url TASK_ID               Issue a fresh one-use link to this task
+  design url TASK_ID [--local]     Issue a fresh link to this task. With a paired
+                                   sharing worker, publish it and link central Studio
   design browser TASK_ID           Open a managed Chromium window for exact captures
   design resume TASK_ID            Choose and confirm an agent for a saved task
   design offer CONNECTED_TASK_ID SAVED_TASK_ID
@@ -565,7 +566,7 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             println!(
                 "Task {}\n{}",
                 task["id"].as_str().unwrap(),
-                task["url"].as_str().unwrap()
+                public_link(&home, &task, task["url"].as_str().unwrap())
             );
         }
         "confirm" => {
@@ -667,7 +668,7 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             println!(
                 "Task {}\n{}",
                 task["id"].as_str().unwrap(),
-                task["url"].as_str().unwrap()
+                public_link(&home, &task, task["url"].as_str().unwrap())
             );
         }
         "compare" => {
@@ -684,10 +685,23 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             println!("{result}");
         }
         "url" | "browser" => {
-            let url = start(&home)?.request("workspace.url", &json!({"taskId":second()?}))?;
-            let url = url["url"].as_str().context("Workspace URL not returned")?;
+            let local = args.get(2).is_some_and(|a| a == "--local");
+            ensure!(
+                args.len() == 2 || command == "url" && local && args.len() == 3,
+                "Use design url TASK_ID [--local] or design browser TASK_ID"
+            );
+            let service = start(&home)?;
+            let reply = service.request("workspace.url", &json!({"taskId":second()?}))?;
+            let url = reply["url"]
+                .as_str()
+                .context("Workspace URL not returned")?;
             if command == "url" {
-                println!("{url}");
+                if local {
+                    println!("{url}");
+                } else {
+                    let task = service.request("task.get", &json!({"taskId":second()?}))?;
+                    println!("{}", public_link(&home, &task, url));
+                }
             } else {
                 use logs::process::LoggedCommand;
                 let status = Command::new("node")
@@ -748,13 +762,78 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             } else if op == "service.drain" {
                 drain_service(&home)?
             } else {
-                start(&home)?.request(op, &input)?
+                let service = start(&home)?;
+                let mut reply = service.request(op, &input)?;
+                // Studio links from the local service only. Listings keep theirs.
+                let linked = matches!(
+                    op.as_str(),
+                    "task.bind" | "project.create" | "workspace.url"
+                );
+                if let Some(url) = reply["url"].as_str().filter(|_| linked)
+                    && url.starts_with("http://127.0.0.1:")
+                    && url.contains("/?")
+                {
+                    let url = url.to_owned();
+                    let task = if op == "workspace.url" {
+                        service.request("task.get", &json!({"taskId":input["taskId"]}))?
+                    } else {
+                        reply.clone()
+                    };
+                    reply["url"] = json!(public_link(&home, &task, &url));
+                }
+                reply
             };
             println!("{reply}");
         }
         _ => bail!("{HELP}"),
     }
     Ok(())
+}
+
+fn sharing_worker(home: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(home.join("network/profiles")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read(entry.path())
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
+            .is_some_and(|p| p["device"]["role"] == "worker" && p["device"]["share"] == true)
+    })
+}
+
+// With a paired sharing worker, task links publish the task and point at the
+// central Studio. --local or DESIGN_LOCAL_LINKS=1 keeps the one-use local link.
+fn public_link(home: &Path, task: &Value, local: &str) -> String {
+    let keep = env::var("DESIGN_LOCAL_LINKS").is_ok_and(|v| !v.is_empty() && v != "0");
+    let Some(id) = task["id"].as_str() else {
+        return local.into();
+    };
+    if keep || task["options"]["archive"].is_object() || !sharing_worker(home) {
+        return local.into();
+    }
+    let output = Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg(worker("scripts/network-links.ts"))
+        .arg(id)
+        .env("DESIGN_HOME", home)
+        .output();
+    match output {
+        Ok(out) if out.status.success() && !out.stdout.trim_ascii().is_empty() => {
+            String::from_utf8_lossy(out.stdout.trim_ascii()).into_owned()
+        }
+        Ok(out) => {
+            let reason = String::from_utf8_lossy(out.stderr.trim_ascii()).into_owned();
+            if !reason.is_empty() {
+                eprintln!("Kept the local link. {reason}");
+            }
+            local.into()
+        }
+        Err(error) => {
+            eprintln!("Kept the local link. {error}");
+            local.into()
+        }
+    }
 }
 
 fn reviewer_action(action: &str) -> bool {
