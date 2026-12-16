@@ -6,6 +6,82 @@ import { rpc } from '../scripts/network-transport.ts'
 import { version } from '../scripts/network-update.ts'
 import { future, notes, staged, updatePilot } from './network-update-fixture.ts'
 
+test('Studio renders Markdown and GitHub references in release notes without starting an update', async t => {
+  const {server,start,fleet} = updatePilot(t)
+  const url = await start(server,'server','--port','0')
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage({viewport:{width:360,height:740}})
+  page.setDefaultTimeout(10_000)
+  const repo = 'https://github.com/schlessera/agentic-design'
+  const guide = repo + '/blob/main/packaging/server.md'
+  const longUrl = 'https://example.invalid/' + 'a'.repeat(100)
+  const markdown = [
+    "## What's Changed",
+    '* **Connect** `T3` by @schlessera in ' + repo + '/pull/5',
+    '* See [the server guide](' + guide + ')',
+    '',
+    '## Highlights',
+    'Fixes #12 in ' + repo + '/commit/a1234567890. See https://github.com/other/tool/issues/45#issuecomment-99.',
+    'Keep `@scope #23` literal. [See #12](' + repo + '/pull/12)',
+    '',
+    longUrl,
+    '',
+    '<button>Untrusted action</button>',
+    '',
+    '[Untrusted link](javascript:alert(1))',
+  ].join('\n')
+  await page.route('**/api/updates.status',async route => {
+    const response = await route.fetch()
+    const status = await response.json()
+    status.release.notes = markdown
+    await route.fulfill({response,json:status})
+  })
+  // Keep the new tab offline while exercising ordinary link activation.
+  await page.context().route('https://**',route => route.fulfill({contentType:'text/html',body:'Guide'}))
+  const starts:string[] = []
+  page.on('request',req => {
+    if (req.url().endsWith('/api/updates.start')) starts.push(req.url())
+  })
+  await page.goto(url + '#pair=' + fleet.devices.invite('browser','review',true))
+  await page.getByRole('button',{name:'Update to ' + future,exact:true}).focus()
+  const panel = page.getByRole('region',{name:'Network updates'})
+  await panel.getByRole('heading',{name:'Highlights'}).waitFor()
+  assert.equal(await panel.getByRole('heading',{name:"What's Changed",exact:true}).count(),1)
+  assert.equal(await panel.getByRole('heading',{name:'What’s new'}).count(),0)
+  const item = panel.getByRole('listitem').filter({hasText:'Connect'})
+  assert.equal(await item.locator('strong').innerText(),'Connect')
+  assert.equal(await item.locator('code').innerText(),'T3')
+  const author = item.getByRole('link',{name:'@schlessera',exact:true})
+  const pr = item.getByRole('link',{name:'#5',exact:true})
+  assert.equal(await author.getAttribute('href'),'https://github.com/schlessera')
+  assert.equal(await pr.getAttribute('href'),repo + '/pull/5')
+  const ref = (name:string) => panel.getByRole('link',{name,exact:true})
+  assert.equal(await ref('#12').getAttribute('href'),repo + '/issues/12')
+  assert.equal(await ref('See #12').getAttribute('href'),repo + '/pull/12')
+  assert.equal(await ref('a123456').getAttribute('href'),repo + '/commit/a1234567890')
+  assert.equal(await ref('other/tool#45').getAttribute('href'),'https://github.com/other/tool/issues/45#issuecomment-99')
+  assert.equal(await panel.locator('code a, a a').count(),0)
+  assert.equal(await panel.getByRole('button',{name:'Untrusted action'}).count(),0)
+  assert.equal(await panel.getByRole('link',{name:'Untrusted link'}).count(),0)
+  assert.ok(await panel.getByText(longUrl,{exact:true}).evaluate(el => {
+    const text = document.createRange()
+    text.selectNodeContents(el)
+    const {left,right} = text.getBoundingClientRect()
+    return left >= 0 && right <= innerWidth
+  }))
+  assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth))
+  const link = panel.getByRole('link',{name:'the server guide',exact:true})
+  assert.equal(await link.getAttribute('href'),guide)
+  assert.equal(await link.getAttribute('target'),'_blank')
+  assert.match(await link.getAttribute('rel') ?? '',/\bnoopener\b/)
+  const [tab] = await Promise.all([page.context().waitForEvent('page'),link.click()])
+  await tab.waitForURL(guide)
+  assert.equal(await tab.evaluate(() => window.opener === null),true)
+  assert.deepEqual(starts,[])
+  assert.equal(fleet.target(),version)
+})
+
 test('one Studio click updates two workers in order, then reconnects to the restarted server',
   {timeout: 100_000}, async t => {
   const browser = await chromium.launch()
@@ -85,6 +161,10 @@ test('one Studio click updates two workers in order, then reconnects to the rest
   unlinkSync(pause)
   await Promise.all([recovered,complete])
   await page.getByRole('heading',{name:'Server up to date'}).waitFor()
+  // A local relay still serves its installed assets on a browser reload.
+  const notice = page.getByRole('status').filter({hasText:'Server v' + future})
+  assert.match(await notice.innerText(),/sync your local client and reopen Studio/)
+  assert.equal(await page.getByRole('button',{name:'Reload Studio'}).count(),0)
   assert.equal(await machines.getByText('Current',{exact:true}).count(),3)
   assert.equal(await checkout.inputValue(),p.checkout)
   assert.deepEqual(starts,[{version:future}])

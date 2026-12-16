@@ -9,7 +9,7 @@ import { BuildServer } from './network-build-server.ts'
 import { failure, record } from './network-logs.ts'
 import { Relay } from './network-relay.ts'
 import { Core, HttpError, json, limit, post, requestId, rpc } from './network-transport.ts'
-import type { Fleet } from './network-update.ts'
+import { version, type Fleet } from './network-update.ts'
 import type { serverOptions } from './network-options.ts'
 
 type Settings = ReturnType<typeof serverOptions>
@@ -165,7 +165,10 @@ async function studio(path:string, previews:string|undefined, res:ServerResponse
     res.setHeader('content-type','text/html; charset=utf-8')
     if (!previews) return res.end('<title>Agentic Design</title><h1>Agentic Design</h1><p>Use <code>design client NAME studio</code> for isolated previews on this single-host server. Direct browser access requires a separate private HTTPS wildcard for previews.</p>')
     const page = await readFile(join(root,'index.html'),'utf8')
-    return res.end(page.replace('<head>', '<head><meta name="design-server" content="1">' + (local ? '<meta name="design-client" content="1">' : '')))
+    // A client relay serves its own installed Studio, even after the central server restarts.
+    return res.end(page.replace('<head>', '<head><meta name="design-server" content="1">' +
+      '<meta name="design-studio-version" content="' + encodeURIComponent(version) + '">' +
+      (local ? '<meta name="design-client" content="1">' : '')))
   }
   const match = /^\/assets\/[a-zA-Z0-9._-]+\.(\w+)$/.exec(path)
   if (!match || !Object.hasOwn(extensions,match[1])) throw new HttpError(404,'File not found')

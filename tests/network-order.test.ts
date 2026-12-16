@@ -146,6 +146,10 @@ test('a live preview and unsent feedback keep their state when an idle Studio se
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(15_000)
+  let pairings = 0
+  page.on('request',req => {
+    if (req.url().endsWith('/api/workspace.pair')) pairings++
+  })
   const first = page.waitForResponse(r => r.url().endsWith('/api/task.get') && r.ok())
   await page.goto(url + '&task=' + task.id + '#pair=' + code)
   const initial = await (await first).json()
@@ -160,8 +164,10 @@ test('a live preview and unsent feedback keep their state when an idle Studio se
   const draft = page.getByLabel('Message to agent')
   await draft.fill('Still composing')
   const icon = page.getByRole('button',{name:'Update to ' + future,exact:true})
+  const reload = page.getByRole('button',{name:'Reload Studio',exact:true})
   await icon.focus()
   await page.getByRole('link',{name:'Full changelog'}).waitFor()
+  assert.equal(await reload.count(),0)
   await page.keyboard.press('Escape')
   await page.getByRole('link',{name:'Full changelog'}).waitFor({state:'hidden'})
   assert.equal(fleet.target(),version)
@@ -178,10 +184,23 @@ test('a live preview and unsent feedback keep their state when an idle Studio se
     })(),
   ])
   assert.equal((await response.json()).revisions[0].url,original)
+  await page.keyboard.press('Escape')
+  await page.getByRole('region',{name:'Network updates'}).waitFor({state:'hidden'})
+  await page.getByRole('status').filter({hasText:'v' + future}).waitFor()
+  await reload.waitFor()
   assert.equal(await draft.inputValue(),'Still composing')
   assert.equal(await frame.getByRole('textbox').inputValue(),'in progress')
   assert.equal((await page.request.get(original)).status(),200)
   assert.equal(existsSync(join(server.DESIGN_HOME,'network/resume.json')),false)
+
+  // Only an explicit reload should replace the document. The new tab content
+  // must reuse the pairing and open the same task without another prompt.
+  await Promise.all([page.waitForEvent('framenavigated',f => f === page.mainFrame()),reload.click()])
+  await page.getByRole('button',{name:'Server up to date',exact:true}).waitFor()
+  await frame.getByRole('button',{name:'current'}).waitFor()
+  assert.equal(new URL(page.url()).searchParams.get('task'),task.id)
+  assert.equal(pairings,1)
+  assert.equal(await reload.count(),0)
   fleet.devices.revoke(fleet.devices.list()[0].id)
   assert.equal((await page.request.get(original)).status(),403)
 })

@@ -20,6 +20,11 @@ const forgetLabel = gateway ? 'Disconnect this tab' : 'Forget this browser'
 const studio = server || (new URL(location.href).searchParams.get('studio') === '1' && parent === window)
 const manager = ref(false)
 const client = shallowRef<DesignClient>()
+const studioUpdate = ref('')
+function reloadStudio() {
+  // An idle tab can still hold unsent feedback and live preview state.
+  location.reload()
+}
 let announced = false
 const bridge = connectWorkspace(async () => {
   await refresh(!selected.value)
@@ -117,6 +122,7 @@ function disconnect(reason = '') {
   setCursor()
   reading = wakeRequested = false
   client.value = undefined
+  studioUpdate.value = ''
   manager.value = false
   task.value = undefined
   tasks.value = []
@@ -271,6 +277,13 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <div v-if="studioUpdate" role="status" class="studio-update">
+    <p v-if="gateway"><strong>Server v{{ studioUpdate }} is ready.</strong> Save unsent work, sync your local client and reopen Studio.</p>
+    <template v-else>
+      <p><strong>Studio v{{ studioUpdate }} is ready.</strong> Save unsent work before reloading.</p>
+      <button class="primary" @click="reloadStudio"><RefreshCw /> Reload Studio</button>
+    </template>
+  </div>
   <header class="app-bar" :class="{shared:task?.worker}">
     <div class="brand">
       <img class="mark" :src="iconUrl" width="34" height="34" alt="" />
@@ -301,7 +314,7 @@ onUnmounted(() => {
         <PanelRight :size="18" />
       </button>
     </template>
-    <NetworkUpdates v-if="server && client && manager" :client="client" />
+    <NetworkUpdates v-if="server && client && manager" :client="client" @studio-update="studioUpdate = $event" />
     <button v-if="server && client" class="forget" :aria-label="forgetLabel" :title="forgetLabel"
       @click="forgetBrowser(gateway); disconnect()"><LogOut /><span v-if="!task">{{ forgetLabel }}</span></button>
   </header>
@@ -335,8 +348,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.studio-update { display: flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 12px;
+  padding: 8px 12px; background: var(--pale); color: #233975; font-size: 13px }
+.studio-update button { white-space: nowrap; padding: 6px 10px }
 .forget { margin-left: auto; white-space: nowrap; color: var(--muted) }
 .connection ~ .forget, .updates + .forget { margin-left: 0 }
+@media (max-width: 640px) {
+  .app-bar { position: relative }
+}
 @media (max-width: 550px) {
   .app-bar:has(.forget) { gap: 3px; padding: 0 6px }
   .app-bar:has(.forget) .connection { display: none }
