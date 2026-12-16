@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch, watchEffect } from 'vue'
 import { createViewport, definePrimitive } from '@ui-sdk/core'
 import {
   Aperture, Camera, Check, ChevronDown, ChevronUp, CircleAlert, Expand, GitFork, Hand,
@@ -31,12 +31,12 @@ const emit = defineEmits<{
 }>()
 
 const surface = ref<HTMLDivElement>()
+const layer = ref<HTMLDivElement>()
 const foundations = ref<InstanceType<typeof Foundations>>()
 const panMode = ref(false)
 const inspecting = ref(false)
 const lineage = ref(false)
 const focused = ref('')
-const visited = ref(props.active)
 const controls = computed(() => settings(props.task,props.reference))
 const steps = computed(() => {
   const catalog = new Map<string,Story>()
@@ -47,6 +47,7 @@ const steps = computed(() => {
   return catalog
 })
 const canvasWidth = ref(0)
+const canvasHeight = ref(0)
 const grid = computed(() => layout(props.task, canvasWidth.value))
 const publicRounds = computed(() => grid.value.rounds)
 const stateColumns = computed(() => canvasWidth.value && canvasWidth.value <= 540 ? 2 : 3)
@@ -82,8 +83,16 @@ const camera = definePrimitive({
 const viewport = camera.api
 const view = shallowRef(camera.get().viewport)
 const unsubscribe = camera.subscribe(() => { view.value = camera.get().viewport })
+const zoom = computed(() => view.value.zoom)
+// Move the entire board in one transform. Panning within a row needn't
+// render the Vue subtree or rewrite each tile's styles on every wheel event.
+watchEffect(() => {
+  const { x, y } = view.value
+  if (surface.value) surface.value.style.backgroundPosition = x + 'px ' + y + 'px'
+  if (layer.value) layer.value.style.transform = 'translate(' + Math.round(x) + 'px,' + Math.round(y) + 'px)'
+})
 const rows = computed(() => Math.max(1, props.stateMode ? Math.ceil((props.task.cases?.length ?? 0) / stateColumns.value) : publicRounds.value.length))
-const center = computed(() => ((surface.value?.clientHeight ?? 0) / 2 - view.value.y) / view.value.zoom)
+const center = computed(() => (canvasHeight.value / 2 - view.value.y) / view.value.zoom)
 const activeRow = computed(() => {
   const boundary = center.value + (grid.value.stride - controls.value.height) / 2
   const row = grid.value.starts.findLastIndex(top => top <= boundary)
@@ -107,17 +116,54 @@ const row = computed(() => {
   }
   return nearest
 })
-const displayed = computed(() => tiles.value.map(tile => {
-  const { x, y, zoom } = view.value
-  const live = visited.value && (tile.baseline || tile.key === focused.value || tile.key === props.capturing ||
-    tile.key === (props.stateMode ? props.caseId : props.reference) ||
-    (props.stateMode ? Math.abs(tile.row - row.value) <= 1 : tiles.value.length <= 18 || tile.row === row.value))
-  return {
-    tile, live, builder: builtOn(props.task, tile.revision),
-    x: Math.round(x + tile.left * zoom), y: Math.round(y + tile.top * zoom),
-    w: tile.width * zoom, h: tile.height * zoom,
+// A fitted or zoomed-out board can show several rounds at once. Moving the
+// camera within those rows shouldn't touch any of the preview connections.
+const visibleRows = computed<{first:number, last:number}>(previous => {
+  const { y, zoom } = view.value
+  let first = row.value, last = first
+  for (const tile of tiles.value) {
+    if (y + tile.top * zoom >= canvasHeight.value || y + (tile.top + tile.height) * zoom <= 0) continue
+    first = Math.min(first, tile.row)
+    last = Math.max(last, tile.row)
   }
-}))
+  return previous?.first === first && previous.last === last ? previous : {first,last}
+})
+
+const frameBudget = 18
+const liveTiles = computed<Map<string,Tile>>(previous => {
+  const live = new Map<string,Tile>()
+  if (!canvasHeight.value) return live
+  const available = new Map(tiles.value.filter(t => t.url).map(t => [t.key,t]))
+  if (!props.stateMode && available.size <= frameBudget) return available
+
+  const {first,last} = visibleRows.value
+  const selected = props.stateMode ? props.caseId : props.reference
+  const nearby:Tile[] = []
+  for (const tile of available.values()) {
+    if (tile.baseline || tile.key === focused.value || tile.key === props.capturing || tile.key === selected ||
+        tile.row === row.value) live.set(tile.key,tile)
+    else if (tile.row >= first - 1 && tile.row <= last + 1) nearby.push(tile)
+  }
+  // Fill visible rows before preloading either edge. Spend the remaining
+  // slots on recently viewed documents so a short scroll back is instant.
+  const outside = (tile:Tile) => Number(tile.row < first || tile.row > last)
+  nearby.sort((a,b) => outside(a) - outside(b) || Math.abs(a.row - row.value) - Math.abs(b.row - row.value))
+  for (const tile of nearby) {
+    if (live.size >= frameBudget) break
+    live.set(tile.key,tile)
+  }
+  if (previous) for (const [key,old] of previous) {
+    if (live.size >= frameBudget) break
+    const tile = available.get(key)
+    if (tile && mountId(tile) === mountId(old)) live.set(key,tile)
+  }
+  return live
+})
+const displayed = computed(() => tiles.value.map(tile => ({
+  tile, live: liveTiles.value.has(tile.key), builder: builtOn(props.task, tile.revision),
+  x: Math.round(tile.left * zoom.value), y: Math.round(tile.top * zoom.value),
+  w: tile.width * zoom.value, h: tile.height * zoom.value,
+})))
 const paths = computed(() => {
   if (!lineage.value || props.stateMode) return []
   const positions = new Map(displayed.value.map(item => [item.tile.key, item]))
@@ -191,7 +237,8 @@ function handleKey(event: KeyboardEvent) {
 // A preview is identified by its mount, not its label. Stop routing as soon
 // as its URL changes, even before the replacement document finishes loading.
 const bridges = new Map<string, ReturnType<typeof connectPreview>>()
-const mountId = (tile: Tile) => tile.url + '\n' + JSON.stringify(tile.state?.steps ?? [])
+// Two state cases can run the exact same story and steps in different themes.
+const mountId = (tile: Tile) => tile.key + '\n' + tile.url + '\n' + JSON.stringify(tile.state?.steps ?? [])
 // A frame starts in the theme current when it mounts. Later theme changes go
 // through the bridge, so they never reload a mounted frame.
 const sources = new Map<string, { src: string, theme?: Theme }>()
@@ -199,7 +246,10 @@ function frameSrc(tile: Tile) {
   const mount = mountId(tile)
   let source = sources.get(mount)
   if (!source) {
-    source = { src: themedUrl(tile.url!, tile.theme), theme: tile.theme }
+    // An inspector selection owns its recorded theme. Other URLs can contain
+    // build defaults that the comparison or an individual case overrides.
+    const src = themedUrl(tile.url!, tile.theme, undefined, selection.value ? 'preserve' : 'override')
+    source = { src, theme: tile.theme }
     sources.set(mount, source)
   }
   return source.src
@@ -318,7 +368,10 @@ function attach(event: Event, tile: Tile) {
   detach(key)
   const mount = mountId(tile)
   loaded.value.set(key, mount)
-  const live = () => tiles.value.find(item => item.key === key && mountId(item) === mount && frameSrc(item) === frame.src)
+  const live = () => {
+    const item = liveTiles.value.get(key)
+    return item && mountId(item) === mount && frameSrc(item) === frame.src ? item : undefined
+  }
   const warn = (reason: string) => warnings.value.set(key, reason)
   const bridge = connectPreview(frame, {
     ready() {
@@ -389,21 +442,18 @@ function attach(event: Event, tile: Tile) {
   })
   bridges.set(key, bridge)
 }
-watch(displayed, list => {
-  const mounted = new Map(list.filter(t => t.live && t.tile.url).map(t => [t.tile.key, t.tile]))
+watch(liveTiles, (frames, previous) => {
   for (const [key, src] of loaded.value) {
-    const tile = mounted.get(key)
+    const tile = frames.get(key)
     if (!tile || mountId(tile) !== src) detach(key)
   }
-  const current = new Set([...mounted.values()].map(mountId))
+  const current = new Set([...frames.values()].map(mountId))
   for (const mount of sources.keys()) if (!current.has(mount)) sources.delete(mount)
-  for (const tile of mounted.values()) {
-    const previous = appliedThemes.get(tile.key)
-    if (tile.theme !== previous && tile.theme) bridges.get(tile.key)?.theme(tile.theme)
-    appliedThemes.set(tile.key, tile.theme)
+  for (const tile of frames.values()) {
+    if (tile.theme && tile.theme !== previous.get(tile.key)?.theme && ready.value.has(tile.key))
+      bridges.get(tile.key)?.theme(tile.theme)
   }
 })
-const appliedThemes = new Map<string, Theme | undefined>()
 watch(() => controls.value.sync, sync => {
   if (props.stateMode) return
   warnings.value.clear()
@@ -416,7 +466,6 @@ watch(() => controls.value.sync, sync => {
 })
 watch(() => props.active, active => {
   if (!active) inspect(false)
-  else visited.value = true
 })
 
 let unbind: (() => void) | undefined
@@ -424,8 +473,9 @@ const cameraKey = 'design.camera.' + props.task.id + (props.stateMode ? '.states
 let initialized = false
 let lastSize = ''
 function resizeBoard() {
-  if (!props.active || !surface.value?.clientWidth || !tiles.value.length) return
+  if (!props.active || !surface.value?.clientWidth || !surface.value.clientHeight || !tiles.value.length) return
   canvasWidth.value = surface.value.clientWidth
+  canvasHeight.value = surface.value.clientHeight
   const size = [surface.value.clientWidth, surface.value.clientHeight].join('x')
   if (!initialized) {
     initialized = true
@@ -522,8 +572,9 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
     </div>
     <div ref="surface" class="surface dots" tabindex="0" aria-label="Pan with arrows. Press plus or minus to zoom."
       :class="{ 'hand-mode': panMode }"
-      :style="{ backgroundPosition: view.x + 'px ' + view.y + 'px', backgroundSize: Math.max(12, 20 * view.zoom) + 'px ' + Math.max(12, 20 * view.zoom) + 'px' }"
+      :style="{ backgroundSize: Math.max(12, 20 * zoom) + 'px ' + Math.max(12, 20 * zoom) + 'px' }"
       @wheel="viewport.wheel" @keydown="handleKey" @pointerdown="startPan">
+      <div ref="layer" class="tile-layer">
       <svg v-if="paths.length" class="lineage" aria-hidden="true">
         <path v-for="(d,i) in paths" :key="i" :d="d" />
       </svg>
@@ -556,7 +607,8 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
         </header>
         <div class="window">
           <iframe v-if="tile.url && live" v-timing="tile.revision?.id" :key="mountId(tile)" :src="frameSrc(tile)" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
-            :width="tile.width" :height="tile.height" :style="{transform: 'scale(' + view.zoom + ')'}"
+            :width="tile.width" :height="tile.height" :style="{transform: 'scale(' + zoom + ')',
+              colorScheme: tile.theme === 'system' ? 'light dark' : tile.theme, backgroundColor: tile.theme ? 'Canvas' : undefined}"
             :title="(tile.baseline && !tile.original ? 'Current' : tile.label) + ' preview'" sandbox="allow-scripts allow-same-origin"
             :inert="(inspecting && !ready.has(tile.key)) || panMode" @focus="focused = tile.key" @blur="focused = ''"
             referrerpolicy="no-referrer" @load="attach($event, tile)" />
@@ -596,6 +648,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
           <span v-if="builder" :title="builder">Built on {{ builder }}</span>
         </footer>
       </article>
+      </div>
     </div>
     <div class="toolbar" role="group" aria-label="Canvas navigation">
       <button class="icon" :aria-pressed="!panMode && !inspecting" aria-label="Interact with previews" title="Interact" @click="inspect(false); panMode = false">
@@ -607,9 +660,9 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
       <button v-if="!task.options?.archive" class="icon" :aria-pressed="inspecting" aria-label="Reference a region" title="Select a region without activating controls"
         @click="inspect(!inspecting)"><ScanSearch /></button>
       <span class="separator" />
-      <button class="icon" aria-label="Zoom out" :disabled="view.zoom <= 0.03" @click="viewport.zoomBy(0.8)"><Minus /></button>
-      <button class="zoom" title="Reset zoom" @click="viewport.zoomTo(1)">{{ Math.round(100 * view.zoom) }}%</button>
-      <button class="icon" aria-label="Zoom in" :disabled="view.zoom >= 2.5" @click="viewport.zoomBy(1.25)"><Plus /></button>
+      <button class="icon" aria-label="Zoom out" :disabled="zoom <= 0.03" @click="viewport.zoomBy(0.8)"><Minus /></button>
+      <button class="zoom" title="Reset zoom" @click="viewport.zoomTo(1)">{{ Math.round(100 * zoom) }}%</button>
+      <button class="icon" aria-label="Zoom in" :disabled="zoom >= 2.5" @click="viewport.zoomBy(1.25)"><Plus /></button>
       <button class="icon" aria-label="Fit comparison" title="Fit comparison" @click="fitRow()"><Scan /></button>
       <template v-if="rows > 1">
         <span class="separator" />
