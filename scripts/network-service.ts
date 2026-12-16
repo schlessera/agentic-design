@@ -46,9 +46,10 @@ function unit(role:Role, args:string[]) {
   const budget = env.DESIGN_LOG_BYTES
   if (budget !== undefined && !/^\d{1,15}$/.test(budget))
     throw new Error('Use an unsigned byte count for DESIGN_LOG_BYTES')
-  const docker = role === 'server' && env.DOCKER_HOST
+  // A worker can run its own Docker previews as well as offload builds.
+  const docker = role === 'server' || env.DOCKER_HOST?.startsWith('unix:') ? env.DOCKER_HOST : undefined
   if (docker && !/^unix:\/\/\/[^/?#\p{Cc}][^?#\p{Cc}]*$/u.test(docker))
-    throw new Error('Use a local Unix socket for DOCKER_HOST when installing the server')
+    throw new Error('Use a local Unix socket for DOCKER_HOST when installing the ' + role)
   const paths = new Set([dirname(process.execPath), ...(env.PATH ?? '').split(':').filter(isAbsolute)])
   return managed(role, [
     '[Unit]',

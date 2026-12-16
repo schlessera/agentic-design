@@ -87,7 +87,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // Docker diagnostics or project logs into the network response.
     let mut cmd =
         container::preview(&folder, attempt, &request.story, &options, true).map_err(|_| {
-            anyhow::anyhow!("Check server Docker and the agentic-design-preview:2 image")
+            anyhow::anyhow!("Check server Docker and the preview image for this release")
         })?;
     ensure!(!lease.is_finished(), "Server preview canceled");
     // The gateway can distinguish a failed preflight from a runner that

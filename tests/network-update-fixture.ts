@@ -24,6 +24,8 @@ export function staged(home:string) {
     name,type:'module',version:future,optionalDependencies:{[native]:future},
   }))
   cpSync('scripts',join(root,'scripts'),{recursive:true})
+  cpSync('packaging/container',join(root,'packaging/container'),{recursive:true})
+  cpSync('adapters',join(root,'adapters'),{recursive:true})
   writeFileSync(join(root,'scripts/network.js'),"import './network.ts'")
   symlinkSync(resolve('web'),join(root,'web'))
   symlinkSync(resolve('node_modules'),join(root,'node_modules'))
