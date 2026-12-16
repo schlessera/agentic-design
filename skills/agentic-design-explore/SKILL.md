@@ -5,7 +5,7 @@ description: Generate and compare distinct UI directions for an Agentic Design t
 
 # Explore alternatives
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.6.0`. MCP exposes `round.reserve` as `design_round_reserve` and other operations by the same naming rule. Replace example IDs with actual values. Add the current host `claimId` to reserve, build and review calls for a bound task. Omit it for CLI tasks.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.7.0`. MCP exposes `round.reserve` as `design_round_reserve` and other operations by the same naming rule. Replace example IDs with actual values. Add the current host `claimId` to reserve, build and review calls for a bound task. Omit it for CLI tasks.
 
 ## Reserve once
 
@@ -32,10 +32,10 @@ design call preview.build '{"taskId":"TASK_ID","revisionId":"REVISION_ID"}'
 Open `imagePath` and `screenImagePath` or the returned MCP images. Check label fit, hierarchy, focus and reachability in the real context. Check interactions separately. Use the observed IDs and replace the example title, intent and findings. Omit the screen fields if there is no screen evidence and report the gap.
 
 ```sh
-design call review.record '{"taskId":"TASK_ID","revisionId":"REVISION_ID","observationId":"IMAGE_ID","screenObservationId":"SCREEN_ID","title":"Inline choices","intent":"Reduce switching effort","note":"The selected model is visible","screenNote":"The picker fits beside the composer"}'
+design call review.record '{"taskId":"TASK_ID","revisionId":"REVISION_ID","observationId":"IMAGE_ID","screenObservationId":"SCREEN_ID","screenPassed":true,"title":"Inline choices","intent":"Reduce switching effort","note":"The selected model is visible","screenNote":"The picker fits beside the composer"}'
 design call comparison.read '{"taskId":"TASK_ID"}'
 ```
 
-For a defective hidden alternative, submit `passed:false` with the observed defect. Repeat the **same** reservation and use its returned directory for correction. On resume skip ready slots, inspect pending images and retry interrupted work in the current draft. A new event creates a different round.
+For a defective hidden alternative, submit `passed:false` with the observed defect. Edit the new `correction.dir` and pass `correction.editorId` to the next build. Repeat the same reservation to recover it if needed. On resume skip ready slots, inspect pending images and retry interrupted work in the current draft. A new event creates a different round.
 
-Compare reviewed labels and recommend one with a reason. Keep the choice open when the reviewer holds it. To share the interactive comparison privately use `design compare TASK_ID`.
+Compare reviewed labels and recommend one with a reason. When the reviewer holds the choice, leave it open or use `design_request_lock` to request their confirmation of an exact revision. To share the interactive comparison privately use `design compare TASK_ID`.
