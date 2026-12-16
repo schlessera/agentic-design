@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { ChevronDown, FolderGit2, LoaderCircle, LogOut, PanelRight, RefreshCw, Terminal } from '@lucide/vue'
 import iconUrl from '../assets/icon.svg'
-import { DesignClient, DesignRequestError, type Task } from '../sdk/client'
+import { DesignClient, DesignRequestError, type ProjectRow, type Task } from '../sdk/client'
 import { hostNames, message, project, title } from './labels'
 import Workspace from './Workspace.vue'
 import Launch from './Launch.vue'
@@ -22,7 +22,7 @@ const manager = ref(false)
 const client = shallowRef<DesignClient>()
 let announced = false
 const bridge = connectWorkspace(async () => {
-  await refresh(true)
+  await refresh(!selected.value)
   if (task.value && !error.value) bridge?.send('agentic-design/task')
 })
 async function initialize(code: string | null = null) {
@@ -56,9 +56,10 @@ async function initialize(code: string | null = null) {
     bridge?.send('agentic-design/error')
     return
   }
-  if (ticket === sequence) await refresh(true)
+  // Direct task links do not need a full index of every project to open.
+  if (ticket === sequence) await refresh(!selected.value)
 }
-const tasks = shallowRef<Task[]>([])
+const tasks = shallowRef<ProjectRow[]>([])
 const listed = ref(false)
 const selected = ref(new URL(location.href).searchParams.get('task') ?? '')
 const task = shallowRef<Task>()
@@ -66,14 +67,55 @@ const ready = ref(false)
 const error = ref('')
 const panelOpen = ref(!matchMedia('(max-width: 860px)').matches)
 const story = computed(() => title(task.value?.story ?? ''))
-const taskLabel = (t: Task) => t.worker ? t.worker.name + ' · ' + project(t) : project(t)
+const taskLabel = (t: ProjectRow) => t.worker ? t.worker.name + ' · ' + project(t) : project(t)
 
 let timer: ReturnType<typeof setTimeout>
 let sequence = 0
+let cursor = '', lastFull = 0, lastRead = 0, idle = 0, reading = false, wakeRequested = false
+let changes: BroadcastChannel | undefined
+
+// Invalidate only sibling tabs displaying this exact snapshot. No task or
+// pairing data travels through the channel. The service rechecks authority.
+function setCursor(next = '') {
+  if (next === cursor) return
+  if (next) changes?.postMessage('changed')
+  changes?.close()
+  changes = undefined
+  cursor = next
+  if (cursor && typeof BroadcastChannel !== 'undefined') {
+    changes = new BroadcastChannel('agentic-design/changes/' + cursor)
+    changes.onmessage = event => { if (event.data === 'changed') wake() }
+  }
+}
+
+function wake() {
+  if (!ready.value || !client.value || document.hidden) return
+  idle = 0
+  if (reading) { wakeRequested = true; return }
+  clearTimeout(timer)
+  timer = setTimeout(() => refresh(false, true), 50)
+}
+
+function interacted() {
+  if (Date.now() - lastRead > 1500 && !reading) wake()
+}
+
+function delay() {
+  const current = task.value
+  // Local workspace sessions hold a 30 s restart lease. Server updates use
+  // separate interaction signals and workers maintain their own leases.
+  if (document.hidden) return server ? 60_000 : 15_000
+  if (error.value || current?.worker?.online === false) return 4000
+  if (current?.refresh?.status === 'building' || current?.revisions.some(r=>r.status === 'building') ||
+      (current?.connected || current?.autoDelivery) && current.events.some(e=>e.status !== 'acted')) return 1200
+  return Math.min(8000,1200 * 2 ** Math.min(idle,3))
+}
 
 function disconnect(reason = '') {
   ++sequence
   clearTimeout(timer)
+  setCursor()
+  reading = wakeRequested = false
   client.value = undefined
   manager.value = false
   task.value = undefined
@@ -96,20 +138,38 @@ function pairingLink() {
 }
 
 // A response from a previous task or an older poll must never replace a newer snapshot.
-async function refresh(list = false) {
+async function refresh(list = false, polling = false) {
   if (!client.value) return
   clearTimeout(timer)
+  reading = true
+  wakeRequested = false
+  if (!polling) idle = 0
   const ticket = ++sequence
   try {
     if (list || !selected.value) {
-      const available = await client.value.tasks()
+      const available = await client.value.projects()
       if (ticket !== sequence) return
       tasks.value = available
       listed.value = true
       if (!manager.value && !selected.value && available.length === 1) selected.value = available[0].id
     }
-    const next = selected.value ? await client.value.get(selected.value) : undefined
+    // Rebuild the full view periodically for time budgets, filesystem checks
+    // and preview grants that may expire without a durable task mutation.
+    const ifCursor = polling && Date.now() - lastFull < 60_000 ? cursor : ''
+    type Read = (Task & {cursor?:string}) | {unchanged:true; cursor:string}
+    const next = selected.value
+      ? await client.value.call<Read>('task.get',{taskId:selected.value,ifCursor}) : undefined
     if (ticket !== sequence) return
+    lastRead = Date.now()
+    if (next && 'unchanged' in next) {
+      if (!ifCursor || next.cursor !== ifCursor || !task.value) throw new Error('Task changed. Refreshing…')
+      idle++
+      return
+    }
+    const previousCursor = cursor
+    setCursor(next?.worker?.online === false ? '' : next?.cursor)
+    lastFull = lastRead
+    idle = polling && (!next || cursor === previousCursor) ? idle + 1 : 0
     // The relay can briefly return an offline snapshot without preview URLs
     // during an upgrade. Keep existing frames mounted but hidden and inert.
     // Keep new receipts that reached the server just before disconnection.
@@ -127,6 +187,7 @@ async function refresh(list = false) {
     document.title = next ? `${taskLabel(next)} · Agentic Design` : 'Agentic Design'
   } catch (reason) {
     if (ticket === sequence) {
+      setCursor()
       if (!error.value) bridge?.send('agentic-design/error')
       error.value = message(reason)
       const previous = task.value
@@ -143,8 +204,9 @@ async function refresh(list = false) {
     }
   } finally {
     if (ticket === sequence) {
+      reading = false
       ready.value = true
-      timer = setTimeout(() => refresh(), error.value || document.hidden ? 4000 : 1200)
+      timer = setTimeout(() => refresh(false,true), wakeRequested ? 50 : delay())
     }
   }
 }
@@ -161,17 +223,29 @@ function open(id: string, link?:string){
   }
   const url = new URL(location.href)
   url.searchParams.delete('focus')
+  url.searchParams.delete('confirmLock')
   url.searchParams.delete('round')
   if (id) url.searchParams.set('task', id)
   else url.searchParams.delete('task')
   history.replaceState(null, '', url)
   selected.value = id
+  setCursor()
+  if (id && !tasks.value.some(item=>item.id === id)) {
+    tasks.value = []
+    listed.value = false
+  }
   task.value = undefined
   ready.value = false
-  refresh(true)
+  refresh(!id)
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange',wake)
+  document.addEventListener('pointerdown',interacted,true)
+  document.addEventListener('keydown',interacted,true)
+  window.addEventListener('focus',wake)
+  window.addEventListener('online',wake)
+  window.addEventListener('pageshow',wake)
   if (server) {
     if (!gateway) window.addEventListener('storage', sessionChanged)
     window.addEventListener('hashchange', pairingLink)
@@ -184,6 +258,13 @@ onUnmounted(() => {
   ++sequence
   clearTimeout(timer)
   bridge?.dispose()
+  changes?.close()
+  document.removeEventListener('visibilitychange',wake)
+  document.removeEventListener('pointerdown',interacted,true)
+  document.removeEventListener('keydown',interacted,true)
+  window.removeEventListener('focus',wake)
+  window.removeEventListener('online',wake)
+  window.removeEventListener('pageshow',wake)
   window.removeEventListener('storage', sessionChanged)
   window.removeEventListener('hashchange', pairingLink)
 })
@@ -196,22 +277,23 @@ onUnmounted(() => {
       <span>Agentic Design</span>
     </div>
     <button v-if="manager && selected" @click="open('')">Projects</button>
-    <label v-if="task || (!manager && tasks.length)" class="picker task-picker">
+    <label v-if="task || (!manager && tasks.length)" class="picker task-picker" @pointerenter="manager && !listed && refresh(true,true)">
       <FolderGit2 :size="16" />
       <span :title="task && taskLabel(task)">{{ task ? taskLabel(task) : 'Choose task' }}</span>
-      <ChevronDown v-if="tasks.length > 1 || !task" :size="14" />
-      <select v-if="tasks.length > 1 || !task" aria-label="Coding task" :value="selected" @focus="refresh(true)" @change="switchTask">
+      <ChevronDown v-if="manager && !listed || tasks.length > 1 || !task" :size="14" />
+      <select v-if="manager && !listed || tasks.length > 1 || !task" aria-label="Coding task" :value="selected" @focus="!reading && refresh(true,true)" @change="switchTask">
         <option value="" disabled>Choose task</option>
+        <option v-if="task && !listed" :value="task.id">{{ taskLabel(task) }}</option>
         <option v-for="item in tasks" :key="item.id" :value="item.id">
-          {{ taskLabel(item) }} · {{ hostNames[item.host] }} · {{ item.id }}
+          {{ taskLabel(item) }} · {{ item.autoDelivery ? 'T3 inbox' : hostNames[item.host] }} · {{ item.id }}
         </option>
       </select>
     </label>
     <template v-if="task && client">
       <div class="story" :title="task.story">{{ story[0] }} <span v-if="story[1]">/</span> {{ story[1] }}</div>
       <span class="connection" :title="task.sessionId">
-        <i :class="{ online: task.connected && !error }"></i>
-        {{ hostNames[task.host] }}
+        <i :class="{ online: (task.connected || task.autoDelivery) && task.worker?.online !== false && !error }"></i>
+        {{ task.autoDelivery ? 'T3 inbox' : hostNames[task.host] }}
       </span>
       <AgentMenu v-if="!task.options?.archive" :key="task.id" :server="server" :client="client" :task="task" @refresh="refresh()" />
       <button class="icon" aria-label="Toggle conversation" title="Toggle conversation"

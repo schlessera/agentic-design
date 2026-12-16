@@ -1,5 +1,5 @@
 # From the Agentic Design root:
-# docker build -f packaging/container/Dockerfile -t agentic-design-preview:1 .
+# docker build -f packaging/container/Dockerfile -t agentic-design-preview:2 .
 FROM node:24-bookworm-slim
 
 RUN apt-get update \

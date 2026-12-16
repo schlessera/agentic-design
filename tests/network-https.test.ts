@@ -39,7 +39,7 @@ test('Direct HTTPS Studio renders a separate wildcard preview through a private 
   {timeout:60_000}, async t => {
   const p = pilot()
   const registry = offlineRegistry(p.state)
-  const cli = (...args:string[]) => execFileSync(p.env.DESIGN_BIN,['server',...args],{env:p.env,encoding:'utf8',timeout:15_000}).trim()
+  const cli = (...args:string[]) => execFileSync(p.env.DESIGN_BIN,['server',...args],{env:p.env,encoding:'utf8',timeout:15_000,stdio:'pipe'}).trim()
   const cleanup: (() => Promise<void>)[] = []
   t.after(async () => {
     try { for (const stop of cleanup.reverse()) await stop() }
@@ -129,7 +129,9 @@ test('Direct HTTPS Studio renders a separate wildcard preview through a private 
   assert.ok(assets.every(r => !r.authorized))
 
   const [device] = JSON.parse(cli('devices'))
-  const revoked = page.waitForResponse(r => r.url() === origin + '/api/task.get' && r.status() === 401)
+  // Either polling path can be first to detect revocation. Focusing a
+  // preview renews the interaction lease and can run before the next task read.
+  const revoked = page.waitForResponse(r => r.url().startsWith(origin + '/api/') && r.status() === 401)
   cli('revoke',device.id)
   await revoked
   await page.getByLabel('Pairing code').waitFor()
@@ -137,6 +139,10 @@ test('Direct HTTPS Studio renders a separate wildcard preview through a private 
 
   await stop()
   await start(false)
+  const single = await p.call('workspace.url',{taskId:task.id})
+  assert.equal(single.link.status,'client-only')
+  assert.match(single.link.message,/design client NAME studio/)
+  assert.throws(()=>cli('invite','browser','HTTPS Studio','--origin',origin),/requires a client invitation/)
   const instructions = await page.goto(origin)
   assert.match(instructions!.headers()['content-security-policy'],/frame-src 'none'/)
   await page.getByText('design client NAME studio',{exact:true}).waitFor()

@@ -49,7 +49,8 @@ test('turn diagnostics join Studio, API and SSH calls and survive shutdown witho
   const client = new DesignClient(new URL(url).origin,session)
   await assert.rejects(client.call('logs.query',{taskId}))
   await assert.rejects(client.call('studio.activity',{taskId:'a'.repeat(32),entries:[{action:'edit'}]}))
-  await client.call('studio.activity',{taskId,entries:[{action:'private-action-canary'},{action:'review',text}]})
+  await client.call('studio.activity',{taskId,entries:[{action:'private-action-canary'},{action:'review',text},
+    {action:'preview.mismatch',reason:'ambiguous'},{action:'preview.mismatch',reason:'private-action-canary'}]})
   const finalBatches = ['exception','rejection'].map(action => page.waitForResponse(response =>
     response.url().endsWith('/api/studio.activity') &&
     response.request().postDataJSON().entries.some((entry:any)=>entry.action === action)))
@@ -63,6 +64,8 @@ test('turn diagnostics join Studio, API and SSH calls and survive shutdown witho
   for (const response of await Promise.all(finalBatches)) assert.ok(response.ok())
   await page.close()
   p.stop()
+  assert.deepEqual(logs('--event','studio.action').events.filter((row:any)=>row.action==='preview.mismatch')
+    .map((row:any)=>row.reason).filter(Boolean),['ambiguous'])
   const polls = logs('--summary','--op','task.get','--event','api.request').summary[0]
   assert.ok(polls.timed > 0 && polls.errors === 0)
   for (const stage of ['queueMs','handlerMs','encodeMs']) {

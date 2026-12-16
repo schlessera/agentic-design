@@ -63,7 +63,7 @@ export function marker(task: Task) {
   return `[agentic-design:${task.marker}]`;
 }
 
-export function deliveryKey(task: Task, event: Notice) {
+export function deliveryKey(task: Task, event: Pick<Notice, "taskId" | "id" | "claimId">) {
   const digest = createHash("sha256")
     .update(JSON.stringify([event.taskId ?? task.id, task.marker, event.id, event.claimId]))
     .digest("hex");
@@ -107,14 +107,15 @@ export function message(task: Task, event: Notice) {
       "Work through every item in slots, using its id as revisionId. Respect the requested count and explore distinct directions. Keep state refinements on the existing design. If ready, skip it. Only building requires waiting. If pending, skip editing and review the render.",
       "For draft, failed or interrupted builds, edit only that slot's dir. Combine the requested parts using the exact references. At convergence update the app, relevant stories and tests together.",
       "Trace the real caller before changing component inputs. Reuse the values it supplies and check that the requested behavior works without story-only props.",
-      `Run ${cli} call preview.build with one JSON argument containing taskId, revisionId, claimId and requireScreen=true for changes that affect the surrounding screen. A pending result needs YOUR review. Polling will not advance it.`,
-      "Inspect imagePath and screenImagePath when available. Run review.record with taskId, revisionId, claimId, observationId, note, title, intent and, after checking Screen, screenObservationId and screenNote. Describe specific visible details and any gaps. Record reference.use for materials that influenced the design.",
-      "If a hidden alternative has a visual defect, use review.record with passed=false and a note. Repeat the same round.reserve, edit the returned directory for that slot, rebuild and inspect the new images before accepting it.",
+      `Run ${cli} call preview.build with one JSON argument containing taskId, revisionId, editorId, claimId and requireScreen=true for changes that affect the surrounding screen. A pending result needs YOUR review. Polling will not advance it.`,
+      "Inspect imagePath and screenImagePath when available. Run review.record with taskId, revisionId, claimId, observationId, note, title and intent. Include screenObservationId, screenNote and screenPassed=true only after inspecting a successful distinct or simulated screen. Describe specific visible details and any gaps. Record reference.use for materials that influenced the design.",
+      "If a hidden alternative has a visual defect, use review.record with passed=false and a note. Edit the returned correction.dir and use correction.editorId for the next preview.build. Reinspect the new images before accepting it.",
       "When explicitly delegated, choose a reviewed direction with direction.lock and verify it. If a reviewer holds the choice, leave alternatives open.",
     ] : [
       `${cli} call task.get ${quote(JSON.stringify({ taskId }))}`,
       "Check the requested revision. Use evidence.read on each missing view's observation, inspect the image and run review.record with that observationId, view, claimId and note. Do not select a replacement for a stale request.",
-      "For a locked direction inspect the inventory and add any missing states via state.inventory. Use state.capture then state.review with taskId, claimId, revisionId, caseId, observationId, passed and note for each required case. Report failed and missing cases. Check integration in the actual screen and label simulations.",
+      "For a locked direction inspect the inventory and add missing states via state.inventory. Use state.capture then state.review for a single case. For multiple cases, use state.captureBatch with taskId, revisionId and up to 32 caseIds. Inspect each unique image, using evidence.read for omitted evidence.",
+      "Record state.reviewBatch with taskId, revisionId, claimId and reviews containing each caseId, fresh observationId, note and explicit boolean passed. Unchanged images still need a verdict for each case. Report failed and missing cases. Check integration in the actual screen and label simulations.",
       "For changes to an existing app, verify the real caller using its source and a screen or integration test. If the change only works with story-only props, mark the affected case failed even when the story tests pass.",
       "When verification is complete, use patch.prepare and patch.verify with project commands. Check the design diff and the full feature. Stop at the patch for review-only tasks. Only use your own delivery tools for explicitly authorized actions in the original coding task. Inspect the destination before retrying. Never claim an unreviewed patch has passed.",
     ]),

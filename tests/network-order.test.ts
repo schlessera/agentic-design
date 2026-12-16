@@ -146,7 +146,10 @@ test('a live preview and unsent feedback keep their state when an idle Studio se
   t.after(() => browser.close())
   const page = await browser.newPage()
   page.setDefaultTimeout(15_000)
+  const first = page.waitForResponse(r => r.url().endsWith('/api/task.get') && r.ok())
   await page.goto(url + '&task=' + task.id + '#pair=' + code)
+  const initial = await (await first).json()
+  assert.equal(initial.revisions[0].id,current.id)
   const frame = page.frameLocator('iframe[data-revision-id="' + current.id + '"]')
   const original = await frame.getByRole('button',{name:'current'}).evaluate(el => {
     const field = document.createElement('input')
@@ -162,11 +165,18 @@ test('a live preview and unsent feedback keep their state when an idle Studio se
   await page.keyboard.press('Escape')
   await page.getByRole('link',{name:'Full changelog'}).waitFor({state:'hidden'})
   assert.equal(fleet.target(),version)
-  await page.keyboard.press('Enter')
-  await wait(()=>fleet.versions().server.reason === 'Studio is in use')
-  await wait(()=>fleet.versions().server.version===future)
-  await page.getByRole('heading',{name:'Server up to date'}).waitFor()
-  const response = await page.waitForResponse(r => r.url().endsWith('/api/task.get') && r.ok())
+  // The new gateway can send its full snapshot before the update badge
+  // refreshes. Later polls correctly return only an unchanged receipt.
+  const [response] = await Promise.all([
+    page.waitForResponse(async r => r.url().endsWith('/api/task.get') && r.ok() &&
+      (await r.json()).cursor.split('.')[0] !== initial.cursor.split('.')[0], {timeout:55_000}),
+    (async () => {
+      await page.keyboard.press('Enter')
+      await wait(()=>fleet.versions().server.reason === 'Studio is in use')
+      await wait(()=>fleet.versions().server.version===future)
+      await page.getByRole('heading',{name:'Server up to date'}).waitFor()
+    })(),
+  ])
   assert.equal((await response.json()).revisions[0].url,original)
   assert.equal(await draft.inputValue(),'Still composing')
   assert.equal(await frame.getByRole('textbox').inputValue(),'in progress')

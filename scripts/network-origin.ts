@@ -4,7 +4,7 @@ import { agentCall, agentTools, localTools } from './network-agent.ts'
 import { requestId, type Core } from './network-transport.ts'
 
 export type LocalShare = {id:string, taskId:string, allowApply:boolean}
-export type Work = {kind:'studio'|'agent', op:string, input:Record<string,unknown>, traceId?:string}
+export type Work = {kind:'studio'|'agent', op:string, input:Record<string,unknown>, traceId?:string, ifCursor?:string}
   | {kind:'asset', key:string, path:string}
 
 const id = z.string().min(1)
@@ -52,7 +52,7 @@ const preview = /^http:\/\/([a-f0-9]{32})\.localhost:(\d+)(\/(?!\/)[^\\\r\n]*)$/
 const maxAsset = 32 * 1024 * 1024
 const localFields = new Set([
   'marker','listenerKey','handoff','claimId','token','imagePath','screenImagePath','workingCopy',
-  'sourceDir','patchPath','diffPath','checkLogs','piActivity','attempt','preview','screenPreview','integration','reconciliation',
+  'originCheckout','editorId','dir','sourceDir','patchPath','diffPath','checkLogs','piActivity','attempt','preview','screenPreview','integration','reconciliation',
   'url','screenUrl','previewUrl','downloadUrl',
 ])
 
@@ -110,7 +110,14 @@ export class Origin {
           schema === writes && share.allowApply !== true ||
           op === 'artifact.export' && !['png','pdf','html'].some(format => format === input.format))
         throw unavailable()
-      raw = await call(op,schema.parse(values))
+      const payload = schema.parse(values)
+      // Outside the strict operation input so older workers simply return a
+      // complete snapshot while a rolling upgrade is in progress.
+      if (op === 'task.get' && work.ifCursor !== undefined) {
+        const ifCursor = z.string().regex(/^(?:[a-f0-9]{64})?$/).parse(work.ifCursor)
+        raw = await call(op,{...payload,ifCursor})
+        if (ifCursor && raw.unchanged && raw.cursor === ifCursor) return {unchanged:true,cursor:ifCursor}
+      } else raw = await call(op,payload)
     }
     const result = clean(raw,share.taskId)
     if (views.has(op)) {

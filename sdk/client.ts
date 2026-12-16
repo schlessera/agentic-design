@@ -62,6 +62,8 @@ export interface Revision {
   observations: Observation[]
 }
 export interface DesignEvent {
+  originStatus?: 'pending'|'queued'|'waiting'|'retrying'|'paused'|'disconnected'
+  duplicate?: boolean
   id: string
   view?: View
   comparison?: ComparisonSettings
@@ -138,12 +140,19 @@ export interface MaterialDetail {
   }[]
 }
 export interface Task {
+  autoDelivery?: boolean
   id: string
   // Use id for workspace calls. Only the worker's local CLI uses worker.taskId.
   worker?: { id: string; name: string; taskId: string; online: boolean; allowApply: boolean }
   // Configured destination for new preview builds. The checkout still owns delivery.
   previewBuild?: { server: string; profile: string }
   previewBuildError?: string
+  inputScope?: {
+    kind: 'static' | 'package' | 'workspace' | 'brain-kit'
+    roots: string[]
+    omitted?: string[]
+    filters: string[]
+  }
   checkout: string
   host: 't3' | 'pi' | 'cli'
   sessionId: string
@@ -162,7 +171,7 @@ export interface Task {
   standalone?: boolean
   materials?: Material[]
   url?: string
-  options?: { publicResearch?: boolean; archive?: {
+  options?: { package?: string; fullProject?: boolean; publicResearch?: boolean; archive?: {
     gaps?: string[]
     pages?: {path:string; revisionId?: string; contentWidth?:number; gaps:string[]}[]
   }}
@@ -182,6 +191,7 @@ export interface Task {
   lockedId?: string
   partLocks?: Reference[]
   pendingLock?: { revisionId: string; region?: string; stale?: boolean; replacementId?: string }
+  coverage?: { suggestions: CaseInput[]; interactions: string[] }
   refresh?: { status: 'failed' | 'building' | 'ready'; error?: string; stale?: boolean; blocked?: boolean; changedFiles?: string[]; retryRequired?: boolean }
   cases?: StateCase[]
   view?: View
@@ -210,6 +220,10 @@ export interface Task {
   revisions: Revision[]
   events: DesignEvent[]
 }
+export type ProjectRow = Pick<Task, 'id' | 'name' | 'checkout' | 'story' | 'host' | 'standalone' | 'worker' |
+  'autoDelivery' | 'connected' | 'lockedId' | 'previewBuild' | 'integration'> & {
+  events: Pick<DesignEvent,'text'>[]
+}
 export interface AgentCandidate {
   id: string
   host: 'pi' | 't3'
@@ -222,6 +236,8 @@ export type Feedback = Pick<DesignEvent,
   redirect?: boolean
   ask?: boolean
   reserveChoice?: boolean
+  reusePending?: boolean
+  repeat?: boolean
 }
 export type ExportInput = Pick<ComparisonSettings,'width'|'height'|'theme'> & {
   format: 'png' | 'pdf' | 'html' | 'source'
@@ -347,6 +363,10 @@ export class DesignClient {
     if (!await this.token) return []
     return this.call('task.list', {})
   }
+  async projects(): Promise<ProjectRow[]> {
+    if (!await this.token) return []
+    return this.call('task.list', {projectIndex:true})
+  }
   get(taskId: string): Promise<Task> { return this.call('task.get', {taskId}) }
   adapt(taskId: string, checkout: string, story: string, options: {explorer?: string; package?: string}, trusted: boolean): Promise<Task> {
     return this.call('project.adapt', { taskId, checkout, story, options, trusted })
@@ -393,8 +413,8 @@ export class DesignClient {
   unlock(taskId: string, region?: string): Promise<Task> {
     return this.call('direction.unlock', {taskId, region})
   }
-  inventory(taskId: string, cases: CaseInput[]): Promise<Task> {
-    return this.call('state.inventory', {taskId, cases})
+  inventory(taskId: string, cases: CaseInput[], expectedLockedId?: string): Promise<Task> {
+    return this.call('state.inventory', {taskId, cases, expectedLockedId})
   }
   reviewCase(taskId: string, caseId: string, revisionId: string, observationId: string, note: string, passed = true): Promise<Task> {
     return this.call('state.review', {taskId, caseId, revisionId, observationId, note, passed})

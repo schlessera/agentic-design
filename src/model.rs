@@ -26,6 +26,8 @@ pub struct Task {
     #[serde(default = "native")]
     pub execution: String,
     pub options: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_scope: Option<crate::scope::Scope>,
     pub automation: Value,
     pub locked_id: Option<String>,
     pub lock_history: Vec<Value>,
@@ -40,6 +42,12 @@ pub struct Task {
     pub refresh: Value,
     pub id: String,
     pub checkout: PathBuf,
+    // Standalone prototypes have an independent working directory. Retain the
+    // originating project for discovery without changing the execution root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_checkout: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_origin: Option<crate::origin::Binding>,
     pub head: String,
     pub branch: String,
     pub index: String,
@@ -83,6 +91,8 @@ pub struct Case {
     pub status: String,
     pub revision_id: Option<String>,
     pub observation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_observation_id: Option<String>,
     pub history: Vec<String>,
     pub note: Option<String>,
     pub error: Option<String>,
@@ -133,11 +143,15 @@ pub struct Revision {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_copy: Option<WorkingCopy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_digest: Option<String>,
     pub observations: Vec<Observation>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct WorkingCopy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::scope::Scope>,
     pub id: String,
     pub owner: Option<String>,
 }
@@ -161,6 +175,10 @@ pub struct Event {
     pub reply: Option<Reply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_hash: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub request_aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -206,6 +224,16 @@ impl Event {
         let mut receipt = json!(self);
         receipt.as_object_mut().unwrap().remove("receivedBy");
         receipt.as_object_mut().unwrap().remove("requestHash");
+        receipt.as_object_mut().unwrap().remove("requestAliases");
+        receipt
+    }
+
+    fn receipt_for(&self, request: &str) -> Value {
+        let mut receipt = self.receipt();
+        if self.request_id != request {
+            receipt["requestId"] = json!(request);
+            receipt["duplicate"] = json!(true);
+        }
         receipt
     }
 }
@@ -216,6 +244,24 @@ impl Revision {
         if self.status == "pending" {
             reply["buildComplete"] = json!(true);
             reply["nextAction"] = json!("review.record");
+            let evidence = |screen: bool| {
+                self.observations.iter().find(|o| {
+                    o.kind == "render"
+                        && Some(&o.attempt) == self.attempt.as_ref()
+                        && !o.context.contains_key("caseId")
+                        && (o.context.get("view") == Some(&json!("screen"))) == screen
+                })
+            };
+            if let Some(component) = evidence(false) {
+                let mut ids = json!({"revisionId":self.id,"observationId":component.id});
+                if let Some(screen) = evidence(true) {
+                    ids["screenObservationId"] = json!(screen.id);
+                    reply["screenVerdictRequired"] =
+                        json!(self.simulated || screen.hash != component.hash);
+                }
+                reply["reviewInput"] = ids;
+                reply["simulated"] = json!(self.simulated);
+            }
         }
     }
 
@@ -307,6 +353,11 @@ impl Task {
             feature: input["feature"].as_str().unwrap_or(story).to_owned(),
             baseline: input["baseline"].as_bool().unwrap_or(true),
             standalone: input["standalone"].as_bool().unwrap_or(false),
+            origin_checkout: if input["standalone"] == true {
+                input["originCheckout"].as_str().map(PathBuf::from)
+            } else {
+                None
+            },
             execution: execution.into(),
             options: input["options"]
                 .as_object()
@@ -467,7 +518,11 @@ impl Task {
             input["reserveChoice"] == true,
         ))?;
         let request_hash = format!("{:x}", Sha256::digest(payload));
-        if let Some(event) = self.events.iter().find(|e| e.request_id == request) {
+        if let Some(event) = self
+            .events
+            .iter()
+            .find(|e| e.request_id == request || e.request_aliases.iter().any(|id| id == request))
+        {
             ensure!(
                 ask == (event.kind == "question"),
                 "Request ID already used for different feedback"
@@ -477,7 +532,7 @@ impl Task {
                     saved == &request_hash,
                     "Request ID already used for different feedback"
                 );
-                return Ok(event.receipt());
+                return Ok(event.receipt_for(request));
             }
             // Older sessions only retained the resolved request.
             ensure!(
@@ -533,6 +588,24 @@ impl Task {
             );
         }
         let references = self.resolve_references(text, refs, &view, &comparison)?;
+        // A new submit after a lost response may have a different request ID.
+        // Reuse only the same unresolved intent, including its resolved context.
+        // Save the alias so a late retry after completion stays idempotent.
+        if input["reusePending"] == true
+            && input["repeat"] != true
+            && !redirect
+            && let Some(event) = self.events.iter_mut().rev().find(|e| {
+                matches!(e.status.as_str(), "saved" | "received")
+                    && e.request_hash.as_ref() == Some(&request_hash)
+                    && ask == (e.kind == "question")
+                    && e.view.as_ref() == Some(&view)
+                    && e.comparison.as_ref() == Some(&comparison)
+                    && e.references == references
+            })
+        {
+            event.request_aliases.push(request.into());
+            return Ok(event.receipt_for(request));
+        }
         if input["reserveChoice"] == true
             || text.to_lowercase().contains("let me choose")
             || text.to_lowercase().contains("show me another round")
@@ -625,6 +698,7 @@ impl Task {
         }
         let changed = event.received_by.as_deref() != claim;
         event.status = "received".into();
+        event.origin_status = None;
         event.received_by = claim.map(String::from);
         let slots = event.slots();
         if changed {

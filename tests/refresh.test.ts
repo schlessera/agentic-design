@@ -152,6 +152,9 @@ test('AC30 · refresh an open comparison together, retain exact feedback and iso
   assert.deepEqual(readFileSync(join(checkout, '.git/index')), index)
   assert.equal(readFileSync(join(checkout, 'picker.txt'), 'utf8'), 'current')
   assert.equal(readFileSync(join(checkout, 'shared.txt'), 'utf8'), 'updated')
+  await assert.rejects(call('round.reserve', {taskId,eventId:feedback.id,baseId:a.id}), /refreshed revision as baseId/)
+  const followup = await call('round.reserve', {taskId,eventId:feedback.id,baseId:fresh.id})
+  assert.equal(readFileSync(join(followup.dir,'fixture.json'),'utf8'), '{}')
   const failed = current(view, '2d')
   writeFileSync(join(p.env.DESIGN_HOME, 'tasks', taskId, failed.id, 'source', 'picker.txt'), 'repaired')
   await call('preview.build', { taskId, revisionId: failed.id })
@@ -179,7 +182,7 @@ test('D96 · refresh while offline, resume quietly, require both views and lock 
   const ref = { taskId, revisionId: slot.id, claimId: first.claimId }
   const initial = await call('preview.build', ref)
   await call('review.record', {
-    ...ref, observationId: initial.observationId, screenObservationId: initial.screenObservationId, note: 'Both views fit',
+    ...ref, observationId: initial.observationId, screenObservationId: initial.screenObservationId, screenPassed:true, note: 'Both views fit',
   })
   await call('host.disconnect', { ...first, taskId })
   const before = await call('task.get', { taskId })
@@ -260,7 +263,7 @@ test('AC72 · a second change during a CLI lock request cannot inherit the first
   const initial = await call('preview.build', { taskId, revisionId: slot.id })
   await call('review.record', {
     taskId, revisionId: slot.id, observationId: initial.observationId,
-    screenObservationId: initial.screenObservationId, note: 'Both original views fit',
+    screenObservationId: initial.screenObservationId, screenPassed:true, note: 'Both original views fit',
   })
   writeFileSync(join(checkout, 'shared.txt'), 'version 2')
   const seen = current(await call('task.refresh', { taskId }), '1a')

@@ -69,7 +69,7 @@ async function open(t: TestContext, baseline = true, standalone = false, steps =
     writeFileSync(join(slot.dir,'picker.txt'), value)
     const input = { taskId, revisionId: slot.id }
     const { observationId, screenObservationId } = await p.call('preview.build', input)
-    await p.call('review.record', { ...input, observationId, screenObservationId, title:'Picker ' + value,
+    await p.call('review.record', { ...input, observationId, screenObservationId, screenPassed:true, title:'Picker ' + value,
       note:'Checked the order of the effort choices in ' + value, intent:'Keep confirmation visible' })
   }
   return { p, task, taskId, page, button, send, reveal }
@@ -305,7 +305,7 @@ test('AC30 · a new checkout save cannot inherit a pending lock or an earlier re
   await banner.waitFor()
   await p.call('review.record',{taskId, revisionId:next.id,
     observationId:next.observations.find(o => o.view === 'component')!.id,
-    screenObservationId:next.observations.find(o => o.view === 'screen')!.id,
+    screenObservationId:next.observations.find(o => o.view === 'screen')!.id,screenPassed:true,
     note:'Both choices fit after the latest save.'})
   await banner.getByRole('button',{name:'View 1a'}).click()
   assert.equal((await task()).lockedId,null)
@@ -340,7 +340,7 @@ test('AC29, AC31 · borrow a task-local label, then request a single owner for b
   writeFileSync(join(second.dir,'picker.txt'),'Expansive')
   const ref = {taskId:other.id,revisionId:second.id}
   const reviewed = await p.call('preview.build',ref)
-  await p.call('review.record',{...ref,observationId:reviewed.observationId,screenObservationId:reviewed.screenObservationId,note:'Names have room to wrap.'})
+  await p.call('review.record',{...ref,observationId:reviewed.observationId,screenObservationId:reviewed.screenObservationId,screenPassed:true,note:'Names have room to wrap.'})
   await p.call('direction.lock',ref)
   await page.getByText('Task details',{exact:false}).first().click()
   await button('Related design tasks').click()

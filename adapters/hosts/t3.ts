@@ -1,5 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import metadata from "../../package.json" with { type: "json" };
 import { failure, record } from "../../scripts/network-logs.ts";
@@ -22,6 +23,7 @@ export type ThreadPage = {
   };
   earlierPosition?: number | null;
   items: Array<{
+    position?: number;
     sourceThreadId: string;
     visibility: string;
     status: string;
@@ -45,6 +47,7 @@ export function waitingForInput(thread: ThreadPage["thread"]) {
 
 export type DesignTask = Omit<Task, "host"> & {
   host: Task["host"] | "cli";
+  originCheckout?: string;
   name?: string;
   options?: { archive?: unknown };
   events?: { text: string; status: string }[];
@@ -209,7 +212,9 @@ export async function listenT3(
     if (!attach && (task.host !== "t3" || task.sessionId !== sessionId || task.marker !== marker || task.mode !== mode)) {
       throw new BindingError("Reconnect the original T3 thread");
     }
-    const target: Task = { ...task, host: "t3", mode, sessionId, marker };
+    const checkout = task.originCheckout && task.originCheckout === realpathSync(process.cwd())
+      ? task.originCheckout : task.checkout;
+    const target: Task = { ...task, checkout, host: "t3", mode, sessionId, marker };
     const destination = t3Destination(target, environmentId, projectId, tools);
     if (attach) {
       checkTask(target, "t3", sessionId, process.cwd());

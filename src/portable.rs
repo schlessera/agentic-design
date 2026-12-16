@@ -443,6 +443,7 @@ fn options(value: &Value) -> Value {
         "starter",
         "explorer",
         "package",
+        "fullProject",
         "component",
         "exportName",
         "theme",
@@ -516,6 +517,7 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
     };
     for event in &mut data.events {
         event.received_by = None;
+        event.origin_status = None;
         if event.status == "received" {
             event.status = "saved".into();
         }
@@ -584,7 +586,14 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
             // untouched reservation needs only the base, with no patch.
             let temp = tempfile::tempdir_in(&store.home)?;
             let candidate = temp.path().join("source");
-            source::copy_tree(&from, &candidate)?;
+            if r.working_copy.as_ref().is_some_and(|c| c.scope.is_some())
+                && from == store.working_copy(task, r)
+                && from.is_dir()
+            {
+                store.seal(task, r, &candidate)?;
+            } else {
+                source::copy_tree(&from, &candidate)?;
+            }
             let status = Command::new("git")
                 .args(["diff", "--quiet", "--no-index", "--"])
                 .arg(&base)
@@ -815,6 +824,7 @@ fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
                 && r.base_id.as_ref().is_none_or(|key| base_ids.contains(key))
                 && r.attempt.is_none()
                 && r.working_copy.is_none()
+                && r.rejected_digest.as_ref().is_none_or(|d| hex(d, 64))
                 && (r.editable()
                     || matches!(r.status.as_str(), "ready" | "pending" | "superseded")),
             "Invalid revision record"
@@ -858,6 +868,7 @@ fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
                 "Expected matching checkout {} with the same working files and index",
                 data.head
             );
+            task.input_scope = crate::scope::Scope::plan(task, &base);
             task.head = manifest.head;
             task.index = manifest.index;
             task.branch = crate::delivery::branch(&task.checkout)?;

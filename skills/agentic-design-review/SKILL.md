@@ -5,7 +5,7 @@ description: Inspect rendered UI and record visual evidence in Agentic Design fo
 
 # Review the actual render
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.6.0`. MCP maps `evidence.read` to `design_evidence_read` and similarly for other operations. Add the current host `claimId` to `policy.inspect`, `review.record`, `state.inventory` and `state.review` for bound tasks. Omit it in CLI mode.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.7.0`. MCP maps `evidence.read` to `design_evidence_read` and similarly for other operations. Add the current host `claimId` to `policy.inspect`, `review.record`, `state.inventory` and `state.review` for bound tasks. Omit it in CLI mode.
 
 Use the task for the requested checkout and story. If none exists, identify the affected UI with `design discover .` and, when project execution is authorized, run `design open . --trust` after the change. Read `task.get` and `policy.get` with `taskId`. Include changes to copy, data and configuration. Select a render from the current attempt and requested view. Replace every sample verdict with actual findings.
 
@@ -23,7 +23,7 @@ Open the returned image path or MCP image. Check whether the primary action is f
 design call policy.inspect '{"taskId":"TASK_ID","revisionId":"REVISION_ID","observationId":"IMAGE_ID","choice":"Keep the picker layout","reason":"The active label fits beside the button","uncertainty":"Long translations untested","passed":true}'
 ```
 
-- **Pending alternative or recheck.** Use `review.record` with `taskId`, `revisionId`, the component `observationId` and a concrete `note`. Include `screenObservationId` and `screenNote` for a checked Screen. To add just Screen, use its `observationId` and `view:"screen"`. A rejected hidden draft can be corrected after recording `passed:false`. For a defective refresh, leave the lock pending and report the issue.
+- **Pending alternative or recheck.** Use `review.record` with `taskId`, `revisionId`, the component `observationId` and a concrete `note`. Use `reviewInput` from the build. Replays are ineligible. Include `screenObservationId`, `screenNote` and a separate `screenPassed` verdict. Reject a clipped, unrelated or unstyled screen. To add just Screen, use its `observationId` and `view:"screen"`. A rejected hidden draft can be corrected after recording `passed:false`. For a defective refresh, leave the lock pending and report the issue.
 - **Locked direction.** Read the existing `cases`. Add missing cases grounded in the component's behavior, such as a narrow picker. Capture each required case against the current `lockedId`. Open the resulting image before reviewing it.
 
 ```sh
@@ -31,5 +31,7 @@ design call state.inventory '{"taskId":"TASK_ID","cases":[{"id":"compact","title
 design call state.capture '{"taskId":"TASK_ID","revisionId":"LOCKED_ID","caseId":"CASE_ID"}'
 design call state.review '{"taskId":"TASK_ID","revisionId":"LOCKED_ID","caseId":"CASE_ID","observationId":"CASE_IMAGE_ID","passed":true,"note":"The menu fits the narrow viewport"}'
 ```
+
+For multiple cases, check `coverage.suggestions` for missing widths and themes, and `coverage.interactions` for manual checks. Use `state.captureBatch` with `taskId`, `revisionId` and up to 32 `caseIds`. Inspect unique images once. Use `evidence.read` for omitted evidence when needed. Submit `state.reviewBatch` with the same task and revision, the active claim if bound, and explicit `reviews` containing each `caseId`, fresh `observationId`, `note` and boolean `passed`. Unchanged pixels never approve a case automatically.
 
 Record failures truthfully with `passed:false` where supported. Leave missing evidence outstanding. After source changes use `task.changes` and inspect the refreshed render before recording a new result. Re-read `gaps` and the policy check before reporting readiness.

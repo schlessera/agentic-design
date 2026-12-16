@@ -58,8 +58,11 @@ pub struct Service {
     pub(crate) store: Arc<Store>,
     pub(crate) jobs: Jobs,
     hosts: crate::hosts::Hosts,
+    pub(crate) origins: crate::origin::Dispatcher,
+    deliveries: Background,
     drain: RwLock<Option<Instant>>,
     previews: Background,
+    editor_cleanup: Arc<tokio::sync::RwLock<()>>,
     pub(crate) refreshes: Background,
     local_workspace: Mutex<Option<Instant>>,
     host: String,
@@ -70,6 +73,13 @@ pub struct Service {
 }
 
 impl Service {
+    pub(crate) fn delivery_slot(&self) -> Option<Arc<()>> {
+        let drain = self.drain.read().unwrap();
+        drain
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(30))
+            .then(|| self.deliveries.0.clone())
+    }
+
     fn pair_url(&self, task: &str) -> String {
         self.issue_url(task, false)
     }
@@ -99,7 +109,7 @@ impl Service {
 
     fn busy_reason(&self) -> Result<Option<&'static str>> {
         // Inspect live work, not durable draft/refresh flags left by a crash.
-        if self.previews.active() {
+        if self.previews.active() || self.editor_cleanup.try_write().is_err() {
             return Ok(Some("Preview build in progress"));
         }
         if self.refreshes.active() {
@@ -107,6 +117,9 @@ impl Service {
         }
         if self.hosts.running() {
             return Ok(Some("Workspace Pi is running"));
+        }
+        if self.deliveries.active() {
+            return Ok(Some("Studio feedback delivery in progress"));
         }
         if self
             .local_workspace
@@ -129,9 +142,10 @@ impl Service {
             let service = self.clone();
             self.previews.spawn(move || {
                 // Jobs records the result, including background failures.
-                let _ = service
-                    .jobs
-                    .build(&service.store, &task.id, &task.revisions[0].id, None);
+                let _ =
+                    service
+                        .jobs
+                        .build(&service.store, &task.id, &task.revisions[0].id, None, None);
             });
         }
         Ok(view)
@@ -211,10 +225,38 @@ impl Service {
             } else {
                 store.ids()?
             };
-            let tasks = ids
-                .iter()
-                .map(|id| store.get(id).and_then(|t| store.view(&t, private)))
-                .collect::<Result<Vec<_>>>()?;
+            ensure!(
+                input.get("checkout").is_none_or(Value::is_string),
+                "Expected checkout path"
+            );
+            let checkout = input["checkout"].as_str().map(Path::new);
+            ensure!(
+                checkout.is_none() || input["all"] != true,
+                "Choose checkout or all"
+            );
+            let mut tasks = Vec::new();
+            for id in ids {
+                let t = store.get(&id)?;
+                if checkout
+                    .is_some_and(|p| t.checkout != p && t.origin_checkout.as_deref() != Some(p))
+                {
+                    continue;
+                }
+                if !private && input["projectIndex"] == true {
+                    tasks.push(store.project_row(&t)?);
+                } else if private && input["summary"] == true {
+                    tasks.push(json!({
+                        "id":t.id,"name":t.name,"feature":t.feature,"story":t.story,
+                        "checkout":t.origin_checkout.as_ref().unwrap_or(&t.checkout),
+                        "host":t.host,"standalone":t.standalone,"decision":t.decision,
+                        "brief":t.events.first().map(|e| e.text.chars().take(240).collect::<String>()),
+                        "pending":t.events.iter().filter(|e| e.status != "acted").count(),
+                        "lockedId":t.locked_id
+                    }));
+                } else {
+                    tasks.push(store.view(&t, private)?);
+                }
+            }
             return Ok(json!(tasks));
         }
         if private || manager {
@@ -245,7 +287,8 @@ impl Service {
                     return Ok(json!({"path":dest}));
                 }
                 "task.bind" => {
-                    let task = store.bind(input)?;
+                    let thread = input["originThread"].as_str().filter(|_| private);
+                    let task = store.bind_for_thread(input, thread)?;
                     return self.start_project(task, private);
                 }
                 _ => {}
@@ -343,6 +386,13 @@ impl Service {
                 }
                 let review = !private || op == "direction.confirm";
                 let change = |t: &mut Task| {
+                    if op == "direction.confirm" && input.get("expectedLockedId").is_some() {
+                        ensure!(
+                            input["expectedLockedId"] == json!(t.locked_id)
+                                && t.revision(arg(input, "revisionId")?)?.status == "ready",
+                            "Selection changed. Review the current alternatives."
+                        );
+                    }
                     t.workflow(op, input, review)?;
                     Ok(t.clone())
                 };
@@ -397,6 +447,27 @@ impl Service {
                 }
                 Ok(report)
             }
+            "state.captureBatch" if private => self.jobs.capture_batch(store, &task, input),
+            "state.reviewBatch" if private => {
+                let rid = arg(input, "revisionId")?;
+                let reviews = input["reviews"].as_array().context("Expected reviews")?;
+                ensure!((1..=32).contains(&reviews.len()), "Select 1 to 32 cases");
+                let mut unique = std::collections::HashSet::new();
+                let mut entries = Vec::new();
+                for review in reviews {
+                    let case = arg(review, "caseId")?;
+                    ensure!(unique.insert(case), "Duplicate case in batch");
+                    ensure!(
+                        review["passed"].is_boolean(),
+                        "Specify a verdict for every case"
+                    );
+                    let entry = json!({"revisionId":rid,"caseId":case,"observationId":arg(review,"observationId")?,
+                        "passed":review["passed"],"note":arg(review,"note")?});
+                    self.evidence(&task, &entry, true)?;
+                    entries.push(entry);
+                }
+                store.claimed(tid, claim, None, |t| t.review_cases(rid, &entries))
+            }
             "state.capture" | "preview.capture" | "preview.foundations" if private => {
                 let candidate = crate::reconcile::proposal_task(
                     &task,
@@ -411,19 +482,44 @@ impl Service {
                 if input["watch"] != false {
                     crate::refresh::watch(self, &task);
                 }
+                let activity = self.hosts.activity(tid);
+                let cursor = if let Some(previous) = input["ifCursor"].as_str() {
+                    let cursor = store.view_cursor(&task, private, &activity)?;
+                    if previous == cursor {
+                        return Ok(json!({"unchanged":true,"cursor":cursor}));
+                    }
+                    Some(cursor)
+                } else {
+                    None
+                };
                 let mut view = store.view(&task, private)?;
-                if let Some(activity) = self.hosts.activity(tid) {
+                if let Some(cursor) = cursor {
+                    view["cursor"] = json!(cursor);
+                }
+                if let Some(activity) = activity {
                     view["piActivity"] = activity;
                 }
                 Ok(view)
             }
 
-            "feedback.submit" => store.update(tid, |t| {
-                let before = t.events.len();
-                let receipt = t.submit(input)?;
-                trace["retry"] = json!(t.events.len() == before);
+            "feedback.submit" => {
+                let receipt = store.update(tid, |t| {
+                    let before = t.events.len();
+                    let receipt = t.submit(input)?;
+                    trace["retry"] = json!(t.events.len() == before);
+                    if !private && t.events.len() > before && crate::origin::active(&store.home, t)
+                    {
+                        let event = t.events.last_mut().unwrap();
+                        event.origin_status = Some("pending".into());
+                        return Ok(event.receipt());
+                    }
+                    Ok(receipt)
+                })?;
+                if !private && receipt["originStatus"] == "pending" {
+                    crate::origin::wake(self, tid);
+                }
                 Ok(receipt)
-            }),
+            }
             "feedback.reply" if private => store.claimed(tid, claim, None, |t| t.reply(input)),
             "observation.record" => store.observe(&task, input),
             "decision.set" => {
@@ -456,7 +552,9 @@ impl Service {
                 embeds.insert(url.query().unwrap().into(), (origin.into(), Instant::now()));
                 Ok(json!({"url":url.as_str()}))
             }
-            "workspace.url" => Ok(json!({"url":self.pair_url(tid)})),
+            "workspace.url" => Ok(json!({
+                "url":self.pair_url(tid),"archive":task.options["archive"].is_object()
+            })),
             "round.reserve" => store.reserve_round(tid, arg(input, "eventId")?, claim, input),
             "preview.build" => {
                 let rid = arg(input, "revisionId")?;
@@ -470,7 +568,8 @@ impl Service {
                         Ok(())
                     })?;
                 }
-                self.jobs.build(store, tid, rid, claim)
+                self.jobs
+                    .build(store, tid, rid, claim, input["editorId"].as_str())
             }
             "job.cancel" => self
                 .jobs
@@ -484,16 +583,38 @@ impl Service {
                     )?;
                 }
                 self.evidence(&task, input, true)?;
-                store.claimed(tid, claim, Some(arg(input, "revisionId")?), |t| {
+                let rid = arg(input, "revisionId")?;
+                let (reply, released) = store.claimed(tid, claim, Some(rid), |t| {
                     ensure!(t.refresh["status"] != "building", "Refresh is in progress");
+                    let pending = t.revision(rid)?.status == "pending";
                     let review = store.record_review(t, input, claim)?;
                     trace["complete"] = json!(
                         t.events
                             .iter()
                             .any(|e| trace["eventId"] == e.id && e.status == "acted")
                     );
-                    Ok(review)
-                })
+                    let revision = t.revision(rid)?;
+                    let released =
+                        if pending && review["status"] == "ready" && revision.label != "Current" {
+                            Some((
+                                store.working_copy(t, revision),
+                                store.snapshot(t, revision),
+                                revision.working_copy.as_ref().and_then(|d| d.scope.clone()),
+                            ))
+                        } else {
+                            None
+                        };
+                    Ok((review, released))
+                })?;
+                if let Some((draft, snapshot, scope)) = released
+                    && let Ok(guard) = self.editor_cleanup.clone().try_read_owned()
+                {
+                    tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        crate::source::release_editor(&draft, &snapshot, scope.as_ref())
+                    });
+                }
+                Ok(reply)
             }
             _ => bail!("Unknown operation {op}"),
         }
@@ -716,8 +837,11 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
         store: Arc::new(Store::open(home.to_owned(), port)?),
         jobs: Jobs::default(),
         hosts: crate::hosts::Hosts::default(),
+        origins: Default::default(),
+        deliveries: Background::default(),
         drain: RwLock::default(),
         previews: Background::default(),
+        editor_cleanup: Default::default(),
         refreshes: Background::default(),
         local_workspace: Mutex::default(),
         host: format!("127.0.0.1:{port}"),
@@ -743,6 +867,9 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
         json!({"source":"core","version":env!("CARGO_PKG_VERSION"),"durationMs":logs::millis(started),"outcome":"ok"}),
     );
     println!("Workspace running at http://{}", service.host);
+    for tid in service.store.origin_tasks()? {
+        crate::origin::wake(&service, &tid);
+    }
     let cloned = service.clone();
     let timings = tokio::spawn(async {
         loop {
@@ -755,10 +882,14 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
             let mut term =
                 tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
             tokio::select! { _=tokio::signal::ctrl_c()=>(), _=term.recv()=>() };
+            cloned.origins.shutdown();
             cloned.hosts.shutdown(&cloned.store);
             cloned.jobs.shutdown();
         })
         .await?;
+    // Keep the service lock until every retired editor has either been
+    // reclaimed or returned to its original path with late writes intact.
+    let _finished = service.editor_cleanup.write().await;
     timings.abort();
     logs::flush_timings();
     logs::record(

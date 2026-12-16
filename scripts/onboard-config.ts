@@ -117,7 +117,7 @@ function guidance(sel: Selection, dir: string, scope: Scope) {
     'Run `design` from the checkout root or, when permitted, `npx --yes @schlessera/agentic-design@' +
       version +
       '`.',
-    "Use `design call task.list '{}'` to match a saved task by checkout and brief. Resolve ambiguity with the reviewer.",
+    "Use `design call task.list '{}'` from this checkout to match the brief. Use the supplied task ID when known. Resolve ambiguity with the reviewer.",
     'For a new design run `design discover .` and, with permission to execute project code, `design open . --trust`.',
     'Read `task.get` and `policy.get`. Use `design call OPERATION -` with JSON on stdin or the equivalent design MCP tool.',
     'Use the active claim for bound tasks. Edit only reserved drafts, inspect the actual renders and preserve reviewer choices.',

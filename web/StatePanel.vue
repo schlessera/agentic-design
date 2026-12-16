@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import { Check, ChevronDown, CircleAlert, History, LayoutGrid, LoaderCircle, Plus, ScanLine } from '@lucide/vue'
+import { Check, ChevronDown, CircleAlert, History, LayoutGrid, ListChecks, LoaderCircle, Plus, ScanLine } from '@lucide/vue'
 import type { CaseInput, DesignClient, Observation, StateCase, Task, Theme, View } from '../sdk/client'
 import { evidenceLabels, message } from './labels'
 import { reviewQueue } from './review-queue'
@@ -25,6 +25,11 @@ function jump(event: Event) {
 const active = computed(() => props.task.revisions.find(r => r.id === props.task.lockedId))
 const catalog = computed(() => active.value?.catalog ?? props.task.catalog ?? [])
 const editor = ref<HTMLDialogElement>()
+const suggestions = ref<HTMLDialogElement>()
+const suggested = computed(() => props.task.coverage?.suggestions ?? [])
+const interactions = computed(() => props.task.coverage?.interactions ?? [])
+const chosen = ref<string[]>([])
+const selectedChecks = computed(() => suggested.value.filter(c => chosen.value.includes(c.id)))
 const review = ref<HTMLDialogElement>()
 const history = ref<HTMLDialogElement>()
 const busy = ref(false)
@@ -103,21 +108,34 @@ function newCase() {
   error.value = ''
   editor.value?.showModal()
 }
-async function add() {
-  if (offline.value || !title.value.trim() || busy.value) return
-  const item: CaseInput = {
+function openSuggestions() {
+  chosen.value = suggested.value.map(c => c.id)
+  error.value = ''
+  suggestions.value?.showModal()
+}
+function add() {
+  if (!title.value.trim()) return
+  return addCases([{
     id: crypto.randomUUID(), title: title.value.trim(), width: width.value, height: height.value, theme: theme.value,
     view: view.value, required: required.value, story: view.value === 'component' ? story.value || undefined : undefined,
-  }
+  }])
+}
+async function addCases(items: CaseInput[]) {
+  if (!items.length || offline.value || busy.value || !props.task.lockedId) return
   busy.value = true
   try {
-    await props.client.inventory(props.task.id, [item])
-    newCaseId.value = item.id
+    await props.client.inventory(props.task.id, items, props.task.lockedId)
+    newCaseId.value = items[0].id
     editor.value?.close()
+    suggestions.value?.close()
     emit('refresh')
   } catch (reason) { error.value = message(reason) }
   finally { busy.value = false }
 }
+watch(() => props.task.lockedId, () => {
+  suggestions.value?.close()
+  editor.value?.close()
+})
 watch(cases, async list => {
   if (!newCaseId.value || !list.some(c => c.id === newCaseId.value)) return
   await nextTick()
@@ -188,6 +206,9 @@ watch([() => props.selected?.revisionId, () => props.selected?.id, () => JSON.st
       <button v-if="selected?.history?.length || task.integration?.original" title="Compare revisions" aria-label="Revision history" @click="compare"><History /></button>
       <button v-if="selected" title="Check case" aria-label="Check case" @click="openReview"><ScanLine /><span class="action-name">Check case</span></button>
     </template>
+    <button v-if="suggested.length || interactions.length" title="Suggested checks" aria-label="Suggested checks" @click="openSuggestions">
+      <ListChecks /><span class="action-name">Suggested checks</span>
+    </button>
     <button title="Add case" aria-label="Add case" @click="newCase"><Plus /><span class="action-name">Add case</span></button>
   </div>
   <div v-if="!cases.length" class="empty-state dots">
@@ -196,6 +217,27 @@ watch([() => props.selected?.revisionId, () => props.selected?.id, () => JSON.st
     <p>Ask your agent to inventory the supported states or add a case to start reviewing this direction.</p>
     <button class="primary" @click="newCase"><Plus /> Add the first case</button>
   </div>
+  <dialog ref="suggestions" class="agent-dialog options" aria-labelledby="suggestions-title">
+    <form @submit.prevent="addCases(selectedChecks)">
+      <h2 id="suggestions-title">Suggested checks</h2>
+      <fieldset v-if="suggested.length">
+        <legend>Choose which sizes and themes to require for delivery.</legend>
+        <label v-for="item in suggested" :key="item.id">
+          <input v-model="chosen" type="checkbox" :value="item.id" /> {{ item.title }}
+        </label>
+      </fieldset>
+      <template v-if="interactions.length">
+        <h3>Interactions to try manually</h3>
+        <ul><li v-for="hint in interactions" :key="hint">{{ hint }}</li></ul>
+      </template>
+      <p v-if="error" role="alert" class="error">{{ error }}</p>
+      <p v-if="offline" role="status" class="warning">Waiting for {{ task.worker?.name }} to reconnect.</p>
+      <footer>
+        <button type="button" @click="suggestions?.close()">Close</button>
+        <button v-if="suggested.length" class="primary" :disabled="offline || busy || !selectedChecks.length">Add selected cases</button>
+      </footer>
+    </form>
+  </dialog>
   <dialog ref="editor" class="agent-dialog options" aria-labelledby="case-title">
     <form @submit.prevent="add">
       <h2 id="case-title">Add a case</h2>
@@ -276,6 +318,8 @@ watch([() => props.selected?.revisionId, () => props.selected?.id, () => JSON.st
 .empty-state { flex: 1; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 14px; padding: 20px; text-align: center }
 .empty-state h2 { font-size: 18px }
 .empty-state p { max-width: 360px; color: var(--muted) }
+.options h3 { margin-top: 16px; font-size: 13px }
+.options ul { padding-left: 18px; margin-top: 6px; color: var(--muted); line-height: 1.5 }
 .sizes { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 10px }
 .case-shot { max-height: 33vh; max-width: 100%; margin: 12px auto }
 .case-history { width: min(94vw, 1400px) }

@@ -146,7 +146,7 @@ function check() {
         writeFileSync(path,readFileSync(path,'utf8').replace('Save a reference','Save '+slot.label))
         const ref = {taskId,revisionId:slot.id}
         const {observationId,screenObservationId} = call('preview.build',ref)
-        call('review.record',{...ref,observationId,screenObservationId,note:'Scripted WSL fixture.'})
+        call('review.record',{...ref,observationId,screenObservationId,screenPassed:true,note:'Scripted WSL fixture.'})
       }
     }
     const link = JSON.parse(design('compare',report.taskId,'1')).workspaceUrl

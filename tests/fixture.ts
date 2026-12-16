@@ -43,7 +43,7 @@ export function pilot() {
   git('add','picker.txt')
   git('-c','user.name=pilot','-c','user.email=pilot@example.invalid','commit','--no-gpg-sign','-qm','base')
   const call = async (op:string, input:object = {}) => {
-    const { stdout } = await run(binary,['call',op,JSON.stringify(input)],{env})
+    const { stdout } = await run(binary,['call',op,JSON.stringify(input)],{env,cwd:['task.list','project.create'].includes(op) ? checkout : undefined})
     return JSON.parse(stdout)
   }
   async function ready(taskId:string) {

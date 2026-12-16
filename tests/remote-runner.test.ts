@@ -244,7 +244,7 @@ test('server recovery only removes a matching server job, even when a local prev
   const docker = (...args:string[])=>execFileSync('docker',['container',...args],{encoding:'utf8'}).trim()
   for(const kind of ['attempt','server-attempt']) {
     const id = docker('create','--pull=never','--network=none','--name',name,
-      '--label','org.agentic-design.'+kind+'='+attempt,'agentic-design-preview:1')
+      '--label','org.agentic-design.'+kind+'='+attempt,'agentic-design-preview:2')
     try {
       execFileSync(binary,['__preview_stop',attempt],{cwd,env})
       assert.equal(docker('ls','-aq','--no-trunc','--filter','name=^/'+name+'$'),kind==='attempt'?id:'')

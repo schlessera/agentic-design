@@ -1,18 +1,21 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { realpathSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import metadata from "../../package.json" with { type: "json" };
 import { available } from "../../scripts/onboard-config.ts";
 import { BindingError, call } from "./inbox.ts";
 import { failure, record } from "../../scripts/network-logs.ts";
 import { runSync } from "../../scripts/network-transport.ts";
 import { hostProcess } from "./telemetry.ts";
-import { listenT3, supportedAgent, waitingForInput, type DesignTask, type ThreadPage, type Tools } from "./t3.ts";
+import { listenT3, outsideAgent, supportedAgent, waitingForInput, type DesignTask, type ThreadPage, type Tools } from "./t3.ts";
 
 const help = `Connect a design in the current checkout to a coding session.
 
@@ -20,12 +23,18 @@ const help = `Connect a design in the current checkout to a coding session.
                     [--url URL | -- PROXY ARGS...]
                     [--environment ID] [--project ID] [--thread ID] [--marker VALUE | --pair]
   design connect t3 --callback ADDRESS
+  design connect t3 --auto [--url URL]
+  design connect t3 --forget
   design connect pi [--task ID | --new --trust] [--persistent]
 
 Choose a design interactively or supply --task. --new --trust authorizes
 project code for a new design. Connections default to temporary. A saved
 task reconnects only to the same coding session with its original mode.
 Canvas requests can start model turns and incur charges.
+
+Run --auto in a T3 Code thread terminal to approve Studio delivery for new
+designs in this checkout. Only feedback sent from Studio wakes the original
+thread. No listener or pairing turn is required. --forget revokes this approval.
 
 T3 uses the installed mcp-remote with --url, T3_MCP_URL, a T3 Code server on
 loopback running this terminal or a prompted URL. Inside a T3 Code thread the
@@ -53,10 +62,13 @@ function argumentsFor(argv: string[]) {
       persistent: { type: "boolean" }, url: { type: "string" }, environment: { type: "string" },
       project: { type: "string" }, thread: { type: "string" }, marker: { type: "string" },
       pair: { type: "boolean" }, callback: { type: "string" },
+      auto: { type: "boolean" }, forget: { type: "boolean" },
     },
   });
   const proxy = sep === -1 ? [] : rest.slice(sep + 1);
   if (values.callback && (host !== "t3" || sep !== -1 || Object.keys(values).length !== 1)) throw new Error(help);
+  if ((values.auto || values.forget) && (host !== "t3" || sep !== -1 ||
+      Object.keys(values).some(key => values.forget ? key !== "forget" : !["auto", "url"].includes(key)))) throw new Error(help);
   if (!["t3", "pi"].includes(host) || (values.new && values.task) || (values.trust && !values.new) ||
       (sep !== -1 && (!proxy[0] || values.url)) || (values.pair && values.marker) ||
       (host === "pi" && (proxy.length || values.url || values.environment || values.project || values.thread || values.marker || values.pair)) ||
@@ -100,7 +112,8 @@ function samePath(path: string, target: string) {
 
 function eligible(task: DesignTask, host: string) {
   return !task.transferred && !task.connected && !task.options?.archive &&
-    (task.host === "cli" || task.host === host) && samePath(task.checkout, checkout);
+    (task.host === "cli" || task.host === host) && (samePath(task.checkout, checkout) ||
+      host === "t3" && !!task.originCheckout && samePath(task.originCheckout, checkout));
 }
 
 async function checkAttachment(taskId: string) {
@@ -223,10 +236,59 @@ async function proxyCommand(options: Options) {
     throw new Error("Install mcp-remote on PATH or supply an authorized stdio proxy after --.");
   }
   const version = "mcp-remote@0.18.3";
-  if (await ask(`mcp-remote is missing. Allow npx to download and run ${version} for this connection? Type yes to approve.`) !== "yes") {
+  const scope = options.auto ? "for setup and future Studio deliveries" : "for this connection";
+  if (await ask(`mcp-remote is missing. Allow npx to download and run ${version} ${scope}? Type yes to approve.`) !== "yes") {
     throw new Error("Canceled.");
   }
   return ["npx", "--yes", version, ...target];
+}
+
+async function configureAuto(options: Options) {
+  const folder = join(process.env.DESIGN_HOME!, "t3");
+  const path = join(folder, createHash("sha256").update(checkout).digest("hex") + ".json");
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  if (!lstatSync(folder).isDirectory()) throw new Error("Expected a private T3 configuration directory.");
+  if (options.forget) {
+    rmSync(path, { force: true });
+    console.log("Automatic T3 delivery disabled for " + label(checkout));
+    return;
+  }
+  const threadId = process.env.T3CODE_THREAD_ID?.trim();
+  if (!threadId) throw new Error("Run design connect t3 --auto from the thread's T3 terminal.");
+  const [command, ...args] = await proxyCommand(options);
+  const client = new Client({ name: "agentic-design", version: metadata.version });
+  try {
+    await client.connect(new StdioClientTransport({ command, args }), { timeout: 180_000 });
+    const tools = await outsideAgent(client);
+    const { environmentId } = await tools<{ environmentId: string }>("t3_environment_read", {});
+    if (!environmentId) throw new Error("Cannot verify this T3 environment.");
+    const { thread } = await tools<ThreadPage>("t3_thread_read", { environmentId, threadId, limit: 1 });
+    const projectId = thread.projectId;
+    const project = await tools<Project>("t3_project_read", { environmentId, projectId });
+    if (!projectId || project.id !== projectId || project.archivedAt || project.deletedAt ||
+        thread.threadId !== threadId || !writable(thread, projectId) ||
+        !samePath(thread.worktreePath ?? project.workspaceRoot, checkout)) {
+      throw new Error("Open a writable Codex or Claude thread in this checkout.");
+    }
+    console.error(`T3 project · ${label(project.title)} · ${label(environmentId)}\nCheckout · ${label(checkout)}`);
+    if (await ask("Allow Studio feedback on new designs here to start paid turns in their original T3 threads? Type yes to approve.") !== "yes") {
+      throw new Error("Canceled.");
+    }
+    // Store identity and transport only. The OAuth session belongs to mcp-remote.
+    const profile = { id: randomUUID(), checkout, environmentId, projectId, url: args.at(-1), npx: command === "npx" };
+    if (existsSync(path) && lstatSync(path).isFile()) {
+      const current = JSON.parse(readFileSync(path, "utf8"));
+      // Re-authenticating the same endpoint keeps existing designs attached.
+      if (current.checkout === checkout && current.environmentId === environmentId &&
+          current.projectId === projectId && current.url === profile.url && typeof current.id === "string") {
+        profile.id = current.id;
+      }
+    }
+    const tmp = join(folder, randomUUID());
+    writeFileSync(tmp, JSON.stringify(profile), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, path);
+    console.log("Automatic T3 delivery enabled for new designs in this checkout. Revoke with design connect t3 --forget.");
+  } finally { await client.close(); }
 }
 
 function allowPairing(thread: ThreadPage["thread"]) {
@@ -383,6 +445,7 @@ async function main([host, ...args]: string[]) {
     return;
   }
   const options = argumentsFor([host, ...args]);
+  if (options.auto || options.forget) return configureAuto(options);
   if (options.callback) return deliverCallback(options.callback);
   console.error("Connecting can deliver saved feedback and start paid model turns. Checkout · " + label(checkout));
   const task = await selectTask(options);

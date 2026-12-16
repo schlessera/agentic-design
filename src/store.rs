@@ -226,6 +226,21 @@ impl Store {
         load(&self.db.lock().unwrap(), task)
     }
 
+    pub fn origin_tasks(&self) -> Result<Vec<String>> {
+        if !self.home.join("t3").is_dir() {
+            return Ok(vec![]);
+        }
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare(
+            "SELECT id FROM tasks WHERE json_extract(state,'$.autoOrigin') IS NOT NULL
+             AND EXISTS (SELECT 1 FROM json_each(state,'$.events') WHERE
+               json_extract(value,'$.originStatus') IS NOT NULL AND json_extract(value,'$.status')='saved')",
+        )?;
+        Ok(query
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn agent_busy(&self) -> Result<bool> {
         let db = self.db.lock().unwrap();
         let links = self.links.lock().unwrap();
@@ -374,7 +389,30 @@ impl Store {
         }
     }
 
+    pub fn seal(&self, t: &Task, r: &Revision, dest: &Path) -> Result<()> {
+        let base = t.revision(r.base_id.as_ref().unwrap_or(&t.revisions[0].id))?;
+        let scope = r.working_copy.as_ref().and_then(|d| d.scope.as_ref());
+        let parent = if r.refreshed {
+            base
+        } else {
+            r.parent
+                .as_ref()
+                .and_then(|id| t.revision(id).ok())
+                .unwrap_or(base)
+        };
+        source::seal(
+            &self.working_copy(t, r),
+            &self.snapshot(t, parent),
+            dest,
+            scope,
+        )
+    }
+
     pub fn bind(&self, input: &Value) -> Result<Task> {
+        self.bind_for_thread(input, None)
+    }
+
+    pub fn bind_for_thread(&self, input: &Value, thread: Option<&str>) -> Result<Task> {
         ensure!(
             input["trusted"] == true,
             "Project execution requires explicit trust"
@@ -384,6 +422,7 @@ impl Store {
         let automation = crate::policy::resolve(&self.home, &checkout, input)?;
         config["policy"] = automation["delegationPolicy"].clone();
         let mut t = Task::new(&config, checkout, String::new(), String::new())?;
+        t.auto_origin = thread.and_then(|id| crate::origin::binding(&self.home, &t, id));
         t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
         t.automation = automation;
         let dir = self.root(&t);
@@ -405,6 +444,7 @@ impl Store {
             }
         };
         fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+        t.input_scope = crate::scope::Scope::initial(&mut t, &rev.join("source"), &manifest);
         t.head = manifest.head;
         t.branch = crate::delivery::branch(&t.checkout)?;
         t.index = manifest.index;
@@ -434,6 +474,10 @@ impl Store {
             reply["diffPath"] = json!(self.root(t).join(&obs.attempt).join("changes.patch"));
         } else if r.editable() {
             reply["dir"] = json!(self.working_copy(t, r));
+            if let Some(scope) = r.working_copy.as_ref().and_then(|c| c.scope.as_ref()) {
+                reply["inputScope"] = json!(scope);
+            }
+            reply["editorId"] = json!(r.working_copy.as_ref().map_or(&r.id, |c| &c.id));
         }
         Ok(reply)
     }
@@ -465,12 +509,14 @@ impl Store {
         claim: Option<&str>,
     ) -> Result<Value> {
         let rid = arg(input, "revisionId")?;
-        let reply = task.review(input)?;
-        if input["passed"] == false {
+        let mut reply = task.review(input)?;
+        if reply["status"] == "failed" {
             // Correct the exact source the agent saw. Late edits to the
             // previous working directory must not sneak into the retry.
             let from = self.snapshot(task, task.revision(rid)?);
-            self.replace_editor(task, rid, claim, from)?;
+            let patch = from.with_file_name("changes.patch");
+            task.edit(rid)?.rejected_digest = Some(source::digest(&patch)?);
+            reply["correction"] = self.replace_editor(task, rid, claim, from)?;
         }
         Ok(reply)
     }
@@ -483,12 +529,17 @@ impl Store {
         from: PathBuf,
     ) -> Result<Value> {
         let copy = WorkingCopy {
+            scope: task
+                .revision(rid)?
+                .working_copy
+                .as_ref()
+                .and_then(|c| c.scope.clone()),
             id: id(),
             owner: claim.map(String::from),
         };
         let dir = self.root(task).join(&copy.id);
         fs::create_dir(&dir)?;
-        if let Err(error) = source::copy_tree(&from, &dir.join("source")) {
+        if let Err(error) = source::project(&from, &dir.join("source"), copy.scope.as_ref()) {
             let _ = fs::remove_dir_all(dir);
             return Err(error);
         }
@@ -548,6 +599,12 @@ impl Store {
                 let count = requested.or(e.count).unwrap_or(1);
                 ensure!((1..=26).contains(&count), "Choose 1 to 26 alternatives");
                 let refinement = e.case_id.is_some();
+                // A stale parent could turn a sibling added during refresh
+                // into a deletion, even if it is outside this editor's scope.
+                let current = &t.revisions[0].id;
+                let usable = |r: &Revision| {
+                    !r.superseded && (&r.id == current || r.base_id.as_ref() == Some(current))
+                };
                 let base = if refinement {
                     t.revision(
                         t.locked_id
@@ -566,9 +623,13 @@ impl Store {
                     t.revisions
                         .iter()
                         .rev()
-                        .find(|r| r.visible() && !r.superseded)
+                        .find(|r| r.visible() && usable(r))
                         .unwrap_or(&t.revisions[0])
                 };
+                ensure!(
+                    usable(base) && t.refresh["status"] != "building",
+                    "The source or direction changed. Choose the refreshed revision as baseId before reserving a round."
+                );
                 let (parent, prior_label) = (base.id.clone(), base.label.clone());
                 let round = t
                     .revisions
@@ -616,12 +677,15 @@ impl Store {
                 "A retry must reserve the original number of alternatives"
             );
             for key in &ids {
-                let r = t.edit(key)?;
+                let r = t.revision(key)?;
                 if r.working_copy.is_none()
                     && r.status == "draft"
                     && !self.root_for(task).join(key).join("source").exists()
                 {
+                    let scope = t.input_scope.clone();
+                    let r = t.edit(key)?;
                     r.working_copy = Some(WorkingCopy {
+                        scope,
                         id: r.id.clone(),
                         owner: claim.map(String::from),
                     });
@@ -643,7 +707,11 @@ impl Store {
             fs::create_dir_all(dir)?;
             let temp = tempfile::tempdir_in(dir)?;
             let staged = temp.path().join("source");
-            source::copy_tree(&self.snapshot(&snapshot, base), &staged)?;
+            source::project(
+                &self.snapshot(&snapshot, base),
+                &staged,
+                r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
+            )?;
             if let Err(e) = fs::rename(staged, &dest)
                 && !dest.is_dir()
             {
@@ -717,10 +785,60 @@ impl Store {
         })
     }
 
+    // Include the live host lease and receiver offers as well as durable task
+    // state. An unchanged database row alone can't describe a connected agent.
+    pub fn view_cursor(&self, t: &Task, private: bool, activity: &Option<Value>) -> Result<String> {
+        let links = self.links.lock().unwrap();
+        let connected = active_claim(&links, t).is_some();
+        let offers = links
+            .values()
+            .filter(|link| link.active() && link.offers.contains(&t.id))
+            .count();
+        drop(links);
+        let mut hash = Sha256::new();
+        let auto = crate::origin::active(&self.home, t);
+        serde_json::to_writer(
+            &mut hash,
+            &(&self.boot, t, private, connected, offers, activity, auto),
+        )?;
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    // The Studio picker needs a name, first brief and live project status.
+    // Do not materialize captures, preview grants or the remaining conversation.
+    pub fn project_row(&self, t: &Task) -> Result<Value> {
+        let connected = active_claim(&self.links.lock().unwrap(), t).is_some();
+        let mut row = json!({
+            "id":t.id,"name":t.name,"checkout":t.checkout,"story":t.story,"host":t.host,
+            "standalone":t.standalone,"connected":connected,"lockedId":t.locked_id,
+            "autoDelivery":crate::origin::active(&self.home, t),
+            "events":t.events.first().map(|e|json!({"text":e.text})).into_iter().collect::<Vec<_>>(),
+        });
+        if t.integration.is_object() {
+            row["integration"] = json!({
+                "targetTaskId":t.integration["targetTaskId"],"active":t.integration["active"],
+                "missing":t.integration["missing"]
+            });
+            crate::project::describe_status(self, t, &mut row)?;
+        }
+        if !t.standalone {
+            // A missing build profile must not hide an otherwise readable project.
+            let _ = crate::offload::describe(&self.home, &t.checkout, &mut row);
+        }
+        Ok(row)
+    }
+
     pub fn view(&self, t: &Task, private: bool) -> Result<Value> {
         let mut v = json!(t);
+        v.as_object_mut().unwrap().remove("autoOrigin");
+        if t.auto_origin.is_some() && crate::origin::active(&self.home, t) {
+            v["autoDelivery"] = json!(true);
+        }
         v.as_object_mut().unwrap().remove("handoff");
         v.as_object_mut().unwrap().remove("listenerKey");
+        if !private {
+            v.as_object_mut().unwrap().remove("originCheckout");
+        }
         if t.handoff.is_some() {
             v["transferred"] = json!(true);
         }
@@ -730,6 +848,7 @@ impl Store {
         for event in v["events"].as_array_mut().unwrap() {
             event.as_object_mut().unwrap().remove("receivedBy");
             event.as_object_mut().unwrap().remove("requestHash");
+            event.as_object_mut().unwrap().remove("requestAliases");
         }
         let links = self.links.lock().unwrap();
         let connected = active_claim(&links, t).is_some();
@@ -760,6 +879,7 @@ impl Store {
             .zip(&t.revisions)
         {
             row.as_object_mut().unwrap().remove("workingCopy");
+            row.as_object_mut().unwrap().remove("rejectedDigest");
             if r.visible()
                 && let (Some(a), Some(path)) = (&r.attempt, &r.preview)
             {
@@ -814,6 +934,9 @@ impl Store {
             v["framework"] = json!(r.framework);
             v["explorer"] = json!(r.explorer);
             v["simulated"] = json!(r.simulated);
+            if t.locked_id.as_ref() == Some(&r.id) && !r.superseded && r.status == "ready" {
+                v["coverage"] = t.coverage(r);
+            }
         }
         for (row, case) in v["cases"].as_array_mut().unwrap().iter_mut().zip(&t.cases) {
             if let Some(key) = &case.revision_id
@@ -1245,6 +1368,7 @@ mod tests {
             let mut task = Task::new(&json!({}), root.clone(), "base".into(), "index".into())?;
             task.id = "picker".into();
             let mut first = Revision::draft("1a".into(), Some(task.revisions[0].id.clone()));
+            first.base_id = Some(task.revisions[0].id.clone());
             first.id = "first".into();
             first.status = "ready".into();
             first.attempt = Some(id());

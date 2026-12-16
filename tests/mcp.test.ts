@@ -126,3 +126,59 @@ test('stdio MCP and CLI share tasks, receipts and rendered evidence without gran
     assert.equal((await call('design_call', {operation:'feedback.submit', input:args})).isError, true)
   }
 })
+
+test('MCP compact receipts, scoped discovery, labelled unique images and full history on demand',async t=>{
+  const p=pilot()
+  t.after(()=>p.cleanup())
+  p.env.DESIGN_STORYBOOK_ADAPTER='adapters/explorers/build.ts'
+  writeFileSync(resolve(p.checkout,'index.html'),'<button>Original</button>')
+  const task=await p.call('task.bind',{checkout:p.checkout,trusted:true,delegate:true,
+    story:'auto',brief:'Tighten the label',baseline:false})
+  const taskId=task.id
+  const client=new Client({name:'compact-fixture',version:'1'})
+  await client.connect(new StdioClientTransport({command:p.env.DESIGN_BIN,args:['mcp'],cwd:p.checkout,
+    env:{DESIGN_HOME:p.env.DESIGN_HOME}}))
+  t.after(()=>client.close())
+  async function call(op:string,input:object={taskId}) {
+    const result=CallToolResultSchema.parse(await client.callTool({name:'design_'+op,arguments:{...input}}))
+    assert.ok(!result.isError,JSON.stringify(result.content.filter(c=>c.type==='text')).slice(0,320))
+    return {row:result.structuredContent as Record<string,any>,images:result.content.filter(c=>c.type==='image')}
+  }
+  const link=await call('task_link',{taskId,local:true})
+  assert.equal(link.row.link.status,'local')
+  assert.doesNotMatch(JSON.stringify(link.row),/#pair|127\.0\.0\.1/)
+  const list=await call('task_list',{})
+  assert.equal(list.row.tasks[0].brief,'Tighten the label')
+  assert.ok(!list.row.tasks[0].revisions)
+  const {row:slot}=await call('round_reserve',{taskId,eventId:task.events[0].id,requireScreen:true})
+  writeFileSync(resolve(slot.dir,'index.html'),'<button>Label</button>')
+  const ref={taskId,revisionId:slot.id}
+  const {row:built,images}=await call('preview_build',{...ref,editorId:slot.editorId})
+  assert.equal(images.length,1)
+  assert.equal(built.screenSameImageAs,built.observationId)
+  assert.notEqual(built.screenObservationId,built.observationId)
+  const {row:pending}=await call('task_get')
+  assert.deepEqual(pending.revisions.at(-1).reviewInput,built.reviewInput)
+  await call('review_record',{taskId,...built.reviewInput,screenPassed:true,note:'Fitted label'})
+  const {row:lock}=await call('direction_lock',ref)
+  assert.equal(lock.lockedId,slot.id)
+  assert.ok(!lock.revisions)
+  const cases=Array.from({length:12},(_,i)=>({id:'case-'+i,title:'Label '+i}))
+  const {row:inventory}=await call('state_inventory',{taskId,cases})
+  assert.ok(!inventory.events)
+  const {row:captures,images:batch}=await call('state_captureBatch',{...ref,caseIds:inventory.cases.map((c:any)=>c.id)})
+  assert.equal(batch.length,1)
+  const [first,...rest]=captures.results.map(({caseId,observationId}:any)=>({caseId,observationId,note:'Fits',passed:true}))
+  const {row:one}=await call('state_review',{...ref,...first})
+  assert.equal(one.status,'ready')
+  assert.ok(!one.revisions)
+  const {row:many}=await call('state_reviewBatch',{...ref,reviews:rest})
+  assert.deepEqual(many.gaps,[])
+  const {row:compact}=await call('task_get')
+  const {row:full}=await call('task_get',{taskId,detail:'full'})
+  assert.ok(full.revisions.at(-1).observations.length>=13)
+  assert.ok(compact.revisions.at(-1).observations.length<=2)
+  assert.ok(JSON.stringify(compact).length<JSON.stringify(full).length/2)
+  t.diagnostic('task.get summary '+JSON.stringify(compact).length+' characters, full '+JSON.stringify(full).length+
+    ', review receipt '+JSON.stringify(one).length)
+})

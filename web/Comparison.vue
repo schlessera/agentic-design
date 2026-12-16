@@ -8,7 +8,7 @@ import {
 } from '@lucide/vue'
 import type { ComparisonSettings, ObservationContext, Revision, Story, Task, Theme } from '../sdk/client'
 import { connectPreview, themedUrl } from '../sdk/explorer'
-import type { PreviewAction, Selection } from '../sdk/explorer'
+import type { MismatchReason, PreviewAction, Selection } from '../sdk/explorer'
 import { exploration, layout, settings, stateTiles, type Tile } from './board'
 import { builtOn } from './labels'
 import type { Activity } from './activity'
@@ -211,6 +211,7 @@ function canCapture(tile: Tile) {
   return loaded.value.get(tile.key) === mountId(tile) && (!tile.state?.steps?.length || replayed.value.has(tile.key))
 }
 const warnings = ref(new Map<string, string>())
+const mismatches = new Map<string, MismatchReason>()
 const selection = computed(() => !props.stateMode && !props.task.options?.archive ? props.task.viewSettings?.selection : null)
 const restored = ref(new Map<string, true | string>())
 const selectionResult = computed(() => {
@@ -254,8 +255,8 @@ function enqueue(key: string, actions: PreviewAction[]) {
     return
   }
   queues.set(key, actions.slice())
-  warnings.value.set(key, 'Waiting for match')
-  bridge.send(actions[0])
+  if (!mismatches.has(key)) warnings.value.set(key, 'Waiting for match')
+  bridge.send(actions[0], props.stateMode)
 }
 function detach(key: string) {
   bridges.get(key)?.dispose()
@@ -263,6 +264,7 @@ function detach(key: string) {
   loaded.value.delete(key)
   ready.value.delete(key)
   warnings.value.delete(key)
+  mismatches.delete(key)
   restored.value.delete(key)
   actions.delete(key)
   replayed.value.delete(key)
@@ -363,20 +365,25 @@ function attach(event: Event, tile: Tile) {
     restored(result) {
       if (live()) restored.value.set(key,result)
     },
-    mismatch(reason) {
-      props.track('preview.mismatch', {revisionId:tile.revision?.id,failed:true})
-      warn(reason)
+    mismatch(message, reason) {
+      if (!live() || !props.stateMode && !controls.value.sync) return
+      if (mismatches.get(key) !== reason) {
+        props.track('preview.mismatch', {revisionId:tile.revision?.id,failed:true,reason})
+        mismatches.set(key, reason)
+      }
+      warn(message)
     },
     synced(success) {
       const queue = queues.get(key)
       if (!queue) return
-      if (!success) { queues.delete(key); warn('Interaction differs'); return }
+      if (!success) { queues.delete(key); return }
       const action = queue.shift()
       if (action && !props.stateMode) remember(key,action)
-      if (queue.length) return bridge.send(queue[0])
+      if (queue.length) return bridge.send(queue[0], props.stateMode)
       queues.delete(key)
       if (props.stateMode) replayed.value.add(key)
       warnings.value.delete(key)
+      mismatches.delete(key)
     },
     theme(applied) { if (!applied) warn('Theme unavailable') },
   })
@@ -400,7 +407,12 @@ const appliedThemes = new Map<string, Theme | undefined>()
 watch(() => controls.value.sync, sync => {
   if (props.stateMode) return
   warnings.value.clear()
-  if (!sync) { history.clear(); queues.clear() }
+  mismatches.clear()
+  if (!sync) {
+    history.clear()
+    queues.clear()
+    for (const bridge of bridges.values()) bridge.cancelSync()
+  }
 })
 watch(() => props.active, active => {
   if (!active) inspect(false)

@@ -122,7 +122,7 @@ design new react-ui-sdk --trust
 To run project dependency installs, preview builds, and verification commands inside a local Linux Docker container while keeping Chromium and your coding agent on the host, build the preview image once:
 
 ```sh
-docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:1 "$APP"
+docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:2 "$APP"
 ```
 
 Then select **Docker only** in Studio or set `"execution": "container"` in `.agentic-design/project.json`.

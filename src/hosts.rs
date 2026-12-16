@@ -41,6 +41,13 @@ fn available(task: &Task) -> Result<()> {
         "The original trusted checkout is unavailable"
     );
     policy::can_dispatch(&task.automation)?;
+    ensure!(
+        !task
+            .events
+            .iter()
+            .any(|e| e.status == "saved" && e.origin_status.as_deref() == Some("queued")),
+        "Feedback is already queued in T3. Wait for the original thread to receive it."
+    );
     if let Some(event) = task.events.iter().find(|e| e.status != "acted") {
         check_dispatch(task, event)?;
     }
@@ -293,13 +300,20 @@ impl Hosts {
                 }
                 let bound = store.update(key, |t| {
                     available(t)?;
+                    let path = checkout.canonicalize()?;
                     ensure!(
-                        checkout.is_absolute() && checkout.canonicalize()? == t.checkout,
+                        checkout.is_absolute()
+                            && (path == t.checkout
+                                || host == "t3" && t.origin_checkout.as_ref() == Some(&path)),
                         "Attach from the original checkout"
                     );
                     t.host = host.into();
                     t.session_id = session_id.into();
                     t.marker = marker.into();
+                    t.auto_origin = None;
+                    for event in &mut t.events {
+                        event.origin_status = None;
+                    }
                     t.mode = mode.into();
                     t.workspace_pi = workspace;
                     Ok(t.clone())

@@ -147,7 +147,8 @@ for (const [simulated,realApp] of [[false,true],[true,false],[true,true]]) {
     await assert.rejects(record(),/Review Current/)
     const obs = (view:string) => current.observations.find((o:{view:string})=>o.view===view).id
     const review = {...ref,observationId:obs('component'),note:'private assessment'}
-    await call('review.record',{...review,screenObservationId:obs('screen')})
+    await assert.rejects(call('review.record',{...review,screenObservationId:obs('screen')}),/screenPassed/)
+    await call('review.record',{...review,screenObservationId:obs('screen'),screenPassed:true})
     const report = {...review,choice:'Keep',reason:'Fits',uncertainty:'Other languages'}
     await call('policy.inspect',{...report,passed:false})
     await assert.rejects(record(),/Inspection is outstanding/)

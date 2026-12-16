@@ -6,6 +6,9 @@ export type Example = {id:string; title:string; path:string; screenPath?:string;
 export type Options = {
   explorer?: Explorer
   package?: string
+  fullProject?: boolean
+  workspaceFilters?: string[]
+  staticPackage?: boolean
   component?: string
   exportName?: string
   theme?: 'light'|'dark'|'system'
@@ -15,6 +18,7 @@ export type Options = {
   useApp?: boolean
 }
 export type Built = {
+  viewport?: {width:number;height:number}
   path:string
   screenPath?:string
   catalog:Example[]

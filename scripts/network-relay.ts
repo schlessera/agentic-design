@@ -19,6 +19,8 @@ const poll = z.strictObject({
 })
 const reply = z.strictObject({session:hex, requestId:hex, result:z.unknown().optional(), error:z.string().max(4096).optional()})
 const view = z.looseObject({
+  feature:z.string().optional(), standalone:z.boolean().optional(), decision:z.string().optional(), lockedId:hex.nullish(),
+  autoDelivery:z.boolean().optional(),previewBuild:z.object({server:z.string(),profile:z.string()}).optional(),
   id:hex, name:z.string(), checkout:z.string(), story:z.string(), host:z.enum(['cli','t3','pi']),
   events:z.array(z.looseObject({id:hex,text:z.string()})), revisions:z.array(z.looseObject({id:hex,label:z.string()})),
 })
@@ -26,7 +28,10 @@ const snapshot = z.strictObject({share:grant,task:view})
 const absent = () => new HttpError(404,'This worker task is no longer shared.')
 const offline = () => new HttpError(503,'Worker disconnected. Check the task on reconnect before retrying.')
 const lease = 8_000
-type Entry = {share:LocalShare, task?:z.infer<typeof view>, saved?:string, refreshed?:number, fetching?:boolean, sequence?:number, failed?:boolean}
+type Entry = {
+  share:LocalShare, task?:z.infer<typeof view>, saved?:string, refreshed?:number, fetching?:boolean,
+  sequence?:number, failed?:boolean, published?:boolean, lastFull?:number, reads?:Map<string,Promise<any>>,
+}
 type Pending = {
   entry:Entry, owner?:string, work:Work, sent?:number, finish:(err?:Error,result?:any)=>void,
 }
@@ -142,6 +147,8 @@ export class Relay {
       entry.task = task
     }
     entry.refreshed = Date.now()
+    entry.lastFull = entry.refreshed
+    entry.published = true
     entry.sequence = sequence
   }
   private refresh(link:Link,entry:Entry) {
@@ -149,8 +156,15 @@ export class Relay {
     entry.fetching = true
     entry.refreshed = Date.now()
     const sequence = ++this.sequence
-    this.request(link,entry,{kind:'studio',op:'task.get',input:{taskId:entry.share.id,watch:false}})
-      .then(result=>{ this.remember(entry,result,sequence); entry.failed = false })
+    const cursor = entry.task?.cursor
+    const ifCursor = entry.published && Date.now() - (entry.lastFull ?? 0) < 60_000 &&
+      typeof cursor === 'string' && /^[a-f0-9]{64}$/.test(cursor) ? cursor : ''
+    this.request(link,entry,{kind:'studio',op:'task.get',input:{taskId:entry.share.id,watch:false},ifCursor})
+      .then(result=>{
+        if (!ifCursor || result?.unchanged !== true || result.cursor !== ifCursor)
+          this.remember(entry,result,sequence)
+        entry.failed = false
+      })
       .catch(error=>{
         // Keep the last complete view. The next listing retries, log once per outage.
         if (link.session && !entry.failed) record('worker.refresh',{source:'server',deviceId:link.device.id,
@@ -166,10 +180,11 @@ export class Relay {
     return {...task,id:share.id,connected:online && task.connected,
       worker:{id:link.device.id,name:link.device.name,taskId:share.taskId,online,allowApply:share.allowApply}}
   }
-  list() {
+  list(checkout?:string) {
     this.expire()
     const tasks = []
     for (const link of this.links.values()) for (const entry of link.entries.values()) {
+      if (checkout !== undefined && entry.task && entry.task.checkout !== (checkout.replace(/\/+$/,'') || '/')) continue
       if (Date.now() - (entry.refreshed ?? 0) > 5000) this.refresh(link,entry)
       if (entry.task) tasks.push(this.project(link,entry,entry.task))
     }
@@ -182,9 +197,32 @@ export class Relay {
     if (!link || !entry) throw absent()
     const get = work.kind !== 'asset' && work.op === 'task.get'
     if (get && (!link.session || link.draining) && entry.task) return this.project(link,entry,entry.task)
+    // Reuse only equivalent concurrent browser polls from the same authorized
+    // reviewer. Explicit refreshes and reads following writes always go through.
+    if (get && work.kind === 'studio' && work.ifCursor && Object.keys(work.input).length === 1 &&
+        work.input.taskId === id && /^[a-f0-9]{64}$/.test(work.ifCursor)) {
+      const key = owner + ':' + work.ifCursor
+      const reads = entry.reads ??= new Map()
+      const active = reads.get(key)
+      if (active) return active
+      const pending = this.dispatch(link,entry,work,owner,get)
+      reads.set(key,pending)
+      try { return await pending } finally { reads.delete(key) }
+    }
+    if (work.kind !== 'asset') entry.reads = undefined
+    try { return await this.dispatch(link,entry,work,owner,get) }
+    finally { if (!get && work.kind !== 'asset') entry.reads = undefined }
+  }
+
+  private async dispatch(link:Link,entry:Entry,work:Work,owner:string,get:boolean) {
     const sequence = ++this.sequence
     const result = await this.request(link,entry,work,owner)
     if (work.kind === 'asset') return result
+    if (get && work.kind === 'studio' && work.ifCursor && result?.unchanged === true && result.cursor === work.ifCursor) {
+      if (entry.task && (!link.session || link.draining)) return this.project(link,entry,entry.task)
+      entry.refreshed = Date.now()
+      return {unchanged:true,cursor:work.ifCursor,worker:{online:true}}
+    }
     if (get || result?.id === entry.share.taskId && Array.isArray(result.revisions)) {
       if (work.kind === 'studio') this.remember(entry,result,sequence)
       return this.project(link,entry,view.parse(result))
@@ -197,7 +235,7 @@ export class Relay {
       const next = index < 0 ? [...events,result] : events.map((e,i)=>i === index ? result : e)
       this.remember(entry,{...entry.task,events:next},++this.sequence)
     }
-    if (result?.taskId === entry.share.taskId) result.taskId = id
+    if (result?.taskId === entry.share.taskId) result.taskId = entry.share.id
     return result
   }
 
@@ -205,6 +243,15 @@ export class Relay {
     if (device.role !== 'worker' || !device.share) throw new HttpError(403,'Requires a worker invitation with --share')
     this.expire()
     const link = this.link(device)
+    if (action === 'link') {
+      const {id} = grant.pick({id:true}).parse(body)
+      if (!id.startsWith('w-' + device.id + '-')) throw absent()
+      if (!link.session || link.draining) return {status:'offline'}
+      const entry = link.entries.get(id)
+      if (!entry) link.wake?.() // Pick up a newly issued grant immediately.
+      else if (!entry.published) this.refresh(link,entry)
+      return {status:entry?.published ? 'ready' : 'pending'}
+    }
     if (action === 'remove') {
       const {id} = grant.pick({id:true}).parse(body)
       this.remove(link,id)
@@ -249,6 +296,7 @@ export class Relay {
     for (const share of shares) {
       const entry = link.entries.get(share.id) ?? {share}
       link.entries.set(share.id,entry)
+      if (joined) entry.published = false
       if (joined || !entry.task && Date.now() - (entry.refreshed ?? 0) > 5000) this.refresh(link,entry)
     }
     // A lost response is ambiguous. Fail the caller and let it inspect

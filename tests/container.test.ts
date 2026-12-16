@@ -99,7 +99,7 @@ test('AC56 · verification rechecks isolation before running project commands', 
   writeFileSync(join(draft.dir,'index.html'),'<button>Select</button>')
   const built = await p.call('preview.build',ref)
   assert.equal(built.execution,'native')
-  await p.call('review.record',{...ref,observationId:built.observationId,screenObservationId:built.screenObservationId,note:'Both views match'})
+  await p.call('review.record',{...ref,observationId:built.observationId,screenObservationId:built.screenObservationId,screenPassed:true,note:'Both views match'})
   const locked = await p.call('direction.lock',ref)
   for (const {id:caseId} of locked.cases) {
     const {observationId} = await p.call('state.capture',{...ref,caseId})

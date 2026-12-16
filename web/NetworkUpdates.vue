@@ -78,7 +78,8 @@ async function refresh(version?:string) {
   } finally {
     if (ticket === sequence) {
       sending.value = false
-      schedule(disconnected.value || error.value || state.value?.running ? 1800 : open.value ? 4000 : 12_000)
+      schedule(disconnected.value || error.value || state.value?.running ? 1800
+        : open.value ? 4000 : active ? 12_000 : document.hidden ? 60_000 : 30_000)
     }
   }
 }
@@ -116,8 +117,20 @@ function interaction(event:Event) {
   lastActive = Date.now()
   if (!sending.value && lastActive - lastSignal > 4000) refresh()
 }
+function wake() {
+  if (!sending.value && !document.hidden) schedule(100)
+}
+function previewFocus() {
+  // Focus crossing the iframe boundary does not deliver a pointer event
+  // to Studio. Renew its interaction lease before an idle restart.
+  if (!sending.value) schedule(100)
+}
 onMounted(() => {
   refresh()
+  document.addEventListener('visibilitychange',wake)
+  window.addEventListener('focus',wake)
+  window.addEventListener('online',wake)
+  window.addEventListener('blur',previewFocus)
   document.addEventListener('keydown',interaction,true)
   document.addEventListener('pointerdown',interaction,true)
   document.addEventListener('input',interaction,true)
@@ -126,6 +139,10 @@ onUnmounted(() => {
   sequence++
   clearTimeout(timer)
   clearTimeout(closeTimer)
+  document.removeEventListener('visibilitychange',wake)
+  window.removeEventListener('focus',wake)
+  window.removeEventListener('online',wake)
+  window.removeEventListener('blur',previewFocus)
   document.removeEventListener('keydown',interaction,true)
   document.removeEventListener('pointerdown',interaction,true)
   document.removeEventListener('input',interaction,true)

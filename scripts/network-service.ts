@@ -82,6 +82,18 @@ function existing(role:Role, path:string) {
   throw new Error('Refusing to modify an unmanaged or edited service file at ' + path)
 }
 
+// Only consult the generated user unit for an explicitly named server. Its
+// home is a candidate until the running gateway has confirmed the origin.
+export function installedServerHome() {
+  if (process.platform !== 'linux') return
+  const config = absolute(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'XDG_CONFIG_HOME')
+  const unit = existing('server',join(config,'systemd/user/agentic-design-server.service'))
+  const value = /^Environment=("DESIGN_HOME=.*")$/m.exec(unit)?.[1]
+  if (!value) return
+  const setting = JSON.parse(value).replaceAll('%%','%')
+  if (quote(setting) === value) return absolute(setting.slice('DESIGN_HOME='.length),'DESIGN_HOME')
+}
+
 function write(path:string, before:string, after:string) {
   mkdirSync(dirname(path), {recursive:true, mode:0o700})
   const tmp = path + '.' + randomUUID()

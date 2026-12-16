@@ -242,7 +242,7 @@ fn original_view(
     Ok(value)
 }
 
-pub fn describe(store: &Store, task: &Task, private: bool, view: &mut Value) -> Result<()> {
+pub fn describe_status(store: &Store, task: &Task, view: &mut Value) -> Result<()> {
     if task.integration["active"] == true
         && task.integration["missing"] != true
         && let Some(patch) = task.integration["patchId"].as_str()
@@ -258,6 +258,11 @@ pub fn describe(store: &Store, task: &Task, private: bool, view: &mut Value) -> 
             view["integration"]["missing"] = json!(true);
         }
     }
+    Ok(())
+}
+
+pub fn describe(store: &Store, task: &Task, private: bool, view: &mut Value) -> Result<()> {
+    describe_status(store, task, view)?;
     if let Some(key) = task.integration["sourceTaskId"].as_str() {
         let source = store.get(key)?;
         let revision = source.revision(arg(&task.integration, "revisionId")?)?;

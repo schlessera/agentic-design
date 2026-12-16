@@ -69,12 +69,13 @@ impl Target {
         task: &Task,
         revision: &Revision,
         folder: &Path,
+        options: &Value,
     ) -> Result<Command> {
         fs::write(
             folder.join("build.json"),
             serde_json::to_vec(&json!({
                 "permission":self.id,"checkout":task.checkout,"taskId":task.id,
-                "revisionId":revision.id,"attempt":revision.attempt,"story":task.story,"options":task.options
+                "revisionId":revision.id,"attempt":revision.attempt,"story":task.story,"options":options
             }))?,
         )?;
         let mut cmd = Command::new("node");
@@ -124,6 +125,13 @@ impl Target {
             );
             crate::refresh::ensure_current(store, task)?;
         }
-        crate::source::verify_tree(&store.working_copy(task, revision), snapshot)
+        crate::source::verify_projection(
+            &store.working_copy(task, revision),
+            snapshot,
+            revision
+                .working_copy
+                .as_ref()
+                .and_then(|d| d.scope.as_ref()),
+        )
     }
 }

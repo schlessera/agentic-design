@@ -106,7 +106,7 @@ export async function smoke(archive: string) {
       const inspected=call('preview.foundations',{taskId,revisionId})
       assert.ok(inspected.foundations.controls.length)
       call('review.record',{taskId,revisionId,observationId:build.observationId,
-        screenObservationId:build.screenObservationId,note:'Installation fixture. Verified the bundled preview and controls.'})
+        screenObservationId:build.screenObservationId,screenPassed:true,note:'Installation fixture. Verified the bundled preview and controls.'})
       const comparison=JSON.parse(run('design','compare',taskId,'1'))
       assert.equal(comparison.tiles[0].revisionId,revisionId)
       assert.equal(comparison.tiles[0].label,'1a')

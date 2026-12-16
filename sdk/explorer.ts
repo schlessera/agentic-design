@@ -35,12 +35,23 @@ export interface Foundations {
   controls: {id:number; role:string; state:string; label:string; component?:string;
     width:number; height:number; padding:string; radius:string; color:string; background:string}[]
 }
+export type MismatchReason = 'incompatible' | 'missing' | 'ambiguous' | 'unavailable' | 'unobserved' | 'timeout' | 'invalid' | 'replay'
+const mismatchReasons = new Map<string, MismatchReason>([
+  ['This preview uses different controls', 'incompatible'],
+  ['No matching control in this view', 'missing'],
+  ['More than one control matches', 'ambiguous'],
+  ['Option unavailable', 'unavailable'],
+  ['No observable result for this control', 'unobserved'],
+  ['This control did not reach the same state', 'unobserved'],
+  ['Preview did not confirm the action', 'timeout'],
+  ['Invalid action', 'invalid'],
+])
 export type PreviewHandlers = {
   ready?(): void
   action?(action: PreviewAction): void
   selected?(selection: Selection): void
   escaped?(): void
-  mismatch?(reason: string): void
+  mismatch?(message: string, reason: MismatchReason): void
   synced?(matched: boolean): void
   theme?(applied: boolean): void
   restored?(result: true | string): void
@@ -118,6 +129,14 @@ export function connectPreview(frame: HTMLIFrameElement, handlers: PreviewHandle
   const send = (kind: string, value: unknown) => {
     if (!disposed) port1.postMessage({ kind, value })
   }
+  function mismatch(value: unknown) {
+    // Neither warnings nor telemetry should copy arbitrary preview text.
+    if (typeof value === 'string') {
+      const reason = mismatchReasons.get(value)
+      if (reason) return handlers.mismatch?.(value, reason)
+    }
+    handlers.mismatch?.('Could not match this interaction', 'replay')
+  }
   port1.onmessage = ({ data }) => {
     if (disposed || !data || typeof data !== 'object') return
     const { kind, value } = data
@@ -155,23 +174,28 @@ export function connectPreview(frame: HTMLIFrameElement, handlers: PreviewHandle
         clearTimeout(pending.get(data.id))
         pending.delete(data.id)
         handlers.synced?.(value === true)
-        if (value !== true) handlers.mismatch?.(typeof value === 'string' ? value : 'Could not match this interaction')
+        if (value !== true) mismatch(value)
         break
       case 'mismatch':
-        if (typeof value === 'string') handlers.mismatch?.(value)
+        if (typeof value === 'string') mismatch(value)
     }
   }
   frame.contentWindow?.postMessage({ type: 'agentic-design/preview-v1' }, origin, [port2])
   return {
-    send(action: PreviewAction) {
+    send(action: PreviewAction, fixture = false) {
       if (disposed) return
       const id = ++next
       pending.set(id, window.setTimeout(() => {
         pending.delete(id)
         handlers.synced?.(false)
-        handlers.mismatch?.('Preview did not confirm the action')
+        mismatch('Preview did not confirm the action')
       }, 2500))
-      port1.postMessage({kind: 'apply', id, value: action})
+      port1.postMessage({kind: 'apply', id, value: action, fixture})
+    },
+    cancelSync() {
+      for (const timeout of pending.values()) clearTimeout(timeout)
+      pending.clear()
+      send('cancelSync', true)
     },
     inspect(enabled: boolean) { send('inspect', enabled) },
     foundations() {

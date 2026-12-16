@@ -35,6 +35,12 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    pub fn has_nested_packages(&self) -> bool {
+        self.files
+            .keys()
+            .any(|path| path != Path::new("package.json") && path.ends_with("package.json"))
+    }
+
     // Git recreates patched files under the service's private umask. Keep the
     // new baseline's permissions except for explicit Git executable changes.
     pub fn restore_replay_modes(&self, dest: &Path, numstat: &[u8]) -> Result<()> {
@@ -86,7 +92,7 @@ fn stamp(root: &Path) -> Result<(String, String)> {
     Ok((head.trim().into(), format!("{:x}", Sha256::digest(staged))))
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub fn digest(path: &Path) -> Result<String> {
     let mut sha = Sha256::new();
     io::copy(&mut fs::File::open(path)?, &mut sha)?;
     Ok(format!("{:x}", sha.finalize()))
@@ -112,7 +118,7 @@ fn check_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_entry(root: &Path, path: &Path, to: Option<&Path>) -> Result<String> {
+fn copy_entry(root: &Path, path: &Path, to: Option<&Path>, fingerprint: bool) -> Result<String> {
     check_path(path)?;
     let source = root.join(path);
     let meta = fs::symlink_metadata(&source)?;
@@ -138,7 +144,10 @@ fn copy_entry(root: &Path, path: &Path, to: Option<&Path>) -> Result<String> {
         source.display()
     );
     let file = if let Some(target) = target {
-        fs::copy(&source, &target)?;
+        independent_copy(&source, &target)?;
+        if !fingerprint {
+            return Ok(String::new());
+        }
         target
     } else {
         source
@@ -170,7 +179,7 @@ pub fn scan(root: &Path, dest: Option<&Path>) -> Result<Manifest> {
             Err(e) => return Err(e.into()),
             Ok(_) => {}
         }
-        let hash = copy_entry(root, path, dest)
+        let hash = copy_entry(root, path, dest, true)
             .with_context(|| format!("Capturing {}", path.display()))?;
         entries.insert(path.to_owned(), hash);
     }
@@ -213,34 +222,175 @@ pub fn verify(root: &Path, snapshot: &Manifest) -> Result<()> {
     Ok(())
 }
 
+// Writable copies must always own their inodes. Prefer copy-on-write where
+// supported and fall back to a normal copy on ext4 and across filesystems.
+fn independent_copy(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if fs::metadata(from)?.len() >= 65536 {
+        use std::os::fd::AsRawFd;
+        let src = fs::File::open(from)?;
+        let dst = fs::File::create_new(to)?;
+        // Both descriptors are held open throughout the ioctl.
+        if unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0 {
+            dst.set_permissions(src.metadata()?.permissions())?;
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let src = CString::new(from.as_os_str().as_bytes())?;
+        let dst = CString::new(to.as_os_str().as_bytes())?;
+        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+    }
+    fs::copy(from, to)?;
+    Ok(())
+}
+
 pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
-    fn visit(root: &Path, rel: &Path, to: &Path) -> Result<()> {
+    project(from, to, None)
+}
+
+pub fn project(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>) -> Result<()> {
+    fn visit(
+        root: &Path,
+        rel: &Path,
+        to: &Path,
+        scope: Option<&crate::scope::Scope>,
+    ) -> Result<()> {
         fs::create_dir(to.join(rel))?;
         for entry in fs::read_dir(root.join(rel))? {
             let entry = entry?;
             let path = rel.join(entry.file_name());
+            if scope.is_some_and(|s| !s.includes(&path)) {
+                continue;
+            }
             check_path(&path)?;
             if entry.file_type()?.is_dir() {
-                visit(root, &path, to)?;
+                visit(root, &path, to, scope)?;
             } else {
-                copy_entry(root, &path, Some(to))?;
+                copy_entry(root, &path, Some(to), false)?;
             }
         }
         Ok(())
     }
-    visit(&from.canonicalize()?, Path::new(""), to)
+    visit(&from.canonicalize()?, Path::new(""), to, scope)
+}
+
+// Build a complete immutable record from a possibly narrower editor. The
+// parent is the sealed source, never the checkout, editor or build workspace.
+// Files absent *inside* the projection are deletions. Outside it, keep the
+// exact parent bytes so an omitted package cannot become a patch deletion.
+pub fn seal(
+    draft: &Path,
+    parent: &Path,
+    dest: &Path,
+    scope: Option<&crate::scope::Scope>,
+) -> Result<()> {
+    fn visit(
+        draft: &Path,
+        parent: &Path,
+        to: &Path,
+        rel: &Path,
+        scope: Option<&crate::scope::Scope>,
+    ) -> Result<()> {
+        let names = |dir: &Path| -> Result<std::collections::BTreeSet<_>> {
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                return Ok(Default::default());
+            }
+            Ok(fs::read_dir(dir)?
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<io::Result<_>>()?)
+        };
+        fs::create_dir(to.join(rel))?;
+        let mut files = names(&draft.join(rel))?;
+        if let Some(scope) = scope {
+            for name in &files {
+                ensure!(
+                    scope.includes(&rel.join(name)),
+                    "File outside the selected package. Reopen with options.fullProject to expand the working copy."
+                );
+            }
+            for name in names(&parent.join(rel))? {
+                let path = rel.join(&name);
+                if !scope.includes(&path) {
+                    files.insert(name);
+                } else if scope.structural(&path) {
+                    ensure!(
+                        draft
+                            .join(&path)
+                            .symlink_metadata()
+                            .is_ok_and(|m| m.is_dir()),
+                        "Keep shared parent directories in the scoped draft. Use options.fullProject to restructure them."
+                    );
+                }
+            }
+        }
+        for file in files {
+            let path = rel.join(file);
+            check_path(&path)?;
+            let retained = scope.is_some_and(|s| !s.includes(&path));
+            let root = if retained { parent } else { draft };
+            let source = root.join(&path);
+            let meta = source.symlink_metadata()?;
+            if meta.is_dir() {
+                visit(draft, parent, to, &path, scope)?;
+                continue;
+            }
+            let original = parent.join(&path);
+            let target = to.join(&path);
+            if meta.is_file()
+                && (retained
+                    || parent == draft
+                    || (original.symlink_metadata().is_ok_and(|m| {
+                        m.is_file()
+                            && m.len() == meta.len()
+                            && m.permissions() == meta.permissions()
+                    }) && original.canonicalize()? == original
+                        && source.canonicalize()? == source
+                        && digest(&source)? == digest(&original)?))
+                && fs::hard_link(&original, &target).is_ok()
+            {
+                continue;
+            }
+            copy_entry(root, &path, Some(to), false)?;
+        }
+        Ok(())
+    }
+    ensure!(
+        draft.is_dir()
+            && draft.canonicalize()? == draft
+            && parent.is_dir()
+            && parent.canonicalize()? == parent,
+        "Missing draft or sealed parent"
+    );
+    visit(draft, parent, dest, Path::new(""), scope)
 }
 
 // A remote job may be running while an agent continues editing a draft.
 // Compare the exact files and modes against the sealed attempt before review.
-pub fn verify_tree(draft: &Path, snapshot: &Path) -> Result<()> {
-    fn check(draft: &Path, snapshot: &Path, relative: &Path) -> Result<()> {
+pub fn verify_projection(
+    draft: &Path,
+    snapshot: &Path,
+    scope: Option<&crate::scope::Scope>,
+) -> Result<()> {
+    fn check(
+        draft: &Path,
+        snapshot: &Path,
+        relative: &Path,
+        scope: Option<&crate::scope::Scope>,
+    ) -> Result<()> {
         let names = |path: &Path| {
             fs::read_dir(path.join(relative))?
                 .map(|entry| entry.map(|e| e.file_name()))
                 .collect::<io::Result<std::collections::BTreeSet<_>>>()
         };
-        let files = names(snapshot)?;
+        let mut files = names(snapshot)?;
+        if let Some(s) = scope {
+            files.retain(|n| s.includes(&relative.join(n)));
+        }
         ensure!(
             names(draft)? == files,
             "Draft files changed during the server build"
@@ -253,17 +403,35 @@ pub fn verify_tree(draft: &Path, snapshot: &Path) -> Result<()> {
                 "Draft structure changed during the server build"
             );
             if dir {
-                check(draft, snapshot, &path)?;
+                check(draft, snapshot, &path, scope)?;
             } else {
                 ensure!(
-                    copy_entry(draft, &path, None)? == copy_entry(snapshot, &path, None)?,
+                    copy_entry(draft, &path, None, true)?
+                        == copy_entry(snapshot, &path, None, true)?,
                     "Draft changed during the server build"
                 );
             }
         }
         Ok(())
     }
-    check(draft, snapshot, Path::new(""))
+    check(draft, snapshot, Path::new(""), scope)
+}
+
+// Only after durable acceptance. Retain any late edits, unexpected files or
+// permission changes. A different editor and the sealed tree are untouched.
+pub fn release_editor(draft: &Path, snapshot: &Path, scope: Option<&crate::scope::Scope>) {
+    if draft == snapshot || !draft.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let retired = draft.with_file_name(format!("released-{}", crate::model::id()));
+    if fs::rename(draft, &retired).is_err() {
+        return;
+    }
+    if verify_projection(&retired, snapshot, scope).is_ok() {
+        let _ = fs::remove_dir_all(&retired);
+    } else {
+        let _ = fs::rename(retired, draft);
+    }
 }
 
 /// Compute a checkout-relative binary patch without touching any user Git
