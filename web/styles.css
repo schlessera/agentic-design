@@ -70,6 +70,7 @@ i.online { background: #14a171; box-shadow: 0 0 0 3px #14a17116 }
 .surface:focus-visible { outline-offset: -3px }
 .surface[data-panning] { cursor: grabbing }
 .surface[data-panning] iframe, .hand-mode iframe { pointer-events: none }
+.tile-layer { position: absolute; inset: 0 }
 .tile { position: absolute; top: 0; left: 0; container-type: inline-size }
 .tile-bar { position: absolute; bottom: calc(100% + 10px); width: 100%; font-size: 14px; font-weight: 600 }
 .tile-label { letter-spacing: -.025em }
@@ -266,7 +267,7 @@ dialog .icon { margin-left: auto }
 .tile.locked.selected .window { outline: none }
 .tile.locked .code { color: white; background: #116744 }
 .warning { color: #984b0e }
-.lineage { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: none; stroke: #6483dc; stroke-width: 1.5; stroke-dasharray: 6 4 }
+.lineage { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; fill: none; stroke: #6483dc; stroke-width: 1.5; stroke-dasharray: 6 4 }
 .inspect-tip { position: absolute; z-index: 1; bottom: 76px; left: 50%; transform: translateX(-50%); font-size: 12px; color: #fff; background: #172242; padding: 7px 10px; text-align: center; border-radius: 7px; width: max-content; max-width: 95% }
 .open-chat { z-index: 3 }
 aside { z-index: 4 }

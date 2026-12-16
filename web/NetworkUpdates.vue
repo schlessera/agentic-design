@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { ArrowUpCircle, Check, CircleAlert, ExternalLink, Laptop, LoaderCircle, Server, X } from '@lucide/vue'
 import type { DesignClient } from '../sdk/client'
 import type { Fleet } from '../scripts/network-update'
@@ -7,13 +7,34 @@ import { message } from './labels'
 
 type Status = Awaited<ReturnType<Fleet['studio']>>
 type Machine = Status['server']
+const ReleaseNotes = defineAsyncComponent(() => import('./ReleaseNotes.vue'))
 const props = defineProps<{client:DesignClient}>()
+const emit = defineEmits<{studioUpdate:[version:string]}>()
 const state = shallowRef<Status>()
 const root = ref<HTMLElement>()
 const button = ref<HTMLButtonElement>()
 const open = ref(false), sending = ref(false), disconnected = ref(false)
 const error = ref('')
 const offered = computed(() => state.value?.offer)
+// Compare the runtime that served this document with the live server. A new
+// offer or a worker finishing its update doesn't change Studio's assets.
+const loaded = document.querySelector<HTMLMetaElement>('meta[name="design-studio-version"]')?.content ?? ''
+const stable = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}$/
+const studioUpdate = computed(() => {
+  const server = state.value?.server
+  if (disconnected.value || state.value?.running || !server?.online || server.phase !== 'current') return ''
+  const live = server.version ?? ''
+  return stable.test(loaded) && stable.test(live) && live.localeCompare(loaded,'en',{numeric:true}) > 0 ? live : ''
+})
+watch(studioUpdate,version => emit('studioUpdate',version))
+// Use GitHub's generated heading in the title row instead of repeating it.
+const changelog = computed(() => {
+  const notes = state.value?.release.notes ?? ''
+  const heading = /^## (What['’]s Changed)[ \t]*\n/i.exec(notes)
+  return heading
+    ? {title:heading[1],body:notes.slice(heading[0].length).trimStart()}
+    : {title:'What’s new',body:notes}
+})
 const allowed = computed(() => offered.value && state.value?.admin && !sending.value && !disconnected.value)
 const machines = computed(() => state.value ? [...state.value.workers,state.value.server] : [])
 const active = computed(() => machines.value.find(m => m.id === state.value?.next)
@@ -154,7 +175,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="root" class="updates" @mouseenter="show" @mouseleave="leave" @focusin="show" @focusout="leave"
+  <div ref="root" class="updates" :class="{announcing:studioUpdate}" @mouseenter="show" @mouseleave="leave" @focusin="show" @focusout="leave"
     @keydown.esc.stop.prevent="close">
     <button v-if="state" ref="button" class="icon trigger" :class="{available:offered, running:state.running}"
       :aria-expanded="open" :aria-label="label" aria-controls="network-update-details"
@@ -184,10 +205,10 @@ onUnmounted(() => {
         </li>
       </ul>
       <div v-if="state.release.url" class="changes">
-        <div class="row"><h3>What’s new</h3>
+        <div class="row"><h3>{{changelog.title}}</h3>
           <a :href="state.release.url" target="_blank" rel="noopener noreferrer">Full changelog <ExternalLink :size="12"/></a>
         </div>
-        <p v-if="state.release.notes" tabindex="0">{{state.release.notes}}</p>
+        <ReleaseNotes v-if="changelog.body" :notes="changelog.body"/>
         <p v-else>Couldn’t load the release notes. Check GitHub for details.</p>
       </div>
       <p v-if="error" role="alert" class="warning">{{error}}</p>
@@ -225,10 +246,14 @@ strong { font-weight:550 }
 .live { color:var(--blue) }
 .warning { color:#9c4a0b }
 .changes,.permission { border-top:1px solid var(--line); padding-top:12px }
-.changes p { white-space:pre-wrap; overflow-wrap:anywhere; max-height:148px; overflow:auto; scrollbar-width:thin; margin-top:7px }
+.changes p { margin-top:7px }
 a { margin-left:auto; color:var(--blue); gap:5px; font-size:12px; text-decoration:none }
 a:hover { text-decoration:underline }
 .primary { width:100%; margin-top:15px }
 [role=alert] { margin-top:12px }
-@media (max-width:640px) { section { position:fixed; right:10px; top:54px } }
+.announcing section { max-height:calc(100dvh - 68px - 6rem) }
+@media (max-width:640px) {
+  .updates { position:static }
+  section { right:10px; top:54px }
+}
 </style>

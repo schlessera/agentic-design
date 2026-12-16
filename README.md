@@ -7,7 +7,7 @@
 **A spatial design workspace driven by your coding agent.**  
 Compare live UI directions built from your real components, work through every state in place, and land one verified Git patch.
 
-[![Version](https://img.shields.io/badge/version-0.7.1-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
+[![Version](https://img.shields.io/badge/version-0.7.2-2f56d9?style=flat-square)](https://www.npmjs.com/package/@schlessera/agentic-design)
 [![License](https://img.shields.io/badge/license-Apache--2.0-14825b?style=flat-square)](LICENSE)
 [![Stack](https://img.shields.io/badge/React_%26_Vue-Storybook_%26_Histoire-334155?style=flat-square)](docs/product-spec.md)
 [![Platforms](https://img.shields.io/badge/macOS_%C2%B7_Linux_%C2%B7_WSL2-local_or_private_server-64748b?style=flat-square)](packaging/README.md)
