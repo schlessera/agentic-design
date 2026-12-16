@@ -115,7 +115,7 @@ if (process.env.DESIGN_EXPLORER_TESTS === '1') {
     checkCleanup(source,built.attempt)
     assert.deepEqual(readFileSync(built.diffPath,'utf8').match(/^diff --git .+$/gm),['diff --git a/action.js b/action.js'])
     await source.call('review.record',{taskId,revisionId,observationId:built.observationId,
-      screenObservationId:built.screenObservationId,note:'Both buttons increment with the shorter label'})
+      screenObservationId:built.screenObservationId,screenPassed:true,note:'Both buttons increment with the shorter label'})
     await source.call('direction.lock',{taskId,revisionId})
     const caseId = story
     const capture = await source.call('state.capture',{taskId,caseId})
@@ -156,7 +156,7 @@ if (process.env.DESIGN_EXPLORER_TESTS === '1') {
       }
       const evidence = (view:string) => alternative.observations.find(o=>o.kind==='render' && o.view===view)!.id
       await p.call('review.record',{taskId:id,revisionId:alternative.id,observationId:evidence('component'),
-        screenObservationId:evidence('screen'),note:'Both views show '+destination})
+        screenObservationId:evidence('screen'),screenPassed:true,note:'Both views show '+destination})
       execFileSync(p.env.DESIGN_BIN,['lock',id,'1a'],{env:p.env,input:'yes\n'})
       const fresh = await p.call('state.capture',{taskId:id,caseId})
       assert.equal(fresh.revisionId,alternative.id)

@@ -169,7 +169,7 @@ test("T3 can use installed mcp-remote. Wrong checkout, marker, host and invalid 
   await assert.rejects(exec(binary, [...args, "--url", "http://localhost:9000/mcp"], {
     cwd: p.checkout, env: { ...p.env, PATH: p.state },
   }), /Install mcp-remote/);
-  assert.equal(existsSync(join(p.env.DESIGN_HOME, "downloaded")), false);
+  assert.equal(existsSync(join(p.env.DESIGN_HOME!, "downloaded")), false);
   assert.equal((await p.call("task.get", { taskId })).host, "cli");
   writeFileSync(join(p.state, "mcp-remote"), `#!/bin/sh
 test "$1" = http://localhost:9000/mcp || exit 1

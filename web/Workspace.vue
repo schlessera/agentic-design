@@ -98,6 +98,14 @@ const archivePages = computed(() => pages.value.filter(p => p.path.toLowerCase()
 const globalGaps = computed(() => (archive.value?.gaps ?? []).filter(gap => !pages.value.some(p => gap.startsWith(p.path+' — '))))
 const observation = shallowRef<Observation>()
 const delivery = { saved: 'Saved', received: 'Received', acted: 'Acted on' }
+const originProgress = {
+  pending: 'Saved · Sending to T3',
+  queued: 'Queued in T3',
+  waiting: 'Saved · Resolve the open question or approval in T3',
+  retrying: 'Saved · Retrying T3 delivery',
+  paused: 'Saved · Check task limits before continuing',
+  disconnected: 'Saved · Reconnect the original T3 thread',
+}
 const delegation = { none: 'No delegation', agent: 'Agent-reported', host: 'Host-confirmed', user: 'User-confirmed' }
 const budget = computed(() => props.task.automation?.remaining)
 const spend = computed(() => props.task.automation?.spend)
@@ -144,9 +152,9 @@ async function openImage(obs: Observation) {
 // A lost acknowledgment can safely reuse the same request ID, even after reloading the tab.
 const storageKey = 'design.pending.' + props.task.id
 const retry = shallowRef<Feedback>()
+const duplicate = shallowRef<Feedback>()
 const stored = sessionStorage.getItem(storageKey)
-if (stored) {
-  const pending: Feedback = JSON.parse(stored)
+function restore(pending: Feedback) {
   retry.value = pending
   text.value = displayText(pending.text)
   citations.value = cited(pending.text)
@@ -157,6 +165,7 @@ if (stored) {
   revisionId.value = pending.revisionId ?? ''
   observation.value = evidence.value.find(o => o.id === pending.observationId)
 }
+if (stored) restore(JSON.parse(stored))
 function acknowledge(id: string) {
   if (retry.value?.requestId !== id) return
   sessionStorage.removeItem(storageKey)
@@ -235,10 +244,21 @@ async function visit(id: string, explore = false) {
   }
 }
 onMounted(async () => {
+  const url = new URL(location.href)
+  const params = url.searchParams
+  const confirm = params.get('confirmLock')
+  if (confirm) {
+    params.delete('confirmLock')
+    history.replaceState(null, '', url)
+  }
   if (retry.value) return
-  const params = new URL(location.href).searchParams
   const focus = params.get('focus')
-  if (focus) return visit(focus, true)
+  if (focus) {
+    await visit(focus, true)
+    if (confirm === focus && selected.value?.id === focus && !offline.value && !archive.value &&
+        selected.value.status === 'ready' && !selected.value.superseded && selected.value.label !== 'Current') askLock()
+    return
+  }
   const row = groups(props.task).findIndex(group => group.number === Number(params.get('round')))
   if (row < 0) return
   mode.value = 'explore'
@@ -478,12 +498,16 @@ async function decide(decision: Task['decision']) {
   } finally { deciding.value = false }
 }
 
-async function send() {
-  if (offline.value || !text.value.trim() || sending.value || capturing.value) return
+async function send(repeat = false) {
+  if (offline.value || sending.value || capturing.value) return
+  if (repeat ? !duplicate.value || retry.value || text.value : !text.value.trim()) return
   const started = performance.now()
   if (retry.value) track('retry')
-  const payload = retry.value ?? {
+  const payload: Feedback = retry.value ?? (repeat ? {
+    ...duplicate.value!, requestId: crypto.randomUUID(), repeat: true,
+  } : {
     requestId: crypto.randomUUID(),
+    reusePending: true,
     text: [text.value.trim(), ...citations.value.map(item => '[reference ' + item.id + ']')].join('\n'),
     count: mode.value === 'explore' && !redirect.value && count.value !== 'ask' ? count.value || undefined : undefined,
     ask: mode.value === 'explore' && count.value === 'ask' || undefined,
@@ -493,8 +517,10 @@ async function send() {
     caseId: mode.value === 'states' ? selectedCase.value?.id : undefined,
     revisionId: revisionId.value || undefined,
     observationId: observation.value?.id,
-  }
-  retry.value = payload
+  })
+  duplicate.value = undefined
+  if (repeat) restore(payload)
+  else retry.value = payload
   sending.value = true
   error.value = ''
   try {
@@ -502,6 +528,7 @@ async function send() {
     const receipt = await props.client.submit(props.task.id, payload)
     track('send', {eventId:receipt.id, durationMs:performance.now()-started})
     acknowledge(receipt.requestId)
+    if (receipt.duplicate) duplicate.value = payload
     emit('refresh')
     await nextTick()
     input.value?.focus()
@@ -633,7 +660,7 @@ function edit() {
         <summary>
           <i :class="{ online: task.connected }"></i>
           Task details
-          <small>{{ offline ? 'Disconnected' : task.host === 'cli' ? 'Task inbox' : task.connected ? task.mode : 'Disconnected' }}</small>
+          <small>{{ offline ? 'Disconnected' : task.autoDelivery ? 'T3 delivery' : task.host === 'cli' ? 'Task inbox' : task.connected ? task.mode : 'Disconnected' }}</small>
           <ChevronDown />
         </summary>
         <dl>
@@ -706,7 +733,8 @@ function edit() {
             <button v-for="item in event.materials" :key="item.id" class="attachment" :disabled="offline" @click="materials?.open(item.id)"><Images /> {{ item.title }}</button>
             <small class="delivery" :title="event.id">
               <CheckCheck v-if="event.status === 'acted'" /><Check v-else />
-              {{ delivery[event.status] }}
+              {{ event.status === 'saved' && event.originStatus && task.host === 'cli'
+                ? originProgress[task.autoDelivery ? event.originStatus : 'disconnected'] : delivery[event.status] }}
             </small>
           </article>
           <article v-if="event.reply" class="response">
@@ -758,13 +786,22 @@ function edit() {
           </template>
         </p>
         <p v-else-if="task.host === 'cli' || !task.connected" class="notice">
-          <Info /> {{ task.host === 'cli' ? 'CLI mode. Your agent can collect saved requests from the task inbox.' : 'Requests stay saved until this task reconnects.' }}
+          <Info />
+          <template v-if="task.autoDelivery">Sends to the original T3 thread. Model charges may apply.</template>
+          <template v-else-if="task.host === 'cli'">
+            Saved requests won't wake an agent. Choose Connect agent or ask your agent to check the inbox.
+          </template>
+          <template v-else>Requests stay saved until this task reconnects.</template>
+        </p>
+        <p v-if="duplicate && !text && !retry" class="notice" role="status">
+          <Info /> An identical request is already pending.
+          <button type="button" :disabled="offline || sending || !!capturing" @click="send(true)">Send again anyway</button>
         </p>
         <p v-if="error" role="alert" class="notice error"><CircleAlert /> {{ error }}</p>
         <p v-if="retry && !sending" class="notice"><Info /> Delivery unconfirmed. Retry safely or
           <button @click="edit">edit as new</button>
         </p>
-        <form class="composer" @submit.prevent="send">
+        <form class="composer" @submit.prevent="send()">
           <div v-if="references.length || citations.length" class="ref-list">
             <button v-for="(item, i) in citations" :key="item.id" class="tag" type="button" :disabled="!!retry"
               :aria-label="'Remove ' + item.title" @click="citations.splice(i, 1)"><Images /> {{ item.title }} <X /></button>

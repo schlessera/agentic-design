@@ -7,6 +7,7 @@ mod logs;
 mod model;
 mod network;
 mod offload;
+mod origin;
 mod policy;
 mod portable;
 mod project;
@@ -14,6 +15,7 @@ mod reconcile;
 mod references;
 mod refresh;
 mod remote_build;
+mod scope;
 mod server;
 mod source;
 mod store;
@@ -57,9 +59,11 @@ const HELP: &str = r#"Agentic Design
   design ci JSON|-                 Evaluate evidence against the proposed merge
   design mcp                       Run the stdio agent interface
   design open CHECKOUT --trust [JSON]  Build the existing UI in a private copy
-  design compare TASK_ID [ROUND]  Show labelled captures and a link to this round
-  design url TASK_ID [--local]     Issue a fresh link to this task. With a paired
-                                   sharing worker, publish it and link central Studio
+  design compare TASK_ID [ROUND] [--local | --worker NAME]
+                                   Show labelled captures and a link to this round
+  design url TASK_ID [--review REVISION_ID] [--local | --worker NAME]
+                                   Link Studio with publication status on stderr.
+                                   --local keeps a private one-use browser link.
   design browser TASK_ID           Open a managed Chromium window for exact captures
   design resume TASK_ID            Choose and confirm an agent for a saved task
   design offer CONNECTED_TASK_ID SAVED_TASK_ID
@@ -85,7 +89,9 @@ Operations
   observation.record, evidence.read, review.record
   host.connect, host.next, host.received, host.disconnect, host.offer
   project.defaults, project.discover, project.create, comparison.read, comparison.set, direction.lock, direction.unlock
-  state.inventory, state.capture, state.review, preview.capture, preview.foundations, patch.prepare
+  state.inventory, state.capture, state.captureBatch, state.review, state.reviewBatch
+  preview.capture, preview.foundations, patch.prepare
+  task.list defaults to the current Git checkout. Use {"all":true} for every project.
   patch.verify, patch.inspect, delivery.record, policy.get, policy.inspect, integration.preview
   artifact.export, session.export, session.import, archive.import
   service.status, service.backup, logs.query
@@ -487,6 +493,26 @@ fn main() -> Result<()> {
     result
 }
 
+fn scope_project(op: &str, input: &mut Value) -> Result<()> {
+    if matches!(op, "task.bind" | "project.create") {
+        input["originThread"] = json!(env::var("T3CODE_THREAD_ID").ok());
+    }
+    let field = match op {
+        "task.list" if input["all"] != true => "checkout",
+        "project.create" => "originCheckout",
+        _ => return Ok(()),
+    };
+    if let Some(path) = input[field].as_str() {
+        input[field] = json!(Path::new(path).canonicalize()?);
+    } else if let Some(root) = env::current_dir()?
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+    {
+        input[field] = json!(root);
+    }
+    Ok(())
+}
+
 fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
     let second = || args.get(1).context("Missing argument, see design --help");
     match command {
@@ -562,6 +588,7 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             };
             input["starter"] = json!(second()?);
             input["trusted"] = json!(true);
+            scope_project("project.create", &mut input)?;
             let task = start(&home)?.request("project.create", &input)?;
             println!(
                 "Task {}\n{}",
@@ -627,7 +654,10 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
                     .find(|r| r["id"] == *key || r["label"] == *key && r["superseded"] != true)
                     .context("Unknown revision")?;
                 input["revisionId"] = target["id"].clone();
-                if let Some(region) = args.get(3) {
+                if args.get(3).is_some_and(|s| s == "--if-locked") {
+                    let previous = args.get(4).context("Supply a previous lock ID or none")?;
+                    input["expectedLockedId"] = json!((previous != "none").then_some(previous));
+                } else if let Some(region) = args.get(3) {
                     input["region"] = json!(region);
                 }
                 (
@@ -664,6 +694,7 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             };
             config["trusted"] = json!(true);
             config["checkout"] = json!(path);
+            scope_project("task.bind", &mut config)?;
             let task = start(&home)?.request("task.bind", &config)?;
             println!(
                 "Task {}\n{}",
@@ -674,35 +705,52 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
         "compare" => {
             let service = start(&home)?;
             let task_id = second()?;
-            let round = args.get(2).map(|s| s.parse::<usize>()).transpose()?;
+            let round = args
+                .get(2)
+                .filter(|s| !s.starts_with("--"))
+                .map(|s| s.parse::<usize>())
+                .transpose()?;
+            let options = link_options(&args[2 + usize::from(round.is_some())..])?;
             let mut result =
                 service.request("comparison.read", &json!({"taskId":task_id,"round":round}))?;
-            let link = service.request("workspace.url", &json!({"taskId":task_id}))?;
+            let link = workspace_link(&service, &home, task_id, &options)?;
             let mut url = url::Url::parse(model::arg(&link, "url")?)?;
             url.query_pairs_mut()
                 .append_pair("round", &result["round"].to_string());
             result["workspaceUrl"] = json!(url.as_str());
+            result["link"] = link["link"].clone();
             println!("{result}");
         }
         "url" | "browser" => {
-            let local = args.get(2).is_some_and(|a| a == "--local");
-            ensure!(
-                args.len() == 2 || command == "url" && local && args.len() == 3,
-                "Use design url TASK_ID [--local] or design browser TASK_ID"
-            );
+            let task_id = second()?;
             let service = start(&home)?;
-            let reply = service.request("workspace.url", &json!({"taskId":second()?}))?;
-            let url = reply["url"]
-                .as_str()
-                .context("Workspace URL not returned")?;
             if command == "url" {
-                if local {
-                    println!("{url}");
+                let review = args.get(2).is_some_and(|arg| arg == "--review");
+                let mut flags = &args[2..];
+                let revision = if review {
+                    let value = args.get(3).context("Use --review REVISION_ID")?;
+                    ensure!(
+                        value.len() == 32 && value.bytes().all(|v| v.is_ascii_hexdigit()),
+                        "Use --review REVISION_ID"
+                    );
+                    flags = &args[4..];
+                    Some(value)
                 } else {
-                    let task = service.request("task.get", &json!({"taskId":second()?}))?;
-                    println!("{}", public_link(&home, &task, url));
+                    None
+                };
+                let options = link_options(flags)?;
+                let link = workspace_link(&service, &home, task_id, &options)?;
+                let mut url = url::Url::parse(model::arg(&link, "url")?)?;
+                if let Some(revision) = revision {
+                    url.query_pairs_mut()
+                        .append_pair("focus", revision)
+                        .append_pair("confirmLock", revision);
                 }
+                println!("{url}");
             } else {
+                ensure!(args.len() == 2, "Use design browser TASK_ID");
+                let reply = service.request("workspace.url", &json!({"taskId":task_id}))?;
+                let url = model::arg(&reply, "url")?;
                 use logs::process::LoggedCommand;
                 let status = Command::new("node")
                     .arg("--experimental-strip-types")
@@ -757,29 +805,24 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
                 input["checkout"] =
                     json!(Path::new(model::arg(&input, "checkout")?).canonicalize()?);
             }
+            scope_project(op, &mut input)?;
             let reply = if op == "logs.query" {
                 logs::query(&home, &input)?
             } else if op == "service.drain" {
                 drain_service(&home)?
+            } else if op == "workspace.url" {
+                workspace_link(&start(&home)?, &home, model::arg(&input, "taskId")?, &input)?
             } else {
                 let service = start(&home)?;
                 let mut reply = service.request(op, &input)?;
-                // Studio links from the local service only. Listings keep theirs.
-                let linked = matches!(
-                    op.as_str(),
-                    "task.bind" | "project.create" | "workspace.url"
-                );
-                if let Some(url) = reply["url"].as_str().filter(|_| linked)
+                if matches!(op.as_str(), "task.bind" | "project.create")
+                    && let Some(url) = reply["url"].as_str()
                     && url.starts_with("http://127.0.0.1:")
                     && url.contains("/?")
                 {
-                    let url = url.to_owned();
-                    let task = if op == "workspace.url" {
-                        service.request("task.get", &json!({"taskId":input["taskId"]}))?
-                    } else {
-                        reply.clone()
-                    };
-                    reply["url"] = json!(public_link(&home, &task, &url));
+                    let link = task_link(&home, &reply, url, &Value::Null);
+                    reply["url"] = link["url"].clone();
+                    reply["link"] = link["link"].clone();
                 }
                 reply
             };
@@ -802,38 +845,89 @@ fn sharing_worker(home: &Path) -> bool {
     })
 }
 
-// With a paired sharing worker, task links publish the task and point at the
-// central Studio. --local or DESIGN_LOCAL_LINKS=1 keeps the one-use local link.
-fn public_link(home: &Path, task: &Value, local: &str) -> String {
-    let keep = env::var("DESIGN_LOCAL_LINKS").is_ok_and(|v| !v.is_empty() && v != "0");
-    let Some(id) = task["id"].as_str() else {
-        return local.into();
+fn link_options(args: &[String]) -> Result<Value> {
+    match args {
+        [] => Ok(json!({})),
+        [flag] if flag == "--local" => Ok(json!({"local":true})),
+        [flag, name] if flag == "--worker" && !name.is_empty() && !name.starts_with('-') => {
+            Ok(json!({"worker":name}))
+        }
+        _ => bail!("Use --local or --worker NAME"),
+    }
+}
+
+fn workspace_link(
+    service: &Endpoint,
+    home: &Path,
+    task_id: &str,
+    options: &Value,
+) -> Result<Value> {
+    ensure!(
+        (options.get("local").is_none() || options["local"].is_boolean())
+            && (options.get("worker").is_none()
+                || options["local"] != true
+                    && options["worker"].as_str().is_some_and(|s| !s.is_empty())),
+        "Specify local: true or a worker name"
+    );
+    let reply = service.request("workspace.url", &json!({"taskId":task_id}))?;
+    let task = if let Some(archive) = reply.get("archive") {
+        json!({"id":task_id,"archive":archive})
+    } else {
+        // A service from before 0.7 may still be running during an update.
+        service.request("task.get", &json!({"taskId":task_id,"watch":false}))?
     };
-    if keep || task["options"]["archive"].is_object() || !sharing_worker(home) {
-        return local.into();
+    Ok(task_link(home, &task, model::arg(&reply, "url")?, options))
+}
+
+fn public_link(home: &Path, task: &Value, local: &str) -> String {
+    task_link(home, task, local, &Value::Null)["url"]
+        .as_str()
+        .unwrap_or(local)
+        .into()
+}
+
+fn task_link(home: &Path, task: &Value, local: &str, options: &Value) -> Value {
+    let mut fallback = json!({"url":local,"link":{"status":"local"}});
+    let keep = env::var("DESIGN_LOCAL_LINKS").is_ok_and(|v| !v.is_empty() && v != "0");
+    let worker_name = options["worker"].as_str();
+    let Some(id) = task["id"].as_str() else {
+        return fallback;
+    };
+    if options["local"] == true
+        || keep && worker_name.is_none()
+        || task["archive"] == true
+        || task["options"]["archive"].is_object()
+        || worker_name.is_none()
+            && env::var_os("DESIGN_WORKER").is_none()
+            && !home.join("network/gateway.json").exists()
+            && !sharing_worker(home)
+    {
+        return fallback;
     }
     let output = Command::new("node")
         .arg("--experimental-strip-types")
         .arg(worker("scripts/network-links.ts"))
         .arg(id)
+        .args(worker_name)
         .env("DESIGN_HOME", home)
         .output();
-    match output {
-        Ok(out) if out.status.success() && !out.stdout.trim_ascii().is_empty() => {
-            String::from_utf8_lossy(out.stdout.trim_ascii()).into_owned()
-        }
-        Ok(out) => {
-            let reason = String::from_utf8_lossy(out.stderr.trim_ascii()).into_owned();
-            if !reason.is_empty() {
-                eprintln!("Kept the local link. {reason}");
+    let reason = match output {
+        Ok(out) if out.status.success() && out.stdout.trim_ascii().is_empty() => return fallback,
+        Ok(out) if out.status.success() => match serde_json::from_slice::<Value>(&out.stdout) {
+            Ok(result) if result["url"].is_string() => {
+                if let Some(message) = result["link"]["message"].as_str() {
+                    eprintln!("{message}");
+                }
+                return result;
             }
-            local.into()
-        }
-        Err(error) => {
-            eprintln!("Kept the local link. {error}");
-            local.into()
-        }
-    }
+            _ => "Invalid Studio link response".into(),
+        },
+        Ok(out) => String::from_utf8_lossy(out.stderr.trim_ascii()).into_owned(),
+        Err(error) => error.to_string(),
+    };
+    eprintln!("Kept the local link. {reason}");
+    fallback["link"]["message"] = json!(reason);
+    fallback
 }
 
 fn reviewer_action(action: &str) -> bool {

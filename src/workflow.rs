@@ -227,6 +227,101 @@ impl Task {
         gaps
     }
 
+    // Suggestions stay outside the required inventory until the reviewer
+    // or agent chooses them. Never invent replay steps or change an existing case.
+    pub fn coverage(&self, revision: &crate::model::Revision) -> Value {
+        let render = revision.observations.iter().rev().find(|o| {
+            o.kind == "render"
+                && o.context.get("view") == Some(&json!("component"))
+                && !o.context.contains_key("caseId")
+                && Some(&o.attempt) == revision.attempt.as_ref()
+        });
+        let field = |key: &str| render.and_then(|o| o.context.get(key));
+        let has = |feature: &str| {
+            field("features")
+                .and_then(Value::as_array)
+                .is_some_and(|items| items.iter().any(|name| name == feature))
+        };
+        let dimension = |key: &str, fallback| {
+            field(key)
+                .or_else(|| field("selection")?.get(key))
+                .and_then(Value::as_u64)
+                .unwrap_or(fallback) as u32
+        };
+        let width = dimension("width", 390);
+        let height = dimension("height", 640);
+        let story = field("story").and_then(Value::as_str);
+        let path = revision.route("component", story.filter(|s| *s != self.story));
+        let mut suggestions = Vec::new();
+        let mut suggest = |label: &str, w: u32, h: u32, theme: &str| {
+            let id = format!("coverage-{w}x{h}-{theme}");
+            if self.cases.iter().any(|c| {
+                c.id == id
+                    || (c.steps.is_empty()
+                        && c.width.unwrap_or(390) == w
+                        && c.height.unwrap_or(640) == h
+                        && c.theme.as_deref() == Some(theme)
+                        && c.view.as_deref().unwrap_or("component") == "component"
+                        && revision
+                            .route("component", c.story.as_deref().filter(|s| *s != self.story))
+                            == path)
+            }) || suggestions.iter().any(|row: &Value| row["id"] == id)
+            {
+                return;
+            }
+            let mut item = json!({"id":id,"title":format!("{label} · {w}px · {theme}"),"view":"component",
+                "width":w,"height":h,"theme":theme,"required":true});
+            if let Some(selected) = story {
+                item["story"] = json!(selected);
+            }
+            suggestions.push(item);
+        };
+        for theme in ["light", "dark"] {
+            suggest("Default", width, height, theme);
+        }
+        suggest("Narrow phone", 320, 640, "light");
+        if has("choice") || has("disclosure") {
+            suggest("Compact panel", 480, 720, "light");
+        }
+        suggest("Expanded", 640, 720, "dark");
+        suggest("Wide", 960, 720, "light");
+        if has("table") || has("navigation") || width >= 960 {
+            suggest("Desktop", 1280, 800, "dark");
+        }
+        let interactions: Vec<_> = [
+            (
+                "text",
+                "Check focus, empty input, long text and validation.",
+            ),
+            (
+                "choice",
+                "Navigate by keyboard, choose an option and clear the selection.",
+            ),
+            ("toggle", "Check both states and disabled behavior."),
+            (
+                "disclosure",
+                "Open and dismiss the panel, then check focus returns.",
+            ),
+            (
+                "form",
+                "Check required fields, submission errors and recovery using fixtures.",
+            ),
+            ("table", "Check long rows, overflow and the empty state."),
+            (
+                "navigation",
+                "Check the collapsed menu and keyboard traversal.",
+            ),
+            (
+                "action",
+                "Check focus visibility, disabled actions and progress feedback.",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(kind, hint)| has(kind).then_some(hint))
+        .collect();
+        json!({"suggestions":suggestions,"interactions":interactions})
+    }
+
     fn set_cases(&mut self, key: &str) -> Result<()> {
         let r = self
             .revisions
@@ -296,6 +391,13 @@ impl Task {
             if let Some(old) = c.revision_id.replace(key.into()) {
                 c.history.push(old);
             }
+            // A pixel comparison may point back to a passing inspection,
+            // but it never carries the verdict to a new revision.
+            if c.status == "ready" {
+                c.previous_observation_id = c.observation_id.clone();
+            } else if c.status == "failed" {
+                c.previous_observation_id = None;
+            }
             c.note = None;
             c.observation_id = None;
             let available = r
@@ -315,6 +417,12 @@ impl Task {
             .locked_id
             .clone()
             .context("Lock a direction before state work")?;
+        if let Some(expected) = input.get("expectedLockedId") {
+            ensure!(
+                *expected == key,
+                "The direction changed. Check the current cases."
+            );
+        }
         let rows = input["cases"].as_array().context("Expected cases")?;
         ensure!(rows.len() <= 500, "Too many cases");
         for row in rows {
@@ -329,6 +437,7 @@ impl Task {
             c.note = None;
             c.error = None;
             c.observation_id = None;
+            c.previous_observation_id = None;
             if let Some(old) = self.cases.iter_mut().find(|s| s.id == id) {
                 if old.width == c.width
                     && old.height == c.height
@@ -445,36 +554,53 @@ impl Task {
             !r.superseded && matches!(r.status.as_str(), "pending" | "ready"),
             "No completed build waiting for review"
         );
-        let image = |id: &str, screen: bool| -> Result<()> {
-            ensure!(
-                r.observations.iter().any(|o| o.id == id
+        let image = |id: &str, screen: bool| -> Result<_> {
+            r.observations.iter().find(|o| o.id == id
                     && o.kind == "render"
                     && o.attempt == r.attempt.as_deref().unwrap_or("")
                     && o.hash.is_some()
                     && (o.context.get("view") == Some(&json!("screen"))) == screen
-                    && !o.context.contains_key("caseId")),
-                "Expected the current attempt's rendered image for the selected view"
-            );
-            Ok(())
+                    && !o.context.contains_key("caseId"))
+                    .context("Expected the current attempt's rendered image for the selected view. Use reviewInput from preview.build or task.get, not a replay or case capture.")
         };
         let screen_only = input["view"] == "screen";
         let oid = arg(input, "observationId")?;
-        image(oid, screen_only)?;
+        let primary = image(oid, screen_only)?;
         let sid = if screen_only {
             Some(oid)
         } else {
             input["screenObservationId"].as_str()
         };
+        ensure!(
+            input
+                .get("screenPassed")
+                .is_none_or(|v| sid.is_some() && v.is_boolean()),
+            "screenPassed needs a screen observation and a boolean verdict"
+        );
         if let Some(s) = sid {
-            image(s, true)?;
+            let screen = image(s, true)?;
+            ensure!(
+                !passed
+                    || screen_only
+                    || !r.simulated && primary.hash == screen.hash
+                    || input["screenPassed"].is_boolean(),
+                "Inspect the screen independently and set screenPassed, or review the component alone first"
+            );
         }
-        if !passed {
+        if !passed || input["screenPassed"] == false {
             ensure!(
                 r.status == "pending" && !r.refreshed && r.label != "Current",
                 "Only an unrevealed alternative may be corrected in place"
             );
             r.status = "failed".into();
-            r.error = Some(note.into());
+            r.error = Some(
+                if input["screenPassed"] == false {
+                    input["screenNote"].as_str().unwrap_or(note)
+                } else {
+                    note
+                }
+                .into(),
+            );
             return Ok(json!({"status":"failed","nextAction":"round.reserve"}));
         }
         if !screen_only {
@@ -533,6 +659,31 @@ impl Task {
         Ok(json!({"status":"ready"}))
     }
 
+    pub fn review_cases(&mut self, rid: &str, entries: &[Value]) -> Result<Value> {
+        let mut results = Vec::new();
+        for entry in entries {
+            let status = if entry["passed"] == true {
+                "ready"
+            } else {
+                "failed"
+            };
+            let key = arg(entry, "caseId")?;
+            if let Some(case) = self.cases.iter().find(|c| c.id == key)
+                && let Some(previous) = &case.observation_id
+            {
+                ensure!(
+                    case.status == status
+                        && entry["note"] == case.note.as_deref().unwrap_or("")
+                        && entry["observationId"] == *previous,
+                    "A case has already been reviewed. Inspect it individually before changing its verdict"
+                );
+            }
+            self.review_case(entry)?;
+            results.push(json!({"caseId":key,"status":status}));
+        }
+        Ok(json!({"revisionId":rid,"results":results,"gaps":self.gaps()}))
+    }
+
     pub fn review_case(&mut self, input: &Value) -> Result<()> {
         let key = arg(input, "revisionId")?;
         ensure!(
@@ -559,7 +710,10 @@ impl Task {
             .iter_mut()
             .find(|c| c.id == case_id)
             .context("Unknown case")?;
-        ensure!(c.status != "missing", "No matching preview");
+        ensure!(
+            c.status != "missing" && c.revision_id.as_deref() == Some(key),
+            "No matching preview"
+        );
         ensure!(
             o.context
                 .get("steps")
@@ -574,10 +728,17 @@ impl Task {
             ("theme", json!(c.theme)),
             ("story", json!(c.story)),
         ] {
-            ensure!(
-                expected.is_null() || o.context.get(field) == Some(&expected),
-                "Case {field} changed. Capture again"
-            );
+            let actual = o.context.get(field);
+            let matches = if !expected.is_null() {
+                actual == Some(&expected)
+            } else if o.kind == "render" {
+                // A reset from an explicit override to the case default is a
+                // change too. Browser evidence can include resolved settings.
+                actual.is_none() || field == "view" && actual == Some(&json!("component"))
+            } else {
+                true
+            };
+            ensure!(matches, "Case {field} changed. Capture again");
         }
         c.status = if input["passed"] == false {
             "failed"

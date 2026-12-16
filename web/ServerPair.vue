@@ -6,6 +6,7 @@ defineProps<{ busy: boolean; error: string; gateway: boolean }>()
 const emit = defineEmits<{ pair: [code: string] }>()
 const code = ref('')
 const host = location.host
+const origin = location.origin
 
 function submit() {
   if (!code.value) return
@@ -29,8 +30,9 @@ function submit() {
       <div class="mark"><KeyRound /></div>
       <h1>Pair this browser</h1>
       <p>Connect to <strong>{{ host }}</strong> to work on projects stored on the server.</p>
-      <p>On the server, run this command to get a one-use code. Replace <b>laptop</b> with a name for this browser.</p>
-      <code>design server invite browser laptop</code>
+      <p>Run this on the server. Replace <b>laptop</b> with a name for this browser.</p>
+      <code>design server invite browser laptop --origin {{ origin }}</code>
+      <small>Use the server’s DESIGN_HOME if you run multiple profiles. Codes expire in five minutes and work once.</small>
       <form @submit.prevent="submit">
         <label>Pairing code
           <input v-model.trim="code" type="password" autocomplete="one-time-code" required

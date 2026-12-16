@@ -449,3 +449,136 @@ test('Headless preview and locked-state captures replay the same fixture actions
   const reviewed = after.revisions.find((r:{id:string})=>r.id===draft.id)
   assert.equal(reviewed.observations.filter((o:{caseId?:string})=>o.caseId===c.id).length,1)
 })
+
+test('Live sync skips incompatible and repeated misses, retries changed menus and cancels outstanding waits', async t => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(5000)
+  await modules(page)
+  await page.route('**/preview.html',route => route.fulfill({contentType:'text/html',body:`
+    <textarea>Free form</textarea>
+    <script>
+      // Count control waits without imposing a wall-clock limit on a busy runner.
+      const schedule = window.setTimeout
+      window.waits = 0
+      window.setTimeout = (fn,ms,...args) => {
+        if (ms === 50) window.waits++
+        return schedule(fn,ms,...args)
+      }
+    </script>
+    <script src="/__design-bridge.js" defer></script>`}))
+  await page.route(workspace+'/',route => route.fulfill({contentType:'text/html',body:`
+    <iframe src="http://second.localhost/preview.html"></iframe>
+    <button id="choose">Choose</button><button id="cancel">Cancel</button><output></output>
+    <script type="module">
+      import {connectPreview} from '/sdk/explorer.ts'
+      window.addEventListener('load',()=>{
+        const out = document.querySelector('output')
+        const target = connectPreview(document.querySelector('iframe'),{
+          ready:()=>out.textContent='Ready',
+          synced:ok=>{if(ok)out.textContent='Confirmed'},
+          mismatch:(_,reason)=>out.textContent=reason,
+        })
+        document.querySelector('#choose').onclick=()=>{
+          out.textContent='Pending'
+          target.send({kind:'choose',key:'model:b',state:true})
+        }
+        document.querySelector('#cancel').onclick=()=>{
+          target.cancelSync()
+          out.textContent='Canceled'
+        }
+      })
+    </script>`}))
+  await page.goto(workspace)
+  await page.getByText('Ready').waitFor()
+  const frame = page.frames().find(f => f.url().includes('second.localhost'))!
+  const waits = () => frame.evaluate<number>('window.waits')
+  async function choose(expected:string) {
+    await page.getByText('Choose').click()
+    await page.getByText(expected,{exact:true}).waitFor()
+  }
+  await choose('incompatible')
+  assert.equal(await waits(),0)
+  await frame.evaluate(() => document.body.insertAdjacentHTML('beforeend','<input type="radio" name="model" value="a">'))
+  await choose('missing')
+  const count = await waits()
+  assert.ok(count > 0)
+  await choose('missing')
+  assert.equal(await waits(),count,'No new wait when the target view is unchanged')
+  await frame.evaluate(() => document.body.setAttribute('aria-busy','true'))
+  await choose('Pending')
+  await frame.waitForFunction('window.waits > ' + count)
+  const addOption = () => frame.evaluate(() => document.body.insertAdjacentHTML('beforeend','<input type="radio" name="model" value="b">'))
+  await addOption()
+  await page.getByText('Confirmed').waitFor()
+  assert.ok(await frame.locator('[value=b]').isChecked())
+
+  await frame.locator('[value=b]').evaluate(el => el.remove())
+  const before = await waits()
+  await choose('Pending')
+  await frame.waitForFunction('window.waits > ' + before)
+  await page.getByText('Cancel').click()
+  // Let the preview process cancellation before the delayed option appears.
+  await delay(120)
+  await addOption()
+  await delay(120)
+  assert.equal(await frame.locator('[value=b]').isChecked(),false)
+  assert.equal(await page.locator('output').innerText(),'Canceled')
+})
+
+test('Mismatch telemetry uses categories and leaves independent interactions alone when sync is off', async t => {
+  const p = pilot()
+  t.after(() => p.cleanup())
+  p.env.DESIGN_STORYBOOK_ADAPTER = 'adapters/explorers/build.ts'
+  await writeFile(p.checkout+'/index.html','<h1>Choose</h1>')
+  const task = await p.call('task.bind',{checkout:p.checkout,trusted:true,story:'auto',brief:'Two forms',baseline:false,count:2})
+  const taskId = task.id
+  const {slots} = await p.call('round.reserve',{taskId,eventId:task.events[0].id})
+  for (const [i,html] of [
+    '<label><input type="radio" name="private-name" value="private-value">High</label>' +
+    '<label><input type="radio" name="private-name" value="a">Low</label><button data-design-sync="unobserved">Independent</button>',
+    '<textarea>Private note</textarea>',
+  ].entries()) {
+    await writeFile(slots[i].dir+'/index.html',html)
+    const ref = {taskId,revisionId:slots[i].id}
+    const {observationId} = await p.call('preview.build',ref)
+    await p.call('review.record',{...ref,observationId,note:'Checked form'})
+  }
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(10_000)
+  const mismatches:string[] = []
+  page.on('request',req => {
+    if (!req.url().endsWith('/api/studio.activity')) return
+    for (const row of req.postDataJSON().entries) {
+      if (row.action === 'preview.mismatch') mismatches.push(row.reason)
+      assert.doesNotMatch(JSON.stringify(row),/private-name|private-value|Private note/)
+    }
+  })
+  const activity = (action:string) => page.waitForRequest(req => req.url().endsWith('/api/studio.activity') &&
+    req.postDataJSON().entries.some((row:{action:string}) => row.action === action))
+  const ready = slots.map(({id}:{id:string}) => page.waitForRequest(req =>
+    req.url().endsWith('/api/studio.activity') && req.postDataJSON().entries.some(
+      (row:{action:string,revisionId?:string}) => row.action === 'preview.ready' && row.revisionId === id)))
+  await page.goto(task.url)
+  await Promise.all(ready)
+  const first = page.frameLocator('[title="1a preview"]')
+  const error = activity('preview.mismatch')
+  await first.getByLabel('High').check()
+  await page.getByText('This preview uses different controls').waitFor()
+  await error
+  const next = activity('choose')
+  await first.getByLabel('Low').check()
+  await next
+  assert.deepEqual(mismatches,['incompatible'])
+  await page.getByRole('button',{name:'Sync interactions'}).click()
+  await page.locator('button[aria-label="Sync interactions"][aria-pressed=false]').waitFor()
+  const independent = activity('choose')
+  await first.getByText('Independent').click()
+  await first.getByLabel('High').check()
+  await independent
+  assert.equal(await page.locator('.tile-caption .warning').count(),0)
+  assert.deepEqual(mismatches,['incompatible'])
+})

@@ -407,6 +407,13 @@ fn rebuild(
     let dir = root.join(&next[0].id);
     fs::create_dir(&dir)?;
     let manifest = source::capture(&task.checkout, &dir.join("source"))?;
+    let scope = crate::scope::Scope::plan(task, &dir.join("source"));
+    if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
+        return Err(anyhow::anyhow!(
+            "Server preview scope changed. Check dependencies or reopen with options.fullProject."
+        )
+        .context(InterruptedRefresh));
+    }
     let branch = delivery::branch(&task.checkout)?;
     let captured = compare(store, task, &manifest, &branch)?;
     ensure!(
@@ -415,6 +422,7 @@ fn rebuild(
     );
     let mut staged = task.clone();
     staged.revisions[0] = next[0].clone();
+    staged.input_scope = scope.clone();
     for old in active(task) {
         let mut r = Revision::draft(old.label.clone(), old.parent.clone());
         r.base_id = Some(next[0].id.clone());
@@ -474,6 +482,7 @@ fn rebuild(
                     .eq(active(task).iter().map(|r| &r.id)),
             "Comparison changed during refresh. Retry."
         );
+        t.input_scope = scope;
         t.head = manifest.head;
         t.index = manifest.index;
         t.branch = branch;

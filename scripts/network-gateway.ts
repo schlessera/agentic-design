@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { Devices, type Device, type Profile } from './network-auth.ts'
+import { announceGateway, Devices, type Device, type Profile } from './network-auth.ts'
 import { agentCall, agentTools } from './network-agent.ts'
 import { BuildServer } from './network-build-server.ts'
 import { failure, record } from './network-logs.ts'
@@ -36,9 +36,9 @@ const operations = new Set([
 // Neither the URL (which can carry preview grants) nor a caller-supplied
 // operation name belongs in a log. Capture only known routes and opaque IDs.
 const routes = new Set(['pair','call','studio','asset','heartbeat','upgrade','versions','build','build/check',
-  'worker/poll','worker/result','worker/remove','worker/drain','worker/leave'])
+  'worker/poll','worker/result','worker/remove','worker/drain','worker/leave','worker/link'])
 const quiet = new Set(['network.asset','network.heartbeat','network.worker.poll','network.worker.result',
-  'network.worker.drain','network.worker.leave','network.build.check','workspace.info','task.get','task.list',
+  'network.worker.drain','network.worker.leave','network.worker.link','network.instance','network.build.check','workspace.info','task.get','task.list',
   'task.candidates','host.status','updates.status','studio.activity'])
 type Trace = {
   op:string, requestId?:string, deviceId?:string, role?:string, taskId?:string, revisionId?:string,
@@ -191,6 +191,7 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
   let code = random()
   const expires = Date.now() + 300_000
   const bearer = random()
+  const instance = random()
   const bridge = async (input:Asset) => post(backend as Profile,'/network/asset',input)
 
   async function handle(req:IncomingMessage,res:ServerResponse,trace:Trace) {
@@ -216,6 +217,11 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
       const asset = {key,path:raw}
       return stream(res,local ? await bridge(asset) : await assets.serve(backend.devices,backend.core,relay!,asset),false)
     }
+    if (!local && req.method === 'HEAD' && raw === '/') {
+      trace.op = 'network.instance'
+      res.writeHead(204,{'x-design-instance':instance})
+      return res.end()
+    }
     if (req.method === 'GET') {
       const download = downloadPath.exec(raw)
       if (!download) return studio(path,previews,res,local)
@@ -230,7 +236,7 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
       trace.requestId = requestId(req.headers['x-design-request-id']) ?? random()
       return builds!.handle(authorize(trace,backend.devices,token,'worker'),req,res,trace)
     }
-    const workerRoute = /^\/network\/worker\/(poll|result|remove|drain|leave)$/.exec(path)
+    const workerRoute = /^\/network\/worker\/(poll|result|remove|drain|leave|link)$/.exec(path)
     if (!local && workerRoute) {
       const device = authorize(trace,backend.devices,token,'worker')
       if (!device.share) throw denied()
@@ -240,7 +246,7 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
       const current = authorize(trace,backend.devices,token,'worker')
       const result = await relay!.worker(current,workerRoute[1],data,abort.signal)
       res.setHeader('content-type','application/json')
-      return res.end(JSON.stringify(result))
+      return res.end(JSON.stringify(workerRoute[1] === 'link' && !previews ? {status:'client-only'} : result))
     }
     const body = await json(req,12 * 1024 * 1024)
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400,'Expected an object')
@@ -262,7 +268,11 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
       if (!api || !operations.has(api)) throw denied()
       identify(trace,backend.device)
       operation(trace,api,body)
-      const result = await rpc({...backend,requestId:trace.requestId},'/network/studio',{op:api,input:body})
+      // Older servers forward input verbatim to workers that reject unknown
+      // fields. Keep this optional read hint outside that strict input.
+      const ifCursor = api === 'task.get' ? body.ifCursor : undefined
+      if (ifCursor !== undefined) delete body.ifCursor
+      const result = await rpc({...backend,requestId:trace.requestId},'/network/studio',{op:api,input:body,ifCursor})
       return res.end(adapt(result,api,previews,origin))
     }
     const {devices,core,fleet} = backend
@@ -298,8 +308,17 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
     const shared = op !== 'studio.activity' && typeof input.taskId === 'string' && input.taskId.startsWith('w-') ? input.taskId : undefined
     // A cached task.get can complete without reaching the worker's agentCall.
     if (shared && agent) agentTools.get(op)!.inputSchema.parse(input)
+    // A restarted gateway may need to issue fresh per-device preview grants,
+    // even if the worker has not changed. Never reuse a previous gateway cursor.
+    let ifCursor:string|undefined
+    if (path === '/network/studio' && op === 'task.get' && typeof body.ifCursor === 'string') input.ifCursor = body.ifCursor
+    if (!agent && op === 'task.get' && typeof input.ifCursor === 'string') {
+      ifCursor = input.ifCursor.startsWith(instance + '.') ? input.ifCursor.slice(instance.length + 1) : ''
+      if (shared) delete input.ifCursor
+      else input.ifCursor = ifCursor
+    }
     const call = (op:string,input:object,privateCall?:boolean) => core.call(op,input,privateCall,trace.requestId)
-    const result = shared ? await relay!.call(shared,{kind:agent?'agent':'studio',op,input,traceId:trace.requestId},device.id)
+    const result = shared ? await relay!.call(shared,{kind:agent?'agent':'studio',op,input,traceId:trace.requestId,ifCursor},device.id)
       : agent ? await agentCall(op,input,call) : await call(op,input)
     if (typeof result?.id === 'string' && /^[a-f0-9]{32}$/.test(result.id)) {
       if (['task.bind','project.create','project.adapt'].includes(op)) trace.taskId = result.id
@@ -309,9 +328,23 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
     const encode = (value:any,share?:string) =>
       adapt(value,op,bridgeCall ? virtual : previews,bridgeCall ? '' : origin,{assets,device,port:core.port},share)
     if (op === 'task.list' && !shared) {
-      const remote = relay!.list().map(task=>encode(task,task.id))
+      const remote = relay!.list(input.checkout).map(task => {
+        const {id,name,story,checkout,worker,host,standalone,lockedId} = task
+        const row = {id,name,story,checkout,worker,host,standalone,lockedId}
+        if (!agent && input.projectIndex === true) return encode({...row,
+          connected:task.connected,autoDelivery:task.autoDelivery,previewBuild:task.previewBuild,
+          events:task.events.slice(0,1).map(({text})=>({text})),
+        },id)
+        if (agent && input.summary) return encode({...row,
+          feature:task.feature,decision:task.decision,brief:task.events[0]?.text.slice(0,240),
+          pending:task.events.filter(e=>e.status !== 'acted').length,
+        },id)
+        return encode(task,id)
+      })
       if (remote.length) return res.end('[' + [...result.map((task:any)=>encode(task)),...remote].join(',') + ']')
     }
+    if (ifCursor !== undefined && result.cursor && result.worker?.online !== false)
+      return res.end(encode({...result,cursor:instance + '.' + result.cursor},shared))
     return res.end(encode(result,shared))
   }
 
@@ -363,6 +396,10 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
     })
   })
   const cleanup = setInterval(() => { assets.expire(); flushTimings() }, 60_000).unref()
+  if (!local) {
+    const address = server.address() as import('node:net').AddressInfo
+    server.once('close',announceGateway(backend.core.home,{origin,port:address.port,instance,previews:!!previews}))
+  }
   const ready = performance.now()
   let stopping:number|undefined
   record('network.started',{...lifecycle,durationMs:ready-since})

@@ -6,6 +6,7 @@ import { z } from 'zod/v4'
 
 const text = z.string().min(1)
 const task = {taskId:text}
+const detail = z.enum(['summary','full']).optional()
 const count = z.int().min(1).max(26).optional()
 const revision = {...task, revisionId:text}
 const claim = {claimId:text.optional()}
@@ -37,8 +38,13 @@ tool('logs.query', 'Inspect private local Design logs, newest first. Use summary
   summary:z.boolean().optional(), limit:z.int().min(1).max(500).optional(),
 }, true)
 tool('service.status', 'Check the local design service.', {}, true)
-tool('task.list', 'List existing design tasks and their permissions.', {}, true)
-tool('task.get', 'Read revisions, pending requests, decisions and review evidence.', task, true)
+tool('task.list', 'Find tasks for this checkout. Select a checkout explicitly or set all=true to include other projects. Default MCP results are summaries.', {
+  checkout:text.optional(), all:z.boolean().optional(), summary:z.boolean().optional(), detail,
+}, true)
+tool('task.link', 'Get the paired Studio link and publication status. Use worker to select a sharing profile. Local reviewer links stay in the CLI.', {
+  ...task, worker:text.optional(), local:z.boolean().optional(),
+})
+tool('task.get', 'Read active revisions, review inputs and pending work. Use detail=full for all history and evidence.', {...task,detail}, true)
 tool('task.changes', 'Inspect source drift without refreshing previews.', task, true)
 tool('task.refresh', 'Refresh affected previews from the current checkout without launching an agent.', {...task,...claim})
 tool('comparison.read', 'Show labelled captures of Current and the active alternatives in a round. Unreviewed replacements are labelled.', {
@@ -70,6 +76,7 @@ tool('feedback.submit', 'Save a brief or feedback. Set ask=true for discussion w
   references:z.array(reference).optional(), revisionId:text.optional(),
   observationId:text.optional(), region:text.optional(), caseId:text.optional(),
   redirect:z.boolean().optional(), reserveChoice:z.boolean().optional(),
+  repeat:z.boolean().optional(), reusePending:z.boolean().optional(),
 })
 tool('feedback.reply', 'Answer a design question or recommend a direction without generating or locking a design.', {
   ...task, ...claim, eventId:text, text,
@@ -79,15 +86,15 @@ tool('round.reserve', 'Reserve one draft directory per slot for this event. Retr
   directions:z.array(z.strictObject({title:text.optional(),intent:text.optional(),screen:z.boolean().optional()})).optional(),
 })
 tool('preview.build', 'Build one reserved slot. Inspect its returned images before recording review.', {
-  ...revision, ...claim, requireScreen:z.boolean().optional(),
+  ...revision, ...claim, editorId:text.optional(), requireScreen:z.boolean().optional(),
 })
-tool('preview.capture', 'Render a fresh observation of a revision for inspection.', {...revision,...display,view,step:text.optional(),steps})
+tool('preview.capture', 'Inspect a replay. Use reviewInput from preview.build for review.record.', {...revision,...display,view,step:text.optional(),steps})
 tool('preview.foundations', 'Inspect the rendered typography, tokens, colors and native controls.', {...revision,...display,view,step:text.optional(),steps},true)
 tool('job.cancel', 'Interrupt an active preview for this revision.', {...revision,...claim})
 tool('evidence.read', 'Read a particular observation as a PNG for visual review.', observation, true)
-tool('review.record', 'Record visual review. For a defect in a hidden alternative, send passed=false and a note, then repeat round.reserve to correct that slot.', {
+tool('review.record', 'Record visual review. Set screenPassed for a distinct or simulated screen. On failure use the new correction.dir and editorId.', {
   ...observation, ...claim, note:text, view, title:text.optional(), intent:text.optional(),
-  screenObservationId:text.optional(), screenNote:text.optional(), passed:z.boolean().optional(),
+  screenObservationId:text.optional(), screenPassed:z.boolean().optional(), screenNote:text.optional(), passed:z.boolean().optional(),
 })
 tool('comparison.set', 'Set the shared viewport, view, theme or interaction synchronization.', {
   ...task, ...display, view, step:text.nullable().optional(), sync:z.boolean().optional(),
@@ -97,7 +104,7 @@ tool('direction.lock', 'Lock a reviewed direction or region when the decision is
 })
 tool('direction.unlock', 'Unlock a direction or region when delegated.', {...task, ...claim, region:text.optional()})
 tool('state.inventory', 'Set the cases to review for this design.', {
-  ...task, ...claim, cases:z.array(z.strictObject({
+  ...task, ...claim, expectedLockedId:text.optional(), cases:z.array(z.strictObject({
     id:text, title:text, story:text.optional(), required:z.boolean().optional(), ...display, view, steps,
   })),
 })
@@ -106,6 +113,12 @@ tool('state.capture', 'Render a specific case and return its observation and ima
 })
 tool('state.review', 'Record visual review of one state and its exact observation.', {
   ...observation, ...claim, caseId:text, note:text, passed:z.boolean().optional(),
+})
+tool('state.captureBatch', 'Capture up to 32 cases together. Inspect unique images. Unchanged cases still require a decision. For fetchImage use evidence.read.', {
+  ...revision, caseIds:z.array(text).min(1).max(32), includeUnchanged:z.boolean().optional(),
+})
+tool('state.reviewBatch', 'Record an explicit decision for every inspected case and exact observation.', {
+  ...revision, ...claim, reviews:z.array(z.strictObject({caseId:text, observationId:text, note:text, passed:z.boolean()})).min(1).max(32),
 })
 tool('patch.prepare', 'Prepare a scoped patch for review without writing the destination.', {
   ...revision, include:z.array(text).optional(), exclude:z.array(text).optional(),
@@ -125,7 +138,7 @@ const remote = new Set([
   'service.status', 'task.list', 'task.get', 'task.changes', 'feedback.submit', 'feedback.reply',
   'comparison.read', 'comparison.set', 'reference.list', 'reference.read', 'evidence.read',
   'policy.get', 'policy.inspect', 'preview.capture', 'preview.foundations', 'review.record',
-  'direction.lock', 'direction.unlock', 'state.inventory', 'state.capture', 'state.review',
+  'direction.lock', 'direction.unlock', 'state.inventory', 'state.capture', 'state.review', 'state.captureBatch', 'state.reviewBatch',
 ])
 export const agentTools = new Map([...localTools].filter(([op]) => remote.has(op)))
 
@@ -149,7 +162,7 @@ async function png(taskId:string, path:string) {
 
 function redact(row:any) {
   if (!row || typeof row !== 'object') return
-  for (const field of ['marker','imagePath','screenImagePath','workingCopy','listenerKey','handoff','piActivity']) delete row[field]
+  for (const field of ['marker','imagePath','screenImagePath','workingCopy','dir','editorId','originCheckout','listenerKey','handoff','piActivity']) delete row[field]
   for (const item of Object.values(row)) redact(item)
 }
 
@@ -162,6 +175,7 @@ export async function agentCall(op:string, input:any,
   // reviewer reservations and delegation are enforced by the core.
   const result = await core(op,values,true)
   const rows = op === 'comparison.read' ? result.tiles
+    : op === 'state.captureBatch' ? result.results
     : ['evidence.read','preview.capture','state.capture'].includes(op) ? [result] : []
   let size = 0
   for (const row of rows) {

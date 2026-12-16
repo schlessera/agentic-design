@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const IMAGE: &str = "agentic-design-preview:1";
+const IMAGE: &str = "agentic-design-preview:2";
 const ADAPTER: &str = "adapters/explorers/build.ts";
 const OUTPUT: &str = "container-site";
 

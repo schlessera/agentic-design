@@ -151,7 +151,7 @@ try {
     }
     Object.assign(revisions[label],result)
     const note = 'Scripted fixture. Playwright checked the pinned model, effort layout and disabled handoff in both views. No model review.'
-    call('review.record',{taskId,revisionId,note,observationId,screenObservationId,title,intent})
+    call('review.record',{taskId,revisionId,note,observationId,screenObservationId,screenPassed:true,title,intent})
     assert.equal(read().revisions.find(r=>r.id===revisionId)?.status,'ready')
     save()
   }

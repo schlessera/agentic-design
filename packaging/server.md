@@ -185,7 +185,7 @@ Run this under the account running `design server` with a local Linux Docker eng
 
 ```sh
 APP="$(design runtime)"
-docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:1 "$APP"
+docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:2 "$APP"
 design server invite worker laptop --builds --share
 ```
 

@@ -174,7 +174,7 @@ test('server Docker builds local changes and drafts for Studio, and only the lap
   assert.ok(existsSync(built.imagePath))
   assert.ok(existsSync(built.screenImagePath))
   assert.equal((await studio.get(id)).revisions.find(r=>r.id===slot.id)?.url,undefined)
-  await call('review.record',{...revision,observationId:built.observationId,screenObservationId:built.screenObservationId,note:'Label fits'})
+  await call('review.record',{...revision,observationId:built.observationId,screenObservationId:built.screenObservationId,screenPassed:true,note:'Label fits'})
   await studio.lock(id,slot.id)
   const cases=(await studio.get(id)).cases ?? []
   for (const c of cases) {
@@ -452,4 +452,45 @@ test('a server update waits for a remote Docker job before restarting',{skip,tim
   await job.cleaned()
   await until(()=>fleet.versions().server.version===future)
   assert.equal((await call('task.get',ref)).revisions[0].attempt,result.attempt)
+})
+
+test('server builds receive the selected package and leave unrelated files on the worker',{skip},async t=>{
+  const {checkout,enable,bind,call,laptop,origin}=await setup(t)
+  laptop.env.DESIGN_STORYBOOK_ADAPTER='adapters/explorers/build.ts'
+  mkdirSync(join(checkout,'widget'))
+  writeFileSync(join(checkout,'widget/package.json'),'{"name":"widget"}')
+  writeFileSync(join(checkout,'widget/index.html'),'<button>Original</button>')
+  // This filename is legal on the worker but cannot be packed for upload.
+  writeFileSync(join(checkout,'unrelated:notes.txt'),'local only')
+  enable()
+  const {task}=await bind({brief:'Improve the widget',options:{package:'widget',explorer:'app'}})
+  const slot=await call('round.reserve',{taskId:task.id,eventId:task.events[0].id})
+  const ref={taskId:task.id,revisionId:slot.id,editorId:slot.editorId}
+  const file=join(slot.dir,'widget/index.html')
+  writeFileSync(file,'<button>Edited</button>')
+  const result=await call('preview.build',ref)
+  assert.equal(result.buildServer,origin)
+  assert.equal(result.inputScope.kind,'static')
+  assert.equal(result.execution,'container')
+  assert.equal(readFileSync(join(laptop.env.DESIGN_HOME,'jobs',result.attempt,'site/index.html'),'utf8'),'<button>Edited</button>')
+  assert.doesNotMatch(readFileSync(result.diffPath,'utf8'),/unrelated|picker\.txt/)
+  assert.equal(readFileSync(join(checkout,'unrelated:notes.txt'),'utf8'),'local only')
+})
+
+test('a scoped preview cannot silently grow into a full server upload on source refresh',async t=>{
+  const {checkout,enable,bind,call,laptop,folder}=await setup(t,true)
+  laptop.env.DESIGN_STORYBOOK_ADAPTER='adapters/explorers/build.ts'
+  mkdirSync(join(checkout,'widget'))
+  writeFileSync(join(checkout,'widget/package.json'),'{"name":"widget"}')
+  writeFileSync(join(checkout,'widget/index.html'),'<button>Inside</button>')
+  enable()
+  const {task,ref}=await bind({options:{package:'widget',explorer:'app'}})
+  assert.equal(task.inputScope.kind,'static')
+  writeFileSync(join(checkout,'tsconfig.json'),'{}')
+  await assert.rejects(call('task.refresh',ref),/Server preview interrupted|scope changed/)
+  const after=await call('task.get',{...ref,watch:false})
+  assert.equal(after.refresh.retryRequired,true)
+  assert.match(after.refresh.error,/scope changed/)
+  assert.equal(after.revisions[0].id,ref.revisionId)
+  assert.deepEqual(readdirSync(folder),[])
 })

@@ -42,6 +42,7 @@ const usedModel=computed(()=>{
   return activity.value?.requestedModel || ''
 })
 const label=computed(()=>{
+  if(props.task.autoDelivery) return 'T3 delivery'
   if(!props.task.workspacePi) return 'Connect agent'
   if(props.task.worker) return 'Pi on worker'
   return activity.value ? `Pi · ${status.value}` : 'Manage Pi'
@@ -98,13 +99,19 @@ async function toggle(){
   </button>
   <dialog ref="dialog" aria-labelledby="connect-title" @cancel="busy && $event.preventDefault()">
     <button class="close icon" aria-label="Close agent settings" :disabled="busy" @click="dialog?.close()"><X/></button>
-    <h2 id="connect-title">{{task.workspacePi?'Workspace Pi':'Connect a coding agent'}}</h2>
+    <h2 id="connect-title">{{task.workspacePi?'Workspace Pi':task.autoDelivery?'T3 delivery':'Connect a coding agent'}}</h2>
     <template v-if="!task.workspacePi">
       <p>Run a connection command {{ task.worker ? 'on ' + task.worker.name : server ? 'on the server' : '' }}
         in <strong>{{task.checkout}}</strong>. For optional project skills, run <kbd>design init</kbd> first.</p>
       <h3>Codex or Claude in T3 Code</h3>
+      <template v-if="task.autoDelivery">
+        <p>Studio sends new requests to the original T3 thread. No listener is required. Model charges may apply.</p>
+        <p>To stop automatic delivery for this checkout, run <kbd>design connect t3 --forget</kbd> in the original project.</p>
+        <p>To switch this design to a listener, run</p>
+      </template>
       <code>design connect t3 --task {{localId}}</code>
       <p>Choose your conversation and keep the listener running. Feedback can start paid turns.</p>
+      <p v-if="!task.autoDelivery">For future designs, run <kbd>design connect t3 --auto</kbd> in the project's T3 terminal to approve automatic delivery.</p>
       <details>
         <summary>Pick up requests manually with CLI or MCP</summary>
         <p>Give your agent the command below. For MCP setup, run <kbd>design connect mcp</kbd>.</p>

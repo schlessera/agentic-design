@@ -14,6 +14,13 @@ function run(cwd: string, command: string, ...args: string[]) {
   })
 }
 
+// The whole UI workspace needs its generated CSS, even for an unrelated
+// story. This preparation is independent of the picker-specific fixtures.
+export function prepareBrainKit(root:string, filters:string[] = []) {
+  run(root, 'bun', 'install', '--frozen-lockfile', '--ignore-scripts', ...filters.flatMap(name=>['--filter',name]))
+  run(root, 'bun', 'scripts/build.ts', '--for', 'ui-kit,ui-sdk,ui-react', '--jobs=2')
+}
+
 export async function brainKitBuild(source: string, destination: string, storyId: string, options: Options = {}): Promise<Built> {
   const root = await realpath(source)
   const kit = join(root, 'packages/ui-kit')
@@ -30,8 +37,7 @@ export async function brainKitBuild(source: string, destination: string, storyId
     throw new Error('Expected an empty preview directory outside the source copy')
   }
 
-  run(root, 'bun', 'install', '--frozen-lockfile', '--ignore-scripts')
-  run(root, 'bun', 'scripts/build.ts', '--for', 'ui-kit,ui-sdk,ui-react', '--jobs=2')
+  prepareBrainKit(root,options.workspaceFilters)
   if (process.env.DESIGN_STORYBOOK_TESTS === '1') {
     run(kit, join(root, 'node_modules/.bin/vitest'), 'run',
       '--project=storybook', '--project=storybook-light',

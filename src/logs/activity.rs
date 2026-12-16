@@ -16,7 +16,7 @@ pub fn operation(op: &str) -> &str {
         project.create project.defaults project.discover project.adapt project.counterpart
         host.connect host.disconnect host.next host.received host.attach host.status host.offer host.piModels host.launchPi host.stopPi
         reviewer.confirm decision.set comparison.set comparison.read direction.lock direction.unlock direction.confirm
-        state.inventory state.review state.capture feature.inspect feature.borrow
+        state.inventory state.review state.capture state.reviewBatch state.captureBatch feature.inspect feature.borrow
         reconciliation.propose reconciliation.inspect reconciliation.review reconciliation.accept
         reference.add reference.list reference.read reference.use reference.save reference.library reference.import
         policy.get policy.inspect policy.reserveSpend policy.settleSpend policy.reportSpend
@@ -296,13 +296,27 @@ pub fn api(op: &str, input: &Value, reply: &Result<Value>, mut fields: Value, st
     fields["status"] = json!(if reply.is_ok() { 200 } else { 409 });
     fields["outcome"] = json!(if denied {
         "denied"
-    } else if reply.is_err() || state == "failed" || input["passed"] == false {
+    } else if reply.is_err() {
         "error"
-    } else if state == "interrupted" {
-        "cancelled"
     } else {
         "ok"
     });
+    // A reviewer can successfully report a defect. Count transport and
+    // handler failures independently from the verdict on the design.
+    if reply.is_ok()
+        && matches!(
+            op,
+            "review.record" | "state.review" | "policy.inspect" | "reconciliation.review"
+        )
+    {
+        fields["passed"] = json!(input["passed"] != false && input["screenPassed"] != false);
+    }
+    if reply.is_ok()
+        && op == "state.reviewBatch"
+        && let Some(rows) = input["reviews"].as_array()
+    {
+        fields["failedCases"] = json!(rows.iter().filter(|r| r["passed"] == false).count());
+    }
     if matches!(
         state,
         "failed"
@@ -354,7 +368,7 @@ pub fn api(op: &str, input: &Value, reply: &Result<Value>, mut fields: Value, st
             fields[key] = json!(value)
         }
     }
-    for key in ["ask", "redirect", "sync", "passed", "requireScreen"] {
+    for key in ["ask", "redirect", "sync", "requireScreen"] {
         if let Some(value) = input[key].as_bool() {
             fields[key] = json!(value)
         }
@@ -479,6 +493,14 @@ pub fn activity(tid: &str, input: &Value) -> Result<Value> {
         };
         let mut fields = json!({"source":"studio","taskId":tid,"action":action,"outcome":if entry["failed"]==true ||
             matches!(action,"offline"|"exception"|"rejection"|"preview.timeout") {"error"} else {"ok"}});
+        if action == "preview.mismatch"
+            && let Some(
+                reason @ ("incompatible" | "missing" | "ambiguous" | "unavailable" | "unobserved"
+                | "timeout" | "invalid" | "replay"),
+            ) = entry["reason"].as_str()
+        {
+            fields["reason"] = json!(reason);
+        }
         if let Some(time) = entry["clientTimeUs"]
             .as_u64()
             .filter(|n| *n < (1_u64 << 53))

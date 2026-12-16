@@ -1,9 +1,10 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, realpathSync, statSync, unlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs'
 import { execFileSync } from 'node:child_process'
+import { request } from 'node:http'
 import { dirname, isAbsolute, join } from 'node:path'
 import type { LocalShare } from './network-origin.ts'
 import { runSync } from './network-transport.ts'
@@ -106,6 +107,36 @@ function read<T>(path: string): T | undefined {
   } finally {
     closeSync(fd)
   }
+}
+
+type Gateway = {origin:string, port:number, instance:string, previews:boolean}
+
+// Keep the serving profile discoverable without storing another credential.
+// The instance ID distinguishes stale files and a different process reusing a port.
+export function announceGateway(home:string, gateway:Gateway) {
+  const path = join(home,'network','gateway.json')
+  const tmp = path + '.' + random(16)
+  writeFileSync(tmp,JSON.stringify(gateway),{flag:'wx',mode:0o600})
+  renameSync(tmp,path)
+  return () => {
+    if (read<Gateway>(path)?.instance === gateway.instance) unlinkSync(path)
+  }
+}
+
+export async function activeGateway(home:string):Promise<Gateway|undefined> {
+  const gateway = read<Gateway>(join(home,'network','gateway.json'))
+  if (!gateway || !Number.isInteger(gateway.port) || gateway.port < 1 || gateway.port > 65535 ||
+      !idPattern.test(gateway.instance) || validateOrigin(gateway.origin) !== gateway.origin) return
+  const live = await new Promise<boolean>(resolve => {
+    const req = request({hostname:'127.0.0.1',port:gateway.port,method:'HEAD',agent:false,
+      signal:AbortSignal.timeout(1000),headers:{host:new URL(gateway.origin).host}},res=>{
+      res.resume()
+      resolve(res.statusCode === 204 && res.headers['x-design-instance'] === gateway.instance)
+    })
+    req.once('error',()=>resolve(false))
+    req.end()
+  })
+  return live ? gateway : undefined
 }
 
 type Invite = Pick<Device, 'name' | 'role' | 'admin' | 'share' | 'builds' | 'expiresAt'>

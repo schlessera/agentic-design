@@ -21,12 +21,16 @@ use std::{
 };
 
 #[derive(Default)]
-pub struct Jobs(Mutex<HashMap<String, (u32, bool)>>);
+pub struct Jobs {
+    running: Mutex<HashMap<String, (u32, bool)>>,
+    batch: Mutex<()>,
+}
 
 enum Step<'a> {
     Adapter(&'a str),
-    Server(&'a crate::offload::Target),
+    Server(&'a crate::offload::Target, &'a Value),
     Capture,
+    Cases,
 }
 
 #[derive(Debug)]
@@ -55,7 +59,7 @@ fn render_input(folder: &Path, bytes: &[u8]) -> Result<fs::File> {
 
 impl Jobs {
     pub fn shutdown(&self) {
-        for (attempt, &(pid, docker)) in self.0.lock().unwrap().iter() {
+        for (attempt, &(pid, docker)) in self.running.lock().unwrap().iter() {
             stop(pid);
             if docker {
                 crate::container::stop(attempt)
@@ -77,7 +81,7 @@ impl Jobs {
             r.error = Some("Preview canceled. Retry when ready.".into());
             r.attempt.clone().context("Missing attempt")
         })?;
-        if let Some(&(pid, docker)) = self.0.lock().unwrap().get(&attempt) {
+        if let Some(&(pid, docker)) = self.running.lock().unwrap().get(&attempt) {
             stop(pid);
             if docker {
                 crate::container::stop(&attempt)
@@ -96,24 +100,29 @@ impl Jobs {
         args: &[&str],
     ) -> Result<(Vec<u8>, &'static str)> {
         let attempt = r.attempt.as_ref().unwrap();
+        let process_key = if matches!(step, Step::Cases) {
+            id()
+        } else {
+            attempt.clone()
+        };
         let log = folder.join("worker.log");
         let result = folder.join("result");
         let (script, execution) = match step {
-            Step::Capture => ("scripts/render.ts", "native"),
+            Step::Capture | Step::Cases => ("scripts/render.ts", "native"),
             Step::Adapter(script) => (
                 script,
                 crate::policy::execution_for_source(store, &t.id, &folder.join("src"))?,
             ),
-            Step::Server(_) => {
+            Step::Server(..) => {
                 crate::policy::execution_for_source(store, &t.id, &folder.join("src"))?;
                 ("", "container")
             }
         };
-        let remote = matches!(step, Step::Server(_));
+        let remote = matches!(step, Step::Server(..));
         let docker = !remote && execution == "container";
         let mut stdin = Stdio::null();
-        let mut cmd = if let Step::Server(target) = step {
-            target.command(store, t, r, folder)?
+        let mut cmd = if let Step::Server(target, options) = step {
+            target.command(store, t, r, folder, options)?
         } else if docker {
             crate::container::command(folder, script, args, attempt)
                 .context("Container preview unavailable. Retry with Docker ready")?
@@ -133,7 +142,7 @@ impl Jobs {
             }
             cmd.arg("--experimental-strip-types")
                 .arg(crate::worker(script));
-            if matches!(step, Step::Capture) {
+            if matches!(step, Step::Capture | Step::Cases) {
                 let (settings, paths) = args.split_last().context("Missing render settings")?;
                 stdin = render_input(folder, settings.as_bytes())?.into();
                 cmd.args(paths).arg("-");
@@ -153,15 +162,22 @@ impl Jobs {
             }
             cmd
         };
-        let mut running = self.0.lock().unwrap();
+        let mut running = self.running.lock().unwrap();
         let current = store.get(&t.id)?;
         // A refresh stages an entire comparison before publishing any tiles.
         // Its proposed baseline ID owns all of those otherwise private builds.
         let staged = current.refresh["buildingId"] == t.revisions[0].id;
+        let cases = matches!(step, Step::Cases);
         ensure!(
-            staged
+            (!cases && staged)
                 || current.revision(&r.id).is_ok_and(|rev| {
-                    rev.attempt == r.attempt && rev.status == "building" && !rev.superseded
+                    rev.attempt == r.attempt
+                        && !rev.superseded
+                        && if cases {
+                            rev.status == "ready" && current.locked_id.as_ref() == Some(&r.id)
+                        } else {
+                            rev.status == "building"
+                        }
                 }),
             "Build superseded"
         );
@@ -179,8 +195,8 @@ impl Jobs {
             .process_group(0);
         let action = match step {
             Step::Adapter(_) => "preview",
-            Step::Server(_) => "offload",
-            Step::Capture => "capture",
+            Step::Server(..) => "offload",
+            Step::Capture | Step::Cases => "capture",
         };
         let (mut child, trace) = ProcessLog::new(&cmd, action)
             .task(
@@ -190,7 +206,7 @@ impl Jobs {
             )
             .spawn(&mut cmd)
             .context("Starting preview adapter")?;
-        running.insert(attempt.clone(), (child.id(), docker));
+        running.insert(process_key.clone(), (child.id(), docker));
         drop(running);
         let start = Instant::now();
         let (status, reason) = loop {
@@ -204,7 +220,7 @@ impl Jobs {
             }
             std::thread::sleep(Duration::from_millis(75));
         };
-        self.0.lock().unwrap().remove(attempt);
+        self.running.lock().unwrap().remove(&process_key);
         drop(output);
         trace.finish(Some(status), reason);
         if !status.success() && matches!(step, Step::Adapter(_)) {
@@ -224,6 +240,13 @@ impl Jobs {
                 crate::container::stop(attempt)
             }
             bail!(AdapterInterrupted(status));
+        }
+        if cases && !status.success() {
+            let message = fs::read_to_string(&log).unwrap_or_default();
+            bail!(
+                "Case capture failed. {}",
+                message.trim().chars().take(1024).collect::<String>()
+            );
         }
         if remote && !status.success() {
             let message = fs::read_to_string(&log).unwrap_or_default();
@@ -254,10 +277,13 @@ impl Jobs {
         task: &str,
         rid: &str,
         claim: Option<&str>,
+        editor: Option<&str>,
     ) -> Result<Value> {
         let attempt = id();
         let t = store.claimed(task, claim, Some(rid), |t| {
             let r = t.edit(rid)?;
+            ensure!(editor.is_none_or(|id| id == r.working_copy.as_ref().map_or(&r.id, |d| &d.id)),
+                "Obsolete editor. Use the current correction directory and editorId from round.reserve.");
             ensure!(
                 !r.superseded && r.editable(),
                 "This revision already has a build"
@@ -287,6 +313,13 @@ impl Jobs {
                                 && task.refresh["status"] != "building",
                             "Server preview is stale. The baseline changed during this build."
                         );
+                    }
+                    if task.view_settings["width"].is_null()
+                        && task.view_settings["height"].is_null()
+                        && let Some(viewport) = reply.get("viewport")
+                    {
+                        task.view_settings["width"] = viewport["width"].clone();
+                        task.view_settings["height"] = viewport["height"].clone();
                     }
                     let rev = task.edit(rid)?;
                     ensure!(
@@ -371,6 +404,17 @@ impl Jobs {
         // Keep only the sealed input, published site, captures and logs.
         let _ = fs::remove_dir_all(folder.join("src"));
         let _ = fs::remove_dir_all(folder.join("container-site"));
+        if result.is_err() {
+            // No evidence is published for a failed build. The editor and
+            // last rejected snapshot still own the files needed for retry.
+            let _ = fs::remove_dir_all(folder.join("site"));
+            let _ = fs::remove_dir_all(
+                store
+                    .root(t)
+                    .join(r.attempt.as_ref().unwrap())
+                    .join("snapshot"),
+            );
+        }
         result
     }
 
@@ -392,15 +436,48 @@ impl Jobs {
             .root(t)
             .join(r.base_id.as_ref().unwrap_or(&current.id))
             .join("source");
-        source::copy_tree(&store.working_copy(t, r), &snapshot)?;
+        store.seal(t, r, &snapshot)?;
         let mut diff = None;
         if r.id != current.id {
             let path = archive.join("changes.patch");
             source::diff(&base, &snapshot, &path)?;
+            if let Some(rejected) = &r.rejected_digest {
+                ensure!(
+                    &source::digest(&path)? != rejected,
+                    "The rejected draft is unchanged. Edit the new correction directory {} before building again.",
+                    store.working_copy(t, r).display()
+                );
+            }
             diff = Some(path);
         }
         let work = folder.join("src");
-        source::copy_tree(&snapshot, &work)?;
+        let scope = crate::scope::Scope::plan(t, &snapshot);
+        if target.is_some() {
+            for previous in [
+                t.input_scope.as_ref(),
+                r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                ensure!(
+                    scope.as_ref() == Some(previous),
+                    "Server preview scope changed. Review dependencies and reopen with options.fullProject to send a broader project."
+                );
+            }
+        }
+        source::project(&snapshot, &work, scope.as_ref())?;
+        let mut options = Value::Object(t.options.as_object().cloned().unwrap_or_default());
+        options.as_object_mut().unwrap().remove("workspaceFilters");
+        options.as_object_mut().unwrap().remove("staticPackage");
+        if scope.as_ref().is_some_and(|s| s.kind == "static") {
+            options["staticPackage"] = json!(true);
+        }
+        if let Some(s) = &scope
+            && !s.filters.is_empty()
+        {
+            options["workspaceFilters"] = json!(s.filters);
+        }
         let site = folder.join("site");
         let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
             .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
@@ -408,7 +485,7 @@ impl Jobs {
             server.check(store, t, r, &snapshot).context(
                 "Server preview inputs changed. Refresh the checkout or retry the draft.",
             )?;
-            Step::Server(server)
+            Step::Server(server, &options)
         } else {
             Step::Adapter(&adapter)
         };
@@ -422,7 +499,7 @@ impl Jobs {
                 as_str(&work)?,
                 as_str(&site)?,
                 &t.story,
-                &t.options.to_string(),
+                &options.to_string(),
             ],
         )?;
         let mut result: Value = serde_json::from_slice(output.trim_ascii())?;
@@ -467,10 +544,25 @@ impl Jobs {
             );
         }
         let mut display = t.view_settings.clone();
+        let suggested = &result["viewport"];
+        let use_viewport = display["width"].is_null()
+            && display["height"].is_null()
+            && display["selection"].is_null()
+            && ["width", "height"].iter().all(|&key| {
+                suggested[key]
+                    .as_u64()
+                    .is_some_and(|v| (100..=4096).contains(&v))
+            });
+        if use_viewport {
+            for key in ["width", "height"] {
+                display[key] = suggested[key].clone();
+            }
+        }
         if let Some(values) = display.as_object_mut() {
             values.retain(|key, _| matches!(key.as_str(), "width" | "height" | "theme" | "touch"));
         }
-        let mut images = vec![];
+        let mut captures = vec![];
+        let mut contexts = vec![];
         for (name, preview) in [("component", Some(component)), ("screen", caller)] {
             if let Some(preview) = preview {
                 let mut context = display.clone();
@@ -492,37 +584,33 @@ impl Jobs {
                     settings["restore"] =
                         json!(r.label == "Current" || t.view_settings["sync"] != false);
                 }
-                let capture = folder.join(if name == "component" {
-                    "render.png"
-                } else {
-                    "screen.png"
-                });
-                let (rendered, _) = self.run(
-                    store,
-                    t,
-                    r,
-                    folder,
-                    Step::Capture,
-                    &[
-                        &store.preview_url(attempt, preview),
-                        as_str(&capture)?,
-                        &settings.to_string(),
-                    ],
-                )?;
-                let url = String::from_utf8(rendered)?;
-                let actual = url
-                    .strip_prefix(&store.preview_url(attempt, ""))
-                    .context("Unexpected render origin")?;
-                context["path"] = json!(route(actual)?);
-                images.push((name, url, context, store.put_image(t, &fs::read(capture)?)?));
+                captures.push(json!({"url":store.preview_url(attempt, preview),"settings":settings,"inspect":name=="component"}));
+                contexts.push((name, context));
             }
         }
+        // Share browser startup, never cookies, storage or a document between views.
+        let tmp = tempfile::tempdir_in(folder)?;
+        let (rendered, _) = self.run(
+            store,
+            t,
+            r,
+            folder,
+            Step::Capture,
+            &[
+                "--batch",
+                as_str(tmp.path())?,
+                &serde_json::to_string(&captures)?,
+            ],
+        )?;
+        let rows: Vec<Value> = serde_json::from_slice(&rendered)?;
+        ensure!(rows.len() == contexts.len(), "Missing build capture");
         if let Some(server) = target {
             server
                 .check(store, t, r, &snapshot)
                 .context("Server preview is stale. Refresh the checkout or retry the draft.")?;
         }
         let mut rev = r.clone();
+        rev.rejected_digest = None;
         rev.build_server = target.map(|server| server.server.clone());
         rev.preview = Some(path.into());
         rev.screen_preview = screen.map(String::from);
@@ -536,10 +624,25 @@ impl Jobs {
         }
         .into();
         let mut reply = json!({"revisionId":rev.id,"attempt":attempt,"status":rev.status,"diffPath":diff,"execution":execution});
+        if let Some(s) = &scope {
+            reply["inputScope"] = json!(s);
+        }
+        if use_viewport {
+            reply["viewport"] = json!({"width":display["width"],"height":display["height"]});
+        }
         if let Some(server) = &rev.build_server {
             reply["buildServer"] = json!(server);
         }
-        for (name, url, context, hash) in images {
+        for (index, ((name, mut context), row)) in contexts.into_iter().zip(rows).enumerate() {
+            let url = arg(&row, "url")?;
+            let actual = url
+                .strip_prefix(&store.preview_url(attempt, ""))
+                .context("Unexpected render origin")?;
+            context["path"] = json!(route(actual)?);
+            if let Some(features) = row["features"].as_array() {
+                context["features"] = json!(features);
+            }
+            let hash = store.put_image(t, &fs::read(tmp.path().join(format!("{index}.png")))?)?;
             rev.observe("render", Some(hash))?;
             let obs = rev.observations.last_mut().unwrap();
             obs.context = context.as_object().cloned().unwrap_or_default();
@@ -554,8 +657,99 @@ impl Jobs {
             }
         }
         rev.catalog = catalog;
+        reply["coverage"] = t.coverage(&rev);
         rev.describe_review(&mut reply);
         Ok((rev, reply))
+    }
+
+    pub fn capture_batch(&self, store: &Store, t: &Task, input: &Value) -> Result<Value> {
+        let rid = arg(input, "revisionId")?;
+        let ids = input["caseIds"].as_array().context("Expected caseIds")?;
+        ensure!((1..=32).contains(&ids.len()), "Select 1 to 32 cases");
+        ensure!(
+            input.get("includeUnchanged").is_none_or(Value::is_boolean),
+            "Expected a boolean includeUnchanged setting"
+        );
+        let mut unique = std::collections::HashSet::new();
+        let mut requests = Vec::new();
+        for id in ids {
+            let key = id.as_str().context("Expected case ID")?;
+            ensure!(unique.insert(key), "Duplicate case in batch");
+            requests.push(case_target(store, t, rid, key)?);
+        }
+        let rev = t.revision(rid)?;
+        // A caller can split a large board into several batches, but only
+        // one batch owns an active browser here at a time.
+        let _slot = self.batch.lock().unwrap();
+        let temp = tempfile::tempdir_in(&store.home)?;
+        let folder = temp.path();
+        let (output, _) = self.run(
+            store,
+            t,
+            rev,
+            folder,
+            Step::Cases,
+            &[
+                "--batch",
+                as_str(folder)?,
+                &serde_json::to_string(&requests)?,
+            ],
+        )?;
+        let rendered: Vec<Value> = serde_json::from_slice(&output)?;
+        ensure!(rendered.len() == requests.len(), "Missing batch capture");
+
+        // Stage content-addressed PNGs before acquiring the writer lock.
+        // A stale case or failed replay cannot commit a partial board.
+        let mut captures = Vec::new();
+        for (index, row) in rendered.iter().enumerate() {
+            ensure!(
+                arg(row, "url")?.starts_with(&store.preview_url(rev.attempt.as_ref().unwrap(), "")),
+                "Unexpected render origin"
+            );
+            let bytes = fs::read(folder.join(format!("{index}.png")))?;
+            captures.push((store.put_image(t, &bytes)?, bytes.len()));
+        }
+        store.update(&t.id, |task| {
+            let mut results = Vec::new();
+            let mut images = HashMap::new();
+            let mut remaining = 8 * 1024 * 1024;
+            for ((case_id, request), (hash, size)) in ids.iter().zip(requests).zip(captures) {
+                let key = case_id.as_str().unwrap();
+                ensure!(
+                    case_target(store, task, rid, key)? == request,
+                    "The case changed. Capture again"
+                );
+                let context = request["settings"].as_object().unwrap();
+                let mut row = json!({"caseId":key,"change":"new"});
+                if let Some(prior) = previous_render(task, key, context) {
+                    row["previousObservationId"] = json!(prior.id);
+                    row["change"] = json!(if prior.hash.as_ref() == Some(&hash) {
+                        "unchanged"
+                    } else {
+                        "changed"
+                    });
+                }
+                let r = task.edit(rid)?;
+                let obs = r.observe("render", Some(hash.clone()))?;
+                r.observations.last_mut().unwrap().context = context.clone();
+                row["observationId"] = json!(obs.id);
+                if row["change"] != "unchanged" || input["includeUnchanged"] == true {
+                    if let Some(first) = images.get(&hash) {
+                        row["sameImageAs"] = json!(first);
+                    } else {
+                        if size <= remaining {
+                            remaining -= size;
+                            row["imagePath"] = json!(store.root(t).join(format!("{hash}.png")));
+                        } else {
+                            row["fetchImage"] = json!(true);
+                        }
+                        images.insert(hash, key);
+                    }
+                }
+                results.push(row);
+            }
+            Ok(json!({"revisionId":rid,"results":results}))
+        })
     }
 
     pub fn capture(
@@ -678,9 +872,57 @@ impl Jobs {
             rev.observe(if case.is_some(){"render"}else{"replay"},Some(hash))?;
             let obs=rev.observations.last_mut().unwrap();
             obs.context=context;
-            Ok(json!({"observationId":obs.id,"revisionId":rid,"observation":obs,"imagePath":store.image(t,obs)?,"url":url}))
+            let mut result = json!({"observationId":obs.id,"revisionId":rid,"observation":obs,"imagePath":store.image(t,obs)?,"url":url});
+            if obs.kind == "replay" {
+                result["eligibleForReview"] = json!(false);
+            }
+            Ok(result)
         })
     }
+}
+
+fn case_target(store: &Store, t: &Task, rid: &str, key: &str) -> Result<Value> {
+    let r = t.revision(rid)?;
+    ensure!(
+        t.locked_id.as_deref() == Some(rid) && !r.superseded && r.status == "ready",
+        "Select the current locked revision"
+    );
+    let attempt = r.attempt.as_deref().context("No active preview")?;
+    let mut context = crate::store::observation_context(t, rid, &json!({"caseId":key}))?;
+    let view = context
+        .entry("view")
+        .or_insert(json!("component"))
+        .as_str()
+        .context("Unknown view")?
+        .to_owned();
+    let story = context
+        .get("story")
+        .and_then(Value::as_str)
+        .filter(|name| *name != t.story);
+    let path = r
+        .route(&view, story)
+        .context("No matching case in this preview")?;
+    Ok(json!({"url":store.preview_url(attempt,path), "settings":context}))
+}
+
+fn previous_render<'a>(
+    task: &'a Task,
+    key: &str,
+    context: &serde_json::Map<String, Value>,
+) -> Option<&'a crate::model::Observation> {
+    let case = task.cases.iter().find(|case| case.id == key)?;
+    let id = match case.status.as_str() {
+        "ready" => case.observation_id.as_ref()?,
+        "pending" => case.previous_observation_id.as_ref()?,
+        _ => return None,
+    };
+    task.revisions
+        .iter()
+        .rev()
+        .flat_map(|r| &r.observations)
+        .find(|obs| {
+            &obs.id == id && obs.kind == "render" && obs.hash.is_some() && &obs.context == context
+        })
 }
 
 fn route(path: &str) -> Result<&str> {

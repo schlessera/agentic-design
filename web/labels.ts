@@ -5,7 +5,7 @@ export const evidenceLabels = {
   capture: 'Live capture', render: 'Render', replay: 'Replay', unavailable: 'Image unavailable',
 }
 
-export function project(task: Task) {
+export function project(task: Pick<Task, 'standalone'|'name'|'checkout'>) {
   if (task.standalone && task.name) return task.name
   return task.checkout.split('/').filter(Boolean).pop() || task.checkout
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { get } from 'node:http'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -16,7 +16,7 @@ import { offlineRegistry } from './network-update-fixture.ts'
 async function network(t: TestContext) {
   const server = pilot(), worker = pilot()
   // These tests share tasks explicitly, so automatic publishing stays off.
-  worker.env.DESIGN_LOCAL_LINKS = '1'
+  Object.assign(worker.env,{DESIGN_LOCAL_LINKS:'1'})
   const client = {...server.env, DESIGN_HOME:join(server.state,'client')}
   const registry = offlineRegistry(server.state)
   const binary = server.env.DESIGN_BIN
@@ -94,6 +94,14 @@ test('Hybrid Studio reviews uncommitted worker code and returns the verified pat
     JSON.parse(cli(client,['client','office','call',op,JSON.stringify(input)]))
   const tasks:Task[] = remote('task.list')
   assert.deepEqual(tasks.map(t => t.id).sort(),[central.id,shared.id].sort())
+  const workerRoot = realpathSync(worker.checkout)
+  const serverRoot = realpathSync(server.checkout)
+  assert.deepEqual(remote('task.list',{checkout:workerRoot,summary:true}).map((t:Task)=>t.id),[shared.id])
+  assert.deepEqual(remote('task.list',{checkout:serverRoot}).map((t:Task)=>t.id),[central.id])
+  const projects = await studio.projects()
+  assert.deepEqual(projects.map(t=>t.id).sort(),[central.id,shared.id].sort())
+  assert.ok(projects.every(t=>!('revisions' in t) && !('catalog' in t) && !('materials' in t)))
+  assert.equal(projects.find(t=>t.id===shared.id)?.worker?.online,true)
   const info:Task = remote('task.get',{taskId:shared.id})
   assert.partialDeepStrictEqual(info.worker,{name:'laptop',taskId,online:true,allowApply:true})
   assert.doesNotMatch(JSON.stringify(info),/local-only|imagePath|#pair=/)

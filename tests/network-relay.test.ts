@@ -21,7 +21,7 @@ function fixture(t:TestContext) {
   t.after(()=>{ relay.close(); rmSync(home,{force:true,recursive:true}) })
   const signal = new AbortController().signal
   const poll = (running:string[]=[])=>relay.worker(worker,'poll',{session,shares:[share],running},signal) as Promise<{
-    jobs:Array<{id:string,requestId:string,work:{op:string,input:Record<string,unknown>}}>
+    jobs:Array<{id:string,requestId:string,work:{op:string,input:Record<string,unknown>,ifCursor?:string}}>
   }>
   const call = (op:string)=>relay.call(share.id,{kind:'studio',op,input:{taskId:share.id}},viewer.id)
   const respond = (requestId:string,result:object)=>relay.worker(worker,'result',{session,requestId,result},signal)
@@ -139,4 +139,64 @@ test('large uploads wait for a separate poll instead of overflowing the worker r
     await respond(jobs[0].requestId,{ok:true})
     assert.deepEqual(await result,{ok:true})
   }
+})
+
+test('link readiness requires a fresh acknowledgement from the same authorized worker session',async t=>{
+  const {worker,pair,signal,relay,share,session,poll,respond,task} = fixture(t)
+  const check = () => relay.worker(worker,'link',{id:share.id},signal)
+  await assert.rejects(relay.worker(pair('foreign'),'link',{id:share.id},signal),{status:404})
+  await assert.rejects(relay.worker(pair('updates',false),'link',{id:share.id},signal),{status:403})
+  assert.deepEqual(await check(),{status:'offline'})
+  const {jobs:[job]} = await poll()
+  assert.deepEqual(await check(),{status:'pending'})
+  await respond(job.requestId,task)
+  assert.deepEqual(await check(),{status:'ready'})
+  await relay.worker(worker,'leave',{session},signal)
+  assert.deepEqual(await check(),{status:'offline'})
+  const {jobs:[again]} = await poll()
+  assert.deepEqual(await check(),{status:'pending'})
+  await respond(again.requestId,task)
+  assert.deepEqual(await check(),{status:'ready'})
+})
+
+test('coalescing respects reviewer identity, explicit reads, intervening writes and offline snapshots',async t=>{
+  const {devices,worker,viewer,session,signal,relay,share,register,call,poll,respond,task} = fixture(t)
+  await register()
+  const ifCursor = 'd'.repeat(64)
+  const read = (owner = viewer.id) => relay.call(share.id,{kind:'studio',op:'task.get',ifCursor,input:{taskId:share.id}},owner)
+  const other = devices.pair(devices.invite('client','Second viewer'),'client').device.id
+  const requests = [read(),read(),read(other),call('feedback.submit'),read(),call('task.get')]
+  const {jobs} = await poll()
+  assert.equal(jobs.length,5)
+  assert.deepEqual(jobs.map(j=>j.work.op),['task.get','task.get','feedback.submit','task.get','task.get'])
+  for (const job of jobs.slice(0,2)) await respond(job.requestId,{unchanged:true,cursor:ifCursor})
+  const receipt = {id:'c'.repeat(32),text:'Still here'}
+  await respond(jobs[2].requestId,receipt)
+  await respond(jobs[3].requestId,task)
+  await respond(jobs[4].requestId,task)
+  const results = await Promise.all(requests)
+  assert.ok(results.slice(0,3).every(result=>result.unchanged && result.cursor===ifCursor))
+  assert.equal(results[3].id,receipt.id)
+  await relay.worker(worker,'leave',{session},signal)
+  const disconnected = await read()
+  assert.equal(disconnected.worker.online,false)
+  assert.deepEqual(disconnected.events,[receipt])
+})
+
+test('a project listing conditionally refreshes the worker snapshot without waking a checkout watcher',async t=>{
+  const {relay,task,poll,respond} = fixture(t)
+  let now = Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const {jobs:[initial]} = await poll()
+  const cursor = 'a'.repeat(64)
+  await respond(initial.requestId,{...task,cursor})
+  await new Promise<void>(resolve=>setImmediate(resolve))
+  now += 5500
+  assert.deepEqual(relay.list('/other'),[])
+  assert.equal(relay.list('/work/')[0].name,task.name)
+  const {jobs:[refresh]} = await poll()
+  assert.equal(refresh.work.ifCursor,cursor)
+  assert.equal(refresh.work.input.watch,false)
+  await respond(refresh.requestId,{unchanged:true,cursor})
+  assert.equal(relay.list()[0].name,task.name)
 })

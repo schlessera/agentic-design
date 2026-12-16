@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import {computed,ref,watch,onMounted} from 'vue'
 import { ArrowRight, ArrowUpRight, FileArchive, FolderGit2, Layers, LoaderCircle, Plus, Search, Terminal } from '@lucide/vue'
-import type {DesignClient,Task} from '../sdk/client'
+import type {DesignClient,ProjectRow,Task} from '../sdk/client'
 import type {Package} from '../adapters/explorers/discover'
 import {hostNames,message,project} from './labels'
 
-const props=defineProps<{client:DesignClient,tasks:Task[],server?:boolean}>()
+const props=defineProps<{client:DesignClient,tasks:ProjectRow[],server?:boolean}>()
 const emit=defineEmits<{open:[id:string]}>()
 const modes=[{id:'repo',title:'Open checkout',icon:FolderGit2},{id:'new',title:'Start from scratch',icon:Plus},{id:'import',title:'Import',icon:FileArchive}] as const
 const availableModes=props.server?modes.filter(item=>item.id!=='import'):modes
@@ -160,9 +160,9 @@ async function submit(){
               <span><strong>{{task.name||project(task)}}</strong>
                 <small>{{task.events[0]?.text||(task.story==='auto'?task.checkout:task.story)}}</small>
                 <small v-if="task.worker" :class="{warning:!task.worker.online}">
-                  Worker · {{ task.worker.name }} · {{ task.worker.online ? 'Online' : 'Offline' }} · {{hostNames[task.host]}}
+                  Worker · {{ task.worker.name }} · {{ task.worker.online ? 'Online' : 'Offline' }} · {{task.autoDelivery ? 'T3 inbox' : hostNames[task.host]}}
                 </small>
-                <small v-else>{{ server ? 'Server · ' : '' }}{{hostNames[task.host]}} · {{task.integration?.missing?'Implementation missing':task.integration?.active?'Checkout active':task.connected?'Connected':task.lockedId?'Direction locked':task.standalone?'Standalone':'Checkout'}}</small>
+                <small v-else>{{ server ? 'Server · ' : '' }}{{task.autoDelivery ? 'T3 inbox' : hostNames[task.host]}} · {{task.integration?.missing?'Implementation missing':task.integration?.active?'Checkout active':task.connected?'Connected':task.lockedId?'Direction locked':task.standalone?'Standalone':'Checkout'}}</small>
                 <small v-if="task.previewBuild" :title="task.previewBuild.server">Preview builds · {{task.previewBuild.server}}</small>
               </span><ArrowUpRight/>
             </button>

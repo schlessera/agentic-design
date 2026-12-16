@@ -135,7 +135,7 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
     writeFileSync(file,readFileSync(file,'utf8').replace('Destination',labels[index]))
     const input = {taskId,revisionId:slot.id}
     const {observationId,screenObservationId,imagePath} = await call('preview.build',input)
-    await call('review.record',{...input,observationId,screenObservationId,note:'Checked '+labels[index]})
+    await call('review.record',{...input,observationId,screenObservationId,screenPassed:true,note:'Checked '+labels[index]})
     alternatives.push({...slot,observationId,imagePath})
   }
   const other = await start('Notes','app--annotate')

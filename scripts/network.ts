@@ -1,19 +1,21 @@
 import { createInterface } from 'node:readline'
 import { agentTools } from './network-agent.ts'
-import { assertNewProfile, configureBuilds, listProfiles, loadProfile, removeProfile, saveProfile, Shares, validateOrigin, type Role } from './network-auth.ts'
+import { activeGateway, assertNewProfile, configureBuilds, Devices, listProfiles, loadProfile, removeProfile, saveProfile, Shares, validateOrigin, type Role } from './network-auth.ts'
 import { Connector, sharing } from './network-connector.ts'
 import { listen } from './network-gateway.ts'
 import { failure, record } from './network-logs.ts'
 import { serverOptions } from './network-options.ts'
-import { service } from './network-service.ts'
+import { installedServerHome, service } from './network-service.ts'
 import { Core, json, requestId, rpc } from './network-transport.ts'
 import { action, Fleet, follow, version } from './network-update.ts'
 
 const help = `Agentic Design ${version} · central workspace
 
   design server [--port 4545] [--origin HTTPS_URL] [--previews https://*.preview.example.com] [--auto-update]
-  design server invite browser|client DEVICE_NAME [--admin]
-  design server invite worker DEVICE_NAME [--share] [--builds]
+  design server invite browser|client DEVICE_NAME [--admin] [--origin ORIGIN | --offline]
+  design server invite worker DEVICE_NAME [--share] [--builds] [--origin ORIGIN | --offline]
+    Issue codes in the running server's DESIGN_HOME. --origin can select a
+    matching installed server. Use --offline only before starting that server.
   design server devices
   design server revoke DEVICE_ID
   design client pair NAME URL             Read a client invitation from stdin
@@ -88,14 +90,32 @@ async function main(mode:string,args:string[]) {
     process.once('SIGTERM',stop)
   }
   if (mode === 'server') {
-    const fleet = new Fleet(home)
     if (first === 'invite' && args.length >= 3) {
       const flags = args.slice(3)
-      if (flags.some(flag=>!['--share','--admin','--builds'].includes(flag)) || new Set(flags).size !== flags.length) throw usage()
-      const code = fleet.devices.invite(second as Role,third,flags.includes('--admin'),flags.includes('--share'),flags.includes('--builds'))
+      const index = flags.indexOf('--origin')
+      const origin = index < 0 ? undefined : validateOrigin(flags.splice(index,2)[1])
+      if (flags.some(flag=>!['--share','--admin','--builds','--offline'].includes(flag)) ||
+          new Set(flags).size !== flags.length || origin && flags.includes('--offline')) throw usage()
+      let target = home
+      if (!flags.includes('--offline')) {
+        let server = await activeGateway(home)
+        if (origin && server?.origin !== origin) {
+          const installed = installedServerHome()
+          if (installed && installed !== home) {
+            target = installed
+            server = await activeGateway(target)
+          }
+        }
+        if (!server || origin && server.origin !== origin)
+          throw new Error('No matching server running. Use the server’s DESIGN_HOME and --origin with its Studio address. Use --offline only to issue a code before starting the server.')
+        if (second === 'browser' && !server.previews)
+          throw new Error('This server requires a client invitation. Pair a client and run design client NAME studio.')
+      }
+      const code = new Devices(target).invite(second as Role,third,flags.includes('--admin'),flags.includes('--share'),flags.includes('--builds'))
       record('device.invited',{source:'server',role:second,outcome:'ok',...elapsed()})
       return console.log(code)
     }
+    const fleet = new Fleet(home)
     if (first === 'devices' && args.length === 1) return print(fleet.devices.list())
     if (first === 'revoke' && args.length === 2) {
       fleet.devices.revoke(second)

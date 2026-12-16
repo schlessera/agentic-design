@@ -59,7 +59,10 @@ test("Pi logs provider timings, usage and safe command metadata only during inje
     assert.partialDeepStrictEqual(row, { taskId: "task", eventId: "event" });
     assert.ok("durationMs" in row && Number(row.durationMs) >= 0);
   }
-  assert.doesNotMatch(JSON.stringify(rows), /private|2222/);
+  // Fractional timings can contain the digits of the test port by chance.
+  const metadata = JSON.stringify(rows, (key, value) =>
+    key.endsWith("Ms") && typeof value === "number" ? undefined : value);
+  assert.doesNotMatch(metadata, /private|2222/);
 });
 
 test("T3 outside-agent MCP queues by stable ID and acknowledges only the observed message", async t => {

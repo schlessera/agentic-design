@@ -7,6 +7,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { CallToolResult, JSONRPCMessage, JSONRPCRequest } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod/v4'
+import { registerLock } from '../adapters/hosts/lock.ts'
 import { agentTools, localTools } from './network-agent.ts'
 import { failure, record } from './network-logs.ts'
 import metadata from '../package.json' with {type:'json'}
@@ -66,6 +67,47 @@ class ObservedStdio extends StdioServerTransport {
   }
 }
 
+// Only send the state needed for the next action. The service and full CLI
+// responses retain the entire record, including superseded evidence.
+function select(row:any, keys:string) {
+  return Object.fromEntries(keys.split(' ').filter(k => row[k] != null).map(k => [k,row[k]]))
+}
+function summary(operation:string, result:any, input:Record<string,unknown>) {
+  if (input.detail === 'full') return result
+  if (operation === 'task.get') {
+    const task = select(result, 'id name feature checkout worker host mode connected autoDelivery nextAction offerCount transferred policy delegation decision reserved permissions standalone story view viewSettings simulated explorer framework lockedId pendingLock partLocks gaps coverage refresh previewBuild previewBuildError')
+    if (result.inputScope) task.inputScope = select(result.inputScope,'kind filters')
+    const events = result.events
+    const last = events.findLast((event:any) => event.status === 'acted')
+    task.events = events.filter((event:any) => event.status !== 'acted' || event === last)
+    task.revisions = result.revisions.filter((r:any) => !r.superseded || r.id === result.lockedId)
+      .map((r:any) => {
+        const revision = select(r,'id label title intent status error superseded simulated refreshed buildComplete reviewInput nextAction screenVerdictRequired')
+        // Keep the latest render IDs for evidence.read without the replay log.
+        const renders = r.observations?.filter((o:any) => o.kind === 'render' && !o.caseId && (!r.attempt || r.attempt === o.attempt))
+        if (renders?.length) revision.observations = renders.slice(-2).map((o:any) => select(o,'id view kind'))
+        return revision
+      })
+    task.cases = result.cases?.map((row:any) => select(row,'id title status required revisionId observationId view width height theme error'))
+    task.automation = result.automation && select(result.automation, 'active source check checkReason stopReason mandatory remaining limits spend')
+    task.materials = result.materials?.map((row:any) => select(row,'id title source'))
+    task.detail = 'summary'
+    return task
+  }
+  if (['comparison.set','direction.lock','direction.unlock','state.inventory','state.review'].includes(operation)) {
+    const receipt = select(result, 'id lockedId pendingLock partLocks')
+    if (operation === 'comparison.set') return {...receipt,...select(result,'view viewSettings')}
+    receipt.gaps = result.gaps
+    if (operation === 'state.review') {
+      const row = result.cases.find((c:any) => c.id === input.caseId)
+      return {...receipt,caseId:input.caseId,...select(row,'status revisionId observationId')}
+    }
+    receipt.cases = result.cases?.map((c:any)=>select(c,'id status required'))
+    return receipt
+  }
+  return result
+}
+
 // Keep the MCP channel exclusively for JSON-RPC. In particular, large requests
 // go on the CLI's stdin and never into shell commands or process arguments.
 async function call(operation: string, input: object, signal: AbortSignal): Promise<CallToolResult> {
@@ -77,7 +119,9 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
           /^(?:w-[a-f0-9]{32}-)?[a-f0-9]{32}$/.test(id)) request.fields[key] = id
     }
   }
-  const args = [...(profile ? ['client', profile] : []), 'call', operation, '-']
+  const values:Record<string,unknown> = {...input}
+  if (operation === 'task.list') values.summary ??= values.detail !== 'full'
+  const args = [...(profile ? ['client', profile] : []), 'call', operation === 'task.link' ? 'workspace.url' : operation, '-']
   const output = await new Promise<string>((resolve, reject) => {
     const child = execFile(binary, args, {
       env:{...process.env, DESIGN_REQUEST_ID:request?.requestId},
@@ -87,11 +131,18 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
       if (error) reject(new Error(stderr.trim() || error.message))
       else resolve(stdout)
     })
-    child.stdin!.on('error', reject).end(JSON.stringify(input))
+    child.stdin!.on('error', reject).end(JSON.stringify(values))
   })
   // A response from a remote server must never select a path on this device.
-  const result = JSON.parse(output, (key, value) =>
+  let result = JSON.parse(output, (key, value) =>
     key === 'marker' || profile && ['imagePath','screenImagePath'].includes(key) ? undefined : value)
+  if (operation === 'task.link') {
+    const url = new URL(result.url)
+    if (url.hash || result.link?.status === 'local') {
+      result = {link:{status:'local',message:[result.link?.message, 'Open a private reviewer link on the host with design url ' + values.taskId + ' --local'].filter(Boolean).join(' ')}}
+    }
+  }
+  result = summary(operation, result, values)
   const content: CallToolResult['content'] = []
   async function image(row:any, screen = false) {
     const field = operation === 'reference.read' ? 'image' : screen ? 'screenPng' : 'png'
@@ -110,12 +161,22 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
       await image(tile)
     }
   }
-  if (['reference.read','evidence.read','preview.build','preview.capture','state.capture'].includes(operation)) {
+  if (operation === 'state.captureBatch') {
+    for (const row of result.results) {
+      if (!row.imagePath && !row.png) continue
+      content.push({type:'text', text:'Case ' + row.caseId})
+      await image(row)
+    }
+  }
+  if (operation === 'preview.build' && result.imagePath && result.imagePath === result.screenImagePath) {
+    result.screenSameImageAs = result.observationId
+    await image(result)
+  } else if (['reference.read','evidence.read','preview.build','preview.capture','state.capture'].includes(operation)) {
     await image(result)
     await image(result, true)
   }
   const structuredContent = Array.isArray(result) ? {[operation === 'task.list' ? 'tasks':'items']:result} : result
-  content.unshift({type:'text', text:JSON.stringify(result, null, 2)})
+  content.unshift({type:'text', text:JSON.stringify(result)})
   return {content, structuredContent}
 }
 
@@ -124,6 +185,8 @@ for (const [operation, {description, inputSchema, readOnly}] of operations) {
     description, inputSchema, annotations:{readOnlyHint:readOnly},
   }, (input, {signal}) => call(operation, input, signal))
 }
+
+if (!profile) registerLock(server, binary)
 
 server.registerTool('design_call', {
   description:'Call a supported design operation with its CLI JSON input. Use existing authorized tasks only.',

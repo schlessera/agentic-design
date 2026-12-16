@@ -179,7 +179,7 @@ async function check(mode:'global'|'npx'|'missing') {
       const build = await call('preview.build',{taskId,revisionId:slot.id})
       assert.ok(existsSync(build.imagePath) && existsSync(build.screenImagePath))
       await call('review.record',{taskId,revisionId:slot.id,observationId:build.observationId,
-        screenObservationId:build.screenObservationId,note:'npm installation preview and screen check'})
+        screenObservationId:build.screenObservationId,screenPassed:true,note:'npm installation preview and screen check'})
       const png = await call('artifact.export',{taskId,revisionIds:[slot.id],format:'png'})
       assert.ok(existsSync(png.path))
     }

@@ -18,14 +18,18 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   const args = params.arguments!;
+  const origin = process.argv[2] === "origin" ? process.argv[4] : undefined;
+  const messages = origin && existsSync(origin) ? JSON.parse(readFileSync(origin, "utf8")) : [];
   if (params.name !== "t3_environment_read") assert.equal(args.environmentId, "env");
   const project = { id: "project", title: "Test Project", workspaceRoot: process.argv[3] || process.cwd() };
   const thread = {
-    projectId: "project", threadId: "thread", worktreePath: process.argv[3] ? process.cwd() : null, archived: false,
+    projectId: "project", threadId: "thread", worktreePath: process.argv[3] && !origin ? process.cwd() : null, archived: false,
     title: "Chooser", readOnly: process.argv[2] === "readonly",
     status: "running", pendingRequestCount: 0, providerInstanceId: process.argv[2] === "claude" ? "claudeAgent" : "codex",
     pendingQuestionRequestIds: process.argv[2] === "held" && reads > 0 ? ["hold"] : [],
   };
+  if (origin && existsSync(origin + ".held")) thread.pendingQuestionRequestIds = ["open"];
+  if (origin && existsSync(origin + ".moved")) thread.worktreePath = process.cwd();
   let data;
   if (params.name === "t3_environment_read") {
     data = { environmentId: "env", label: "Test Machine" };
@@ -45,7 +49,9 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     reads++;
     const item = { type: "user_message", visibility: "local", sourceThreadId: "thread", status: "completed" };
     const marker = process.argv[4] && existsSync(process.argv[4]) ? readFileSync(process.argv[4], "utf8") : "[agentic-design:marker]";
-    data = args.beforePosition === 1
+    data = origin ? { thread, items: existsSync(origin + ".defer") ? [] :
+      messages.map((message: {message: string}) => ({...item, text: message.message})) }
+      : args.beforePosition === 1
       ? { thread, items: [{ ...item, text: marker }] }
       : { thread, earlierPosition: 1, items: [...(payload ? [{ ...item, text: payload }] : []),
         ...(process.argv[2] === "auto" ? [{ ...item, text: marker }] : [])] };
@@ -53,7 +59,11 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     assert.equal(params.name, "t3_thread_send");
     assert.equal(args.threadId, "thread");
     assert.equal(args.mode, "queue");
-    if (String(args.message).startsWith("[agentic-design:")) {
+    if (origin) {
+      assert.equal(thread.pendingQuestionRequestIds.length, 0);
+      assert.ok(String(args.message).startsWith(`[${args.clientRequestId}]\n`));
+      writeFileSync(origin, JSON.stringify([...messages, args]));
+    } else if (String(args.message).startsWith("[agentic-design:")) {
       writeFileSync(process.argv[4] + ".queue", JSON.stringify(args), { flag: "wx" });
     } else {
       assert.equal(payload, undefined);

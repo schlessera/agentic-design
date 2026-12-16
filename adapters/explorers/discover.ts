@@ -103,5 +103,12 @@ export function selectPackage(packages: Package[], requested?: string, explorer?
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (!process.argv[2]) throw new Error('Usage: discover.ts CHECKOUT')
-  console.log(JSON.stringify(await discover(process.argv[2])))
+  const discovery = await discover(process.argv[2])
+  if (process.argv[3] === '--select') {
+    const {explorer,component} = JSON.parse(process.argv[4])
+    let path
+    try { path = selectPackage(discovery.packages,undefined,explorer,component).pkg.path }
+    catch { /* Leave ambiguous projects to the normal package picker. */ }
+    console.log(JSON.stringify(path ?? null))
+  } else console.log(JSON.stringify(discovery))
 }

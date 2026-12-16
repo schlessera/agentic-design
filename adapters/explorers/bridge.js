@@ -126,8 +126,8 @@
     }
     return describe(current)?.state === action.state
   }
-  function controls(action) {
-    return roots().flatMap(root => Array.from(root.querySelectorAll(buttons))).filter(element => {
+  function controls(action, scopes = roots()) {
+    return scopes.flatMap(root => Array.from(root.querySelectorAll(buttons))).filter(element => {
       const info = describe(element)
       return info && info.key === action.key && info.kind === action.kind
     })
@@ -240,20 +240,52 @@
     document.documentElement.append(overlay)
     setTimeout(()=>overlay.remove(),1200)
   }
+  // Only live sync can skip a wait. A saved fixture or inspector replay
+  // must still allow the full mount time, even on an unfamiliar page.
+  const missing = new Set()
+  function resetMissing() {
+    missing.clear()
+    changes.disconnect()
+  }
+  const changes = new MutationObserver(resetMissing)
+  function incompatible(action, scopes) {
+    if (action.kind !== 'choose' || document.readyState !== 'complete') return false
+    // A free-form field cannot mirror a radio selection. A disclosure,
+    // loading indicator or dynamic choice list can still add a match.
+    const dynamic = 'select,input[type=radio],[role=radio],[role=option],[role=tab],[role=listbox],[role=combobox],' +
+      '[aria-expanded],[aria-haspopup],[aria-busy=true],[data-design-step],[data-design-sync],details'
+    return !scopes.some(root => root.querySelector(dynamic)) &&
+      scopes.some(root => root.querySelector('input:not([type]),input[type=text],input[type=search],textarea,[contenteditable=true]'))
+  }
   let applying = false
-  async function apply(action) {
+  async function apply(action, sync) {
     if (!action || typeof action.key !== 'string' || !action.key || action.key.length > 384 ||
       !['toggle','choose','step'].includes(action.kind) ||
       !(typeof action.state === 'boolean' || (typeof action.state === 'string' && action.state.length <= 512))) return 'Invalid action'
     // The frame load event can precede a story's dynamic imports and a
     // newly opened menu's options. Never wait through an ambiguous match.
-    let matches = controls(action)
+    const scopes = roots()
+    let matches = controls(action, scopes)
+    const key = action.kind + ':' + action.key
+    if (sync && !matches.length) {
+      if (incompatible(action, scopes)) return 'This preview uses different controls'
+      if (missing.has(key)) return 'No matching control in this view'
+    }
     const deadline = performance.now() + 1500
     while (!matches.length && performance.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 50))
+      if (sync?.aborted) return
       matches = controls(action)
     }
+    if (sync && !matches.length) {
+      // Recheck the live DOM on every action. Avoid repeating a full wait
+      // on a settled document, and invalidate on changes in any shadow root.
+      if (missing.size >= 32) resetMissing()
+      missing.add(key)
+      for (const root of roots()) changes.observe(root, {subtree:true, childList:true, attributes:true, characterData:true})
+    }
     if (matches.length !== 1) return matches.length ? 'More than one control matches' : 'No matching control in this view'
+    resetMissing()
     const target = matches[0]
     if (observed(target, action) && !target.matches('[role=option]')) return true
     // A follower's own menu may autofocus an option on open. That would
@@ -409,10 +441,14 @@
     return true
   }
   let queue = Promise.resolve()
+  let syncing = new AbortController()
   window.addEventListener('message', event => {
     if (event.source !== window.parent || event.source === window || !event.origin.startsWith('http') ||
         event.data?.type !== 'agentic-design/preview-v1' || event.ports.length !== 1) return
     port?.close()
+    syncing.abort()
+    syncing = new AbortController()
+    resetMissing()
     endInspection?.()
     const current = port = event.ports[0]
     port.onmessage = ({ data }) => {
@@ -433,11 +469,16 @@
           const result = await restore(value)
           if (current === port) send('restored',result)
         }).catch(() => { if (current === port) send('restored','Could not restore the selected state') })
+      } else if (kind === 'cancelSync') {
+        syncing.abort()
+        syncing = new AbortController()
+        resetMissing()
       } else if (kind === 'apply' && Number.isSafeInteger(id)) {
+        const signal = data.fixture ? undefined : syncing.signal
         queue = queue.then(async () => {
-          if (current !== port) return
-          const result = await apply(value)
-          if (current === port) send('ack', result, id)
+          if (current !== port || signal?.aborted) return
+          const result = await apply(value, signal)
+          if (current === port && !signal?.aborted) send('ack', result, id)
         }).catch(() => { if (current === port) send('ack', 'Unable to replay this action', id) })
       }
     }
