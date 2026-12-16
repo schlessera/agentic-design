@@ -15,6 +15,8 @@ import { offlineRegistry } from './network-update-fixture.ts'
 // Each machine runs the same CLI against a separate private service directory.
 async function network(t: TestContext) {
   const server = pilot(), worker = pilot()
+  // These tests share tasks explicitly, so automatic publishing stays off.
+  worker.env.DESIGN_LOCAL_LINKS = '1'
   const client = {...server.env, DESIGN_HOME:join(server.state,'client')}
   const registry = offlineRegistry(server.state)
   const binary = server.env.DESIGN_BIN

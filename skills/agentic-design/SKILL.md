@@ -13,7 +13,7 @@ Use the checkout and design profile of the coding task. Use `design` on PATH or 
 - **New checkout task.** Run `design discover .` from the checkout root. Find the affected component, caller and example. Only when project execution is authorized, run `design open . --trust`. For a specific story append JSON such as `'{"story":"picker--default"}'` using the real ID.
 - **New standalone task.** For a brief without a repository use an approved starter, for example `design new static --trust`. Work in its reserved drafts. Imported archives support inspection and export only.
 
-Opening a task prints its ID and a private one-use link. Share it only with the intended reviewer on a private surface. Use `design url TASK_ID` for a fresh link.
+Opening a task prints its ID and a private one-use link. Share it only with the intended reviewer on a private surface. Use `design url TASK_ID` for a fresh link. With a sharing worker paired on this machine, `design url`, `design open` and `design new` publish the task and print its central Studio link instead. Add `--local` to `design url`, or set `DESIGN_LOCAL_LINKS=1`, only when the reviewer needs this machine's link.
 
 ## Read before acting
 
