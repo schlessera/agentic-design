@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import type { ServerResponse } from 'node:http'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import metadata from '../package.json' with {type:'json'}
 import { Devices, type Device, type Profile } from './network-auth.ts'
+import { prepareImage, verifyImage } from './network-image.ts'
 import { latest, newer, stage } from './network-install.ts'
 import { failure, record } from './network-logs.ts'
 import { ReleaseFeed, type ReleaseInfo } from './network-release.ts'
@@ -15,7 +16,8 @@ export const version = metadata.version
 const interval = 5000
 const states = ['current','available','downloading','waiting for idle','restarting','failed'] as const
 type Phase = typeof states[number]
-type Report = {version:string,phase:Phase,automatic:boolean,seen:number,reason?:string}
+type Report = {version:string,phase:Phase,automatic:boolean,seen:number,reason?:string,image?:true}
+type Image = Awaited<ReturnType<typeof prepareImage>>
 
 function read(path:string) {
   try { return readFileSync(path,'utf8').trim() }
@@ -141,11 +143,12 @@ export class Fleet {
     const target = confirm ? this.schedule(available, initiator) : this.target()
     return {available,target,requested:confirm}
   }
-  report(id:string, {version,automatic,phase,reason}:Report) {
+  report(id:string, {version,automatic,phase,reason,image}:Report) {
     newer(version,version)
     if (!states.includes(phase) || typeof automatic !== 'boolean') throw new Error('Invalid update status')
     if (phase !== 'waiting for idle' || typeof reason !== 'string' || reason.length > 100) reason = undefined
-    write(join(this.dir,'versions',id),JSON.stringify({version,automatic,phase,reason,seen:Date.now()}))
+    if (image !== true || (phase !== 'downloading' && phase !== 'failed')) image = undefined
+    write(join(this.dir,'versions',id),JSON.stringify({version,automatic,phase,reason,image,seen:Date.now()}))
   }
   versions(plan = this.plan()) {
     const {target,started} = plan
@@ -237,6 +240,80 @@ export class Fleet {
   }
 }
 
+// Sending builds to another machine doesn't require a local engine. Look for
+// actual local use, including builds completed before we recorded a marker.
+function previewHost(home:string, fleet?:Fleet) {
+  return existsSync(join(home,'network/preview-images/used')) ||
+    !!fleet?.devices.list().some(d => d.role === 'worker' && d.builds && d.expiresAt > Date.now())
+}
+async function needsImage(home:string,fleet?:Fleet) {
+  if (previewHost(home,fleet)) return true
+  if (!existsSync(join(home,'design.sqlite'))) return false
+  const {stdout} = await run(process.env.DESIGN_BIN!,['__preview_needed'],{
+    timeout:8000,env:{...process.env,DESIGN_HOME:home,DESIGN_SKIP_UPGRADE:'1'},
+  })
+  if (!/^(true|false)$/.test(stdout.trim())) throw new Error('Cannot determine local preview usage')
+  return stdout.trim() === 'true'
+}
+
+export function pendingPreview(home:string) {
+  const dir = join(home,'network/preview-images')
+  return !existsSync(join(dir,version+'.json')) &&
+    (existsSync(join(dir,'required')) || read(join(home,'network/active')) === version)
+}
+
+function readImage(path:string):Image|undefined {
+  const stat = lstatSync(path,{throwIfNoEntry:false})
+  if (!stat?.isFile() || stat.size > 4096 || stat.uid !== process.geteuid?.() || stat.mode & 0o077 || stat.nlink !== 1)
+    return
+  const raw = read(path)
+  if (raw) {
+    try {
+      const {id,digest} = JSON.parse(raw)
+      // Rust rejects extra and duplicate fields, including in hand-edited pins.
+      if (JSON.stringify({digest,id}) === raw) return {digest,id}
+    } catch { /* Recreate an invalid pin. */ }
+  }
+}
+
+async function verifyPreview(home:string,target:string,image:Image,signal?:AbortSignal) {
+  const pin = readImage(join(home,'network/preview-images',target+'.json'))
+  if (pin?.digest !== image.digest || pin.id !== image.id) throw new Error('Staged preview image record changed')
+  await verifyImage(image,signal)
+}
+
+// Each binary reads only its own receipt. A failed stage must never change
+// which image an existing service can use, even while it waits for idle.
+export async function preparePreview(home:string,target:string,signal?:AbortSignal):Promise<Image> {
+  const network = join(home,'network')
+  const dir = join(network,'preview-images')
+  for (const path of [network,dir]) {
+    mkdirSync(path,{recursive:true,mode:0o700})
+    const stat = lstatSync(path)
+    if (!stat.isDirectory() || stat.uid !== process.geteuid?.() || stat.mode & 0o077)
+      throw new Error('Expected private preview image directories')
+  }
+  const receipt = join(dir,target+'.json')
+  const current = target === version
+  if (current) {
+    // Updaters before 0.7.1 could only install the npm pair. Guard this first
+    // boot against a mismatched legacy tag until the image is ready.
+    write(join(dir,'required'),'')
+    const image = readImage(receipt)
+    if (image) {
+      try {
+        await verifyImage(image,signal)
+        return image
+      } catch { signal?.throwIfAborted() } // Recreate a missing or invalid pin.
+    }
+  }
+  const runtime = current ? process.env.DESIGN_ROOT! : join(network,'releases',target,'runtime')
+  const image = await prepareImage(runtime,signal)
+  signal?.throwIfAborted()
+  write(receipt,JSON.stringify(image))
+  return image
+}
+
 // Keep other CLI processes from starting an old service between the guarded
 // drain and activation. Rust checks this marker under its startup lock.
 async function switchIdle(home:string, target:string, permitted?:()=>Promise<boolean>) {
@@ -287,6 +364,7 @@ export async function action(home:string, command:string, apply:boolean, profile
     // A client may share its home with a worker, so don't skip the queue.
     if (output.running) throw new Error('Wait for the server update to finish before syncing a client.')
     await stage(home,target)
+    if (await needsImage(home)) await verifyPreview(home,target,await preparePreview(home,target))
     const busy = await switchIdle(home,target)
     if (busy) throw new Error(busy + '. Finish active work before updating this client.')
     return {installed:target,restart:'Reopen any running Studio or MCP clients'}
@@ -305,13 +383,61 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
   const id = fleet ? 'server' : profile.device.id
   const identity = fleet ? {source:'server'} : {source:'worker',deviceId:id}
   let phase:Phase = 'current'
-  let downloading = false, staged = '', retryAfter = 0, disconnected = false
+  let preparing = false, initialized = false, retryAfter = 0, disconnected = false
+  let staged:{target:string,image?:Image}|undefined
+  let image:true|undefined
   let reason:string|undefined
-  const report = ():Report => ({version,phase,automatic,reason,seen:Date.now()})
+  const report = ():Report => ({version,phase,automatic,reason,image,seen:Date.now()})
   const heartbeat = async () => {
     if (fleet) return fleet.heartbeat(id,report())
     return (await rpc(profile,'/network/heartbeat',report(),15_000)).target as string
   }
+  function failed(error:unknown,start:number) {
+    if (signal.aborted) return
+    phase = 'failed'
+    staged = undefined
+    record('update.stage',{...identity,outcome:'error',durationMs:performance.now()-start,reason:failure(error)})
+    retryAfter = Date.now() + 60_000
+    console.error(image ? 'Preview image update failed.' : 'Update failed.','Retrying in one minute.',(error as Error).message)
+  }
+  function prepare(target:string) {
+    const start = performance.now()
+    preparing = true
+    phase = 'downloading'
+    image = undefined
+    reason = undefined
+    const boot = target === version
+    const work = async () => {
+      if (!boot) await stage(home,target)
+      signal.throwIfAborted()
+      let pin:Image|undefined
+      if (boot || await needsImage(home,fleet)) {
+        image = true
+        pin = await preparePreview(home,target,signal)
+        image = undefined
+      }
+      if (boot) {
+        initialized = true
+        phase = 'current'
+      } else staged = {target,image:pin}
+      if (!boot || pin) record('update.stage',{...identity,outcome:'ok',durationMs:performance.now()-start})
+    }
+    void work().catch(error => failed(error,start)).finally(() => { preparing = false })
+  }
+  // A pre-0.7.1 launcher has already switched binaries. Report progress to
+  // its coordinator using the original phases until this host is ready.
+  async function bootstrap() {
+    const start = performance.now()
+    try {
+      if (await needsImage(home,fleet)) prepare(version)
+      else {
+        initialized = true
+        phase = 'current'
+        image = undefined
+      }
+    } catch (error) { failed(error,start) }
+  }
+  await bootstrap()
   while (!signal.aborted) {
     try {
       const target = await heartbeat()
@@ -321,9 +447,24 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
         console.error('Reconnected to the design server.')
       }
       disconnected = false
-      if (!newer(target,version)) phase = 'current'
-      else if (!automatic && !requested) phase = 'available'
-      else if (staged === target) {
+      const updating = newer(target,version) && (automatic || requested)
+      if (preparing || Date.now() < retryAfter) {
+        // Keep sending heartbeats throughout builds and backoff.
+      } else if (!updating) {
+        if (!initialized || fleet && pendingPreview(home) && previewHost(home,fleet)) await bootstrap()
+        else phase = newer(target,version) ? 'available' : 'current'
+      } else if (staged?.target === target && (staged.image || !previewHost(home,fleet))) {
+        if (staged.image) {
+          // A prune during the idle wait must not stop a working service.
+          const start = performance.now()
+          try { await verifyPreview(home,target,staged.image,signal) }
+          catch (error) {
+            image = true
+            failed(error,start)
+            await heartbeat()
+            continue
+          }
+        }
         phase = 'waiting for idle'
         reason = fleet ? fleet.gateway.begin() : await connector?.begin()
         try {
@@ -344,20 +485,9 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
           fleet?.gateway.resume()
           connector?.resume()
         }
-      } else if (!downloading && Date.now() >= retryAfter) {
-        phase = 'downloading'
+      } else {
+        prepare(target)
         await heartbeat()
-        downloading = true
-        const start = performance.now()
-        stage(home,target).then(() => {
-          staged = target
-          record('update.stage',{...identity,outcome:'ok',durationMs:performance.now()-start})
-        }).catch(error => {
-          phase = 'failed'
-          record('update.stage',{...identity,outcome:'error',durationMs:performance.now()-start,reason:failure(error)})
-          retryAfter = Date.now() + 60_000
-          console.error('Update failed. Retrying in one minute.',error.message)
-        }).finally(() => { downloading = false })
       }
     } catch (error) {
       if (error instanceof HttpError && [401,403].includes(error.status)) throw error

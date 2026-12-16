@@ -10,6 +10,7 @@ import { maxUpload, readRequest, response } from './network-build-protocol.ts'
 import { pack, unpack } from './network-bundle.ts'
 import { failure, record } from './network-logs.ts'
 import { commandTimer, HttpError, json, readBody, run } from './network-transport.ts'
+import { pendingPreview } from './network-update.ts'
 
 type Stage = 'uploadMs'|'unpackMs'|'buildMs'|'packMs'
 type BuildTrace = {taskId?:string,revisionId?:string,requestId?:string} & Partial<Record<Stage,number>>
@@ -101,6 +102,8 @@ export class BuildServer {
     const requestId = trace.requestId ?? randomBytes(16).toString('hex')
     if (device.role !== 'worker' || !device.builds) throw new HttpError(403,'Requires a worker invitation with --builds')
     if (this.closing) throw new HttpError(503,'Preview server shutting down')
+    if (pendingPreview(dirname(dirname(this.root))))
+      throw new HttpError(503,'Server Docker image is not ready. Check the update status and retry shortly.')
     res.setHeader('content-type','application/json')
     if (req.url === '/network/build/check') {
       await json(req,1024)

@@ -379,13 +379,17 @@ fn confirmed(action: &str) -> Result<bool> {
     }
 }
 
+fn design_home() -> Option<PathBuf> {
+    env::var_os("DESIGN_HOME").map(PathBuf::from).or_else(|| {
+        env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/agentic-design"))
+    })
+}
+
 fn main() -> Result<()> {
     let started = Instant::now();
     let args: Vec<_> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("--help");
-    let home = env::var_os("DESIGN_HOME").map(PathBuf::from).or_else(|| {
-        env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/agentic-design"))
-    });
+    let home = design_home();
     if let Some(home) = &home {
         network::dispatch(home, &args)?;
     }
@@ -418,6 +422,10 @@ fn main() -> Result<()> {
         _ => {}
     }
     let home = home.context("Set DESIGN_HOME")?;
+    if command == "__preview_needed" {
+        println!("{}", container::needed(&home)?);
+        return Ok(());
+    }
     if command == "logs" {
         return logs::cli_query(&home, &args[1..]);
     }

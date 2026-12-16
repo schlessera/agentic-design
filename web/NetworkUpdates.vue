@@ -16,12 +16,15 @@ const error = ref('')
 const offered = computed(() => state.value?.offer)
 const allowed = computed(() => offered.value && state.value?.admin && !sending.value && !disconnected.value)
 const machines = computed(() => state.value ? [...state.value.workers,state.value.server] : [])
-const active = computed(() => machines.value.find(m => m.id === state.value?.next))
+const active = computed(() => machines.value.find(m => m.id === state.value?.next)
+  ?? machines.value.find(m => m.online && m.image && m.phase === 'failed')
+  ?? machines.value.find(m => m.online && m.image))
 const paused = computed(() => active.value && (!active.value.online || active.value.phase === 'failed'))
 const title = computed(() => {
   if (sending.value) return 'Checking release…'
   if (disconnected.value) return 'Reconnecting to server…'
   if (state.value?.running) return paused.value ? 'Update paused' : 'Updating to ' + state.value.target
+  if (active.value?.image) return paused.value ? 'Docker image update failed' : 'Preparing Docker image'
   if (offered.value) return 'Update available'
   if (state.value?.release.error) return 'Update check unavailable'
   return 'Server up to date'
@@ -32,6 +35,7 @@ const label = computed(() => allowed.value ? action.value : title.value + (offer
 function status(m:Machine) {
   const s = state.value!
   if (!m.online) return 'Offline'
+  if (m.image) return m.phase === 'failed' ? 'Docker image failed · retrying' : 'Preparing Docker image'
   if (m.phase === 'failed') return 'Failed · retrying'
   if (m.phase === 'waiting for idle') return m.reason || 'Waiting for idle'
   if (m.phase === 'downloading') return 'Downloading'
@@ -56,15 +60,15 @@ async function refresh(version?:string) {
   if (sending.value) return
   const ticket = ++sequence
   clearTimeout(timer)
-  const active = Date.now() - lastActive < 6000 ||
+  const interacting = Date.now() - lastActive < 6000 ||
     (document.hasFocus() && document.activeElement instanceof HTMLIFrameElement)
   if (version) {
     sending.value = true
     error.value = ''
-  } else if (active) lastSignal = Date.now()
+  } else if (interacting) lastSignal = Date.now()
   try {
     const next = version ? await props.client.call<Status>('updates.start',{version})
-      : await props.client.call<Status>('updates.status',active ? {active:true} : {})
+      : await props.client.call<Status>('updates.status',interacting ? {active:true} : {})
     if (ticket !== sequence) return
     if (next.running || next.offer !== offered.value) error.value = ''
     state.value = next
@@ -78,8 +82,8 @@ async function refresh(version?:string) {
   } finally {
     if (ticket === sequence) {
       sending.value = false
-      schedule(disconnected.value || error.value || state.value?.running ? 1800
-        : open.value ? 4000 : active ? 12_000 : document.hidden ? 60_000 : 30_000)
+      schedule(disconnected.value || error.value || state.value?.running || active.value?.image ? 1800
+        : open.value ? 4000 : interacting ? 12_000 : document.hidden ? 60_000 : 30_000)
     }
   }
 }
@@ -156,7 +160,7 @@ onUnmounted(() => {
       :aria-expanded="open" :aria-label="label" aria-controls="network-update-details"
       @pointerdown="touch=$event.pointerType==='touch'" @click="click">
       <CircleAlert v-if="paused || disconnected || state.release.error" :size="18" class="warning"/>
-      <LoaderCircle v-else-if="sending || state.running" :size="18" class="spin"/>
+      <LoaderCircle v-else-if="sending || state.running || active?.image" :size="18" class="spin"/>
       <ArrowUpCircle v-else :size="19"/>
       <i v-if="offered" />
     </button>

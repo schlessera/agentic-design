@@ -7,7 +7,7 @@ import { failure, record } from './network-logs.ts'
 import { serverOptions } from './network-options.ts'
 import { installedServerHome, service } from './network-service.ts'
 import { Core, json, requestId, rpc } from './network-transport.ts'
-import { action, Fleet, follow, version } from './network-update.ts'
+import { action, Fleet, follow, preparePreview, version } from './network-update.ts'
 
 const help = `Agentic Design ${version} · central workspace
 
@@ -80,6 +80,7 @@ async function pair(role:Role,name:string,url:string) {
 }
 
 async function main(mode:string,args:string[]) {
+  if (mode === '__preview') return preparePreview(home,version)
   const [first,second,third,fourth] = args
   if (args.includes('--help') || args.includes('-h') || !args.length && mode !== 'server') return console.log(help)
   if ((mode === 'server' || mode === 'worker') && ['install','status','uninstall'].includes(first)) return service(mode,args)

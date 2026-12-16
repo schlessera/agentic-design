@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSy
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { version } from '../scripts/network-update.ts'
 import { pilot } from './fixture.ts'
 
 function project(t: TestContext) {
@@ -137,6 +138,22 @@ test('AC56 · a missing Docker engine leaves isolated work retryable while nativ
 
 // Build the dedicated image first. Native projects never require Docker.
 const skip = process.env.DESIGN_CONTAINER_TESTS !== '1'
+
+test('a client upgraded by an older sync command prepares its first local image without a follower', {skip}, async t => {
+  const p = project(t)
+  const dir = join(p.env.DESIGN_HOME,'network')
+  mkdirSync(dir,{recursive:true,mode:0o700})
+  writeFileSync(join(dir,'active'),version,{mode:0o600})
+  const pin = join(dir,'preview-images',version+'.json')
+  const job = await p.bind('container')
+  assert.equal(existsSync(pin),false)
+  assert.equal((await p.call('preview.build',job)).status,'ready')
+  const {id,digest} = JSON.parse(readFileSync(pin,'utf8'))
+  assert.match(id,/^sha256:[a-f0-9]{64}$/)
+  assert.match(digest,/^[a-f0-9]{64}$/)
+  assert.equal(statSync(pin).mode & 0o777,0o600)
+  assert.ok(existsSync(join(dir,'preview-images','used')))
+})
 
 test('T5 · Docker builds the static app and the host captures the result', { skip, timeout: 30_000 }, async t => {
   const p = project(t)

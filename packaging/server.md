@@ -181,7 +181,7 @@ Offloading worker preview builds to Docker on the central server requires **0.5.
 
 ### 1. Prepare Docker on the server
 
-Run this under the account running `design server` with a local Linux Docker engine (rebuild the image whenever packaged adapters change):
+For a first installation, build the initial image under the account running `design server` with a local Linux Docker engine. Network updates maintain the image from 0.7.1 onward.
 
 ```sh
 APP="$(design runtime)"
@@ -329,7 +329,7 @@ design worker pair updates https://design.example.ts.net
 design worker updates --auto-update
 ```
 
-For a Linux background worker, use `design worker install updates --auto-update --yes` (managed with `design worker status` and `design worker uninstall --yes`).
+For a Linux background worker, use `design worker install updates --auto-update --yes` (managed with `design worker status` and `design worker uninstall --yes`). If the worker builds local previews with rootless Docker, export its local Unix socket as `DOCKER_HOST` before installation. If an older unit lacks the socket, preview and reapply the install command while idle.
 
 ### Terminal update commands
 
@@ -341,6 +341,12 @@ For a Linux background worker, use `design worker install updates --auto-update 
 | Approve target once in manual mode | `design server sync --yes` | `design worker updates sync --yes` |
 
 Running `upgrade --yes` on either the server or a worker sets the same shared target and queues the initiating machine.
+
+### Docker preview updates
+
+Starting with 0.7.1, servers with active `--builds` grants and machines that build locally prepare the image from the verified release. Machines that only send builds elsewhere skip Docker. The updater reuses unchanged images, runs a small offline preview and checks the image ID before switching when idle. It keeps previous images and leaves manual tags `:1` and `:2` intact. Studio shows preparation or failure per machine. Failed builds leave the current release running and retry after one minute.
+
+You can upgrade directly from 0.3.0 through 0.7.0. Those updaters switch the binary first, so the new server or worker prepares the image on startup. Studio stays available while Docker previews wait. A client without a running worker prepares its image on the first local Docker preview. Releases before 0.3.0 need a normal installation first.
 
 ### How idle-aware activation and recovery work
 
