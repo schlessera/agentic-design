@@ -5,7 +5,7 @@ description: Implement an approved design in a separate candidate, verify a scop
 
 # Implement and verify the approved design
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.7.2`. Local MCP maps `implementation.reserve` to `design_implementation_reserve`. Register verification commands only in the trusted CLI. Design delegation, implementation, application and publication have separate permissions.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.8.0`. Local MCP maps `implementation.reserve` to `design_implementation_reserve`. Register verification commands only in the trusted CLI. Design delegation, implementation, application and publication have separate permissions.
 
 ## Start or resume
 

@@ -5,7 +5,7 @@ description: Apply specific reviewer feedback to an Agentic Design alternative o
 
 # Refine a choice
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.7.2`. MCP maps `feedback.submit` to `design_feedback_submit` and similarly for other operations. In a bound task use the current notice's `claimId` on reservation, build, capture, review and decision calls that accept it. Omit it in CLI mode.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.8.0`. MCP maps `feedback.submit` to `design_feedback_submit` and similarly for other operations. In a bound task use the current notice's `claimId` on reservation, build, capture, review and decision calls that accept it. Omit it in CLI mode.
 
 Read `task.get` with `taskId`. Check the actual request, `lockedId`, `partLocks`, `cases`, `decision`, `reserved` and remaining budget. Resolve each reference to its task, revision, observation, region and view. Inspect `evidence.read` and any `reference.read` materials. If constraints conflict, describe both outcomes and return the decision to the reviewer.
 
