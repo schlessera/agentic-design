@@ -79,7 +79,10 @@ struct WorkerHandle {
 
 impl WorkerHandle {
     fn spawn(slot_dir: &Path, src_dir: &Path, cache_root: &Path) -> Result<Arc<Self>> {
-        fs::write(slot_dir.join("tsconfig.json"), br#"{"files":[],"include":[]}"#)?;
+        fs::write(
+            slot_dir.join("tsconfig.json"),
+            br#"{"files":[],"include":[]}"#,
+        )?;
         let mut cmd = Command::new("node");
         cmd.env_clear();
         for key in [
@@ -274,7 +277,13 @@ pub struct BuildRequest<'a> {
 
 impl BuildPool {
     pub fn cancel(&self, attempt: &str) {
-        let entry = self.inner.lock().unwrap().active_cancels.get(attempt).cloned();
+        let entry = self
+            .inner
+            .lock()
+            .unwrap()
+            .active_cancels
+            .get(attempt)
+            .cloned();
         if let Some((pid, flag)) = entry {
             flag.store(true, Ordering::SeqCst);
             unsafe {
@@ -313,7 +322,10 @@ impl BuildPool {
         let mut waited_for_scale = false;
         let mut inner = self.inner.lock().unwrap();
         loop {
-            ensure!(!self.shutting_down.load(Ordering::SeqCst), "Service is shutting down");
+            ensure!(
+                !self.shutting_down.load(Ordering::SeqCst),
+                "Service is shutting down"
+            );
             let list = inner.slots.entry(key.to_owned()).or_default();
             for (idx, entry) in list.iter_mut().enumerate() {
                 if !entry.busy {
@@ -333,13 +345,10 @@ impl BuildPool {
                 drop(inner);
                 let mut builder = fs::DirBuilder::new();
                 builder.recursive(true).mode(0o700);
-                if let Err(err) = builder
-                    .create(&workspaces_dir)
-                    .and_then(|()| {
-                        evict_old_workspaces(&workspaces_dir, key);
-                        builder.create(&src_dir)
-                    })
-                {
+                if let Err(err) = builder.create(&workspaces_dir).and_then(|()| {
+                    evict_old_workspaces(&workspaces_dir, key);
+                    builder.create(&src_dir)
+                }) {
                     let mut inner = self.inner.lock().unwrap();
                     if let Some(list) = inner.slots.get_mut(key)
                         && let Some(entry) = list.get_mut(index)
@@ -607,7 +616,14 @@ fn worker_signature(deps_fp: &str, story: &str, options: &Value, is_brain_kit: b
     let mut sha = Sha256::new();
     sha.update(deps_fp.as_bytes());
     sha.update(b"\0");
-    for key in ["explorer", "package", "component", "exportName", "screen", "useApp"] {
+    for key in [
+        "explorer",
+        "package",
+        "component",
+        "exportName",
+        "screen",
+        "useApp",
+    ] {
         sha.update(options[key].to_string().as_bytes());
         sha.update(b"\0");
     }
@@ -650,18 +666,12 @@ fn is_config_path(rel: &Path) -> bool {
     {
         return true;
     }
-    rel.components().any(|c| {
-        matches!(c, std::path::Component::Normal(s) if s == ".storybook")
-    })
+    rel.components()
+        .any(|c| matches!(c, std::path::Component::Normal(s) if s == ".storybook"))
 }
 
 fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> Result<String> {
-    fn walk(
-        root: &Path,
-        rel: &Path,
-        scope: Option<&Scope>,
-        sha: &mut Sha256,
-    ) -> Result<()> {
+    fn walk(root: &Path, rel: &Path, scope: Option<&Scope>, sha: &mut Sha256) -> Result<()> {
         let mut names = BTreeSet::new();
         for entry in fs::read_dir(root.join(rel))? {
             names.insert(entry?.file_name());
@@ -685,7 +695,7 @@ fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> 
                 sha.update(path.as_os_str().as_encoded_bytes());
                 sha.update(b"\0");
                 let bytes = fs::read(&full)?;
-                sha.update(&(bytes.len() as u64).to_le_bytes());
+                sha.update((bytes.len() as u64).to_le_bytes());
                 sha.update(&bytes);
             }
         }
@@ -705,19 +715,22 @@ fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> 
 }
 
 fn is_preserved_name(name: &str, rel: &Path, is_brain_kit: bool) -> bool {
-    if matches!(name, "node_modules" | ".vite" | ".histoire" | ".turbo" | ".agentic-preview-warm")
-        || name.starts_with(".design-sb-fast-")
+    if matches!(
+        name,
+        "node_modules" | ".vite" | ".histoire" | ".turbo" | ".agentic-preview-warm"
+    ) || name.starts_with(".design-sb-fast-")
         || name.starts_with(".design-hist-fast-")
     {
         return true;
     }
-    if is_brain_kit && name == "dist" {
-        if let Some(parent) = rel.parent() {
-            return matches!(
-                parent.to_str(),
-                Some("packages/ui-kit" | "packages/ui-sdk" | "packages/ui-react")
-            );
-        }
+    if is_brain_kit
+        && name == "dist"
+        && let Some(parent) = rel.parent()
+    {
+        return matches!(
+            parent.to_str(),
+            Some("packages/ui-kit" | "packages/ui-sdk" | "packages/ui-react")
+        );
     }
     false
 }
@@ -1084,7 +1097,11 @@ mod tests {
         let src3 = tmp.path().join("snap3");
         fs::create_dir_all(src3.join("src")).unwrap();
         fs::write(src3.join("package.json"), r#"{"name":"demo"}"#).unwrap();
-        fs::write(src3.join("vite.config.ts"), "export default { base: '/x/' }\n").unwrap();
+        fs::write(
+            src3.join("vite.config.ts"),
+            "export default { base: '/x/' }\n",
+        )
+        .unwrap();
         fs::write(src3.join("src/App.jsx"), "export default () => 'v2'\n").unwrap();
         let (_, changes3) = sync_tree(&src3, &dst, None, &synced2, false).unwrap();
         assert!(changes3.config_changed);

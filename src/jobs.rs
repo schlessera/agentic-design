@@ -560,7 +560,11 @@ impl Jobs {
             )?;
             let mut result: Value = serde_json::from_slice(output.trim_ascii())?;
             if target.is_none() {
-                crate::logs::process::adapter_commands(&mut result, execution, Some((&t.id, &r.id)));
+                crate::logs::process::adapter_commands(
+                    &mut result,
+                    execution,
+                    Some((&t.id, &r.id)),
+                );
             }
             (result, execution)
         };
@@ -651,9 +655,8 @@ impl Jobs {
         self.verify_active(store, t, r, false)?;
         // When both views target the exact same URL and render settings (e.g.
         // standalone app previews), capture once and share the resulting PNG.
-        let same_view_capture = captures.len() == 2
-            && captures[0]["url"] == captures[1]["url"]
-            && {
+        let same_view_capture =
+            captures.len() == 2 && captures[0]["url"] == captures[1]["url"] && {
                 let render_key = |s: &Value| {
                     let mut m = s.as_object().cloned().unwrap_or_default();
                     m.remove("view");
@@ -716,7 +719,8 @@ impl Jobs {
                 context["features"] = json!(features);
             }
             let png_index = if same_view_capture { 0 } else { index };
-            let hash = store.put_image(t, &fs::read(tmp.path().join(format!("{png_index}.png")))?)?;
+            let hash =
+                store.put_image(t, &fs::read(tmp.path().join(format!("{png_index}.png")))?)?;
             rev.observe("render", Some(hash))?;
             let obs = rev.observations.last_mut().unwrap();
             obs.context = context.as_object().cloned().unwrap_or_default();

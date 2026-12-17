@@ -5,7 +5,7 @@ description: Inspect rendered UI and record visual evidence in Agentic Design fo
 
 # Review the actual render
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.8.0`. MCP maps `evidence.read` to `design_evidence_read` and similarly for other operations. Add the current host `claimId` to `policy.inspect`, `preview.capture`, `review.record`, `state.inventory`, `state.capture`, `state.captureBatch`, `state.review` and `state.reviewBatch` for bound tasks. Omit it in CLI mode.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.9.0`. MCP maps `evidence.read` to `design_evidence_read` and similarly for other operations. Add the current host `claimId` to `policy.inspect`, `preview.capture`, `review.record`, `state.inventory`, `state.capture`, `state.captureBatch`, `state.review` and `state.reviewBatch` for bound tasks. Omit it in CLI mode.
 
 Use the task for the requested checkout and story. If none exists, identify the affected UI with `design discover .` and, when project execution is authorized, run `design open . --trust` after the change. Read `task.get` and `policy.get` with `taskId`. Include changes to copy, data and configuration. Select a render from the current attempt and requested view. Replace every sample verdict with actual findings.
 

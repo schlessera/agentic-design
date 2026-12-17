@@ -466,8 +466,11 @@ fn rebuild(
                             let Some((idx, mut r)) = item else { break };
                             let result = if r.refreshed {
                                 match task.revision(r.previous_id.as_ref().unwrap()) {
-                                    Ok(old) => replay(store, staged, old, &r, manifest)
-                                        .and_then(|_| jobs.build_refresh(store, staged, &mut r, None)),
+                                    Ok(old) => {
+                                        replay(store, staged, old, &r, manifest).and_then(|_| {
+                                            jobs.build_refresh(store, staged, &mut r, None)
+                                        })
+                                    }
                                     Err(e) => {
                                         let mut slot = fatal.lock().unwrap();
                                         if slot.is_none() {
