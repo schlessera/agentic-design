@@ -1,0 +1,100 @@
+// Persistent native preview build worker managed by Rust's BuildPool.
+// Keeps Vite, Storybook, and Histoire modules warm in V8 across revisions of
+// the same workspace while writing each build into an isolated site directory.
+import { createInterface } from 'node:readline'
+import { build } from './build.ts'
+import { drainTimings, startTimings } from './commands.ts'
+import { cleanupWarmState, installStdoutGuard, type FileChanges, type WarmState } from './fast.ts'
+import type { Options } from './catalog.ts'
+
+// Reserve stdout exclusively for NDJSON responses; route everything else to stderr.
+const sendRaw = installStdoutGuard()
+const send = (msg: object) => sendRaw(JSON.stringify(msg) + '\n')
+
+process.stdout.on('error', () => void shutdown(0))
+
+const state: WarmState = {}
+const idleMs = 180_000
+let idleTimer: ReturnType<typeof setTimeout> | undefined
+let closing = false
+let busy = false
+
+async function shutdown(code = 0) {
+  if (closing) return
+  closing = true
+  if (idleTimer) clearTimeout(idleTimer)
+  await cleanupWarmState(state).catch(() => {})
+  process.exit(code)
+}
+
+function armIdle() {
+  if (idleTimer) clearTimeout(idleTimer)
+  if (!busy && !closing) {
+    idleTimer = setTimeout(() => void shutdown(0), idleMs)
+    idleTimer.unref?.()
+  }
+}
+
+armIdle()
+
+type Request = {
+  id: string
+  source: string
+  destination: string
+  story: string
+  options?: Options
+  skipInstall?: boolean
+  timings?: boolean
+  changes?: FileChanges
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+rl.on('close', () => {
+  if (!busy) void shutdown(0)
+})
+
+for await (const line of rl) {
+  if (!line.trim()) continue
+  let req: Request
+  try {
+    req = JSON.parse(line)
+  } catch {
+    continue
+  }
+  busy = true
+  if (idleTimer) clearTimeout(idleTimer)
+  startTimings(Boolean(req.timings))
+  try {
+    const result = await build(req.source, req.destination, req.story, req.options ?? {}, {
+      skipInstall: req.skipInstall,
+      state,
+      changes: req.changes,
+    })
+    const commands = drainTimings()
+    let payload: object = commands?.length ? { ...result, designCommands: commands } : result
+    if (commands?.length && Buffer.byteLength(JSON.stringify(payload)) >= 4 * 1024 * 1024) {
+      payload = result
+    }
+    send({ id: req.id, ok: true, result: payload })
+  } catch (error) {
+    const commands = drainTimings()
+    const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof Error && error.stack) {
+      process.stderr.write(error.stack + '\n')
+    } else {
+      process.stderr.write(String(error) + '\n')
+    }
+    send({
+      id: req.id,
+      ok: false,
+      error: message,
+      ...(commands?.length ? { designCommands: commands } : {}),
+    })
+  } finally {
+    busy = false
+    if (closing || process.stdin.readableEnded) void shutdown(0)
+    else armIdle()
+  }
+}
+
+await shutdown(0)
