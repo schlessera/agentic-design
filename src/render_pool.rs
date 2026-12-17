@@ -114,7 +114,10 @@ impl RenderPool {
         let mut child: Child = cmd.spawn().context("Starting Playwright render daemon")?;
         let pid = child.id();
         let stdin = child.stdin.take().context("Missing render daemon stdin")?;
-        let stdout = child.stdout.take().context("Missing render daemon stdout")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("Missing render daemon stdout")?;
         let daemon = Arc::new(RenderDaemon {
             pid,
             stdin: Mutex::new(Some(stdin)),
@@ -251,7 +254,11 @@ impl RenderPool {
             }
             match outcome {
                 Ok(v) => return Ok(v),
-                Err(e) if e.is::<DaemonClosed>() && attempt == 0 && !self.shutting_down.load(Ordering::SeqCst) => {
+                Err(e)
+                    if e.is::<DaemonClosed>()
+                        && attempt == 0
+                        && !self.shutting_down.load(Ordering::SeqCst) =>
+                {
                     // Transparently recover from an idle timeout or crash race once.
                     let mut guard = self.daemon.lock().unwrap();
                     if guard.as_ref().is_some_and(|d| Arc::ptr_eq(d, &daemon)) {
