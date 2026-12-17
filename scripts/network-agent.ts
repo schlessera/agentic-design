@@ -11,7 +11,15 @@ const count = z.int().min(1).max(26).optional()
 const revision = {...task, revisionId:text}
 const claim = {claimId:text.optional()}
 const observation = {...revision, observationId:text}
-const patch = {...revision, patchId:text}
+const candidate = {...revision, candidateId:text.optional()}
+const patch = {...candidate, patchId:text}
+const implementation = {...task, requestId:text}
+const writeScope = z.strictObject({
+  kind:z.enum(['story','component','feature','shared']), paths:z.array(text).min(1),
+  packages:z.array(text).optional(), roles:z.array(z.enum(['source','story','test','style','asset','config'])).optional(),
+  allEdits:z.boolean().optional(),
+  story:text.optional(), exclude:z.array(text).optional(),
+})
 const display = {
   width:z.int().positive().optional(), height:z.int().positive().optional(),
   theme:z.enum(['light','dark','system']).optional(),
@@ -86,9 +94,9 @@ tool('round.reserve', 'Reserve one draft directory per slot for this event. Retr
   directions:z.array(z.strictObject({title:text.optional(),intent:text.optional(),screen:z.boolean().optional()})).optional(),
 })
 tool('preview.build', 'Build one reserved slot. Inspect its returned images before recording review.', {
-  ...revision, ...claim, editorId:text.optional(), requireScreen:z.boolean().optional(),
+  ...revision, ...claim, editorId:text.optional(), requireScreen:z.boolean().optional(), rationale:text.optional(),
 })
-tool('preview.capture', 'Inspect a replay. Use reviewInput from preview.build for review.record.', {...revision,...display,view,step:text.optional(),steps})
+tool('preview.capture', 'Inspect a replay. Use reviewInput from preview.build for review.record.', {...revision,...claim,...display,view,step:text.optional(),steps})
 tool('preview.foundations', 'Inspect the rendered typography, tokens, colors and native controls.', {...revision,...display,view,step:text.optional(),steps},true)
 tool('job.cancel', 'Interrupt an active preview for this revision.', {...revision,...claim})
 tool('evidence.read', 'Read a particular observation as a PNG for visual review.', observation, true)
@@ -109,23 +117,43 @@ tool('state.inventory', 'Set the cases to review for this design.', {
   })),
 })
 tool('state.capture', 'Render a specific case and return its observation and image.', {
-  ...task, caseId:text, revisionId:text.optional(),
+  ...task, ...claim, caseId:text, revisionId:text.optional(),
 })
 tool('state.review', 'Record visual review of one state and its exact observation.', {
   ...observation, ...claim, caseId:text, note:text, passed:z.boolean().optional(),
 })
 tool('state.captureBatch', 'Capture up to 32 cases together. Inspect unique images. Unchanged cases still require a decision. For fetchImage use evidence.read.', {
-  ...revision, caseIds:z.array(text).min(1).max(32), includeUnchanged:z.boolean().optional(),
+  ...revision, ...claim, caseIds:z.array(text).min(1).max(32), includeUnchanged:z.boolean().optional(),
 })
 tool('state.reviewBatch', 'Record an explicit decision for every inspected case and exact observation.', {
   ...revision, ...claim, reviews:z.array(z.strictObject({caseId:text, observationId:text, note:text, passed:z.boolean()})).min(1).max(32),
 })
-tool('patch.prepare', 'Prepare a scoped patch for review without writing the destination.', {
-  ...revision, include:z.array(text).optional(), exclude:z.array(text).optional(),
+tool('implementation.request', 'Start a separate implementation only when explicitly requested. Reuse the same request ID on retry.', {
+  ...implementation, ...claim, revisionId:text, scope:writeScope.optional(), scopeReason:text.optional(),
+  maxAttempts:z.int().min(1).max(20).optional(), minutes:z.int().min(1).max(1440).optional(),
+})
+tool('implementation.inspect', 'Read the saved implementation assignment, candidate and remaining checks.', {
+  ...task, requestId:text.optional(),
+}, true)
+tool('implementation.reserve', 'Recover one implementation editor for a saved request. Keep the approved design unchanged.', {
+  ...implementation, ...claim,
+})
+tool('implementation.repair', 'Reserve a new candidate from the failed implementation. Keep the original write scope.', {
+  ...implementation, ...claim, candidateId:text.optional(), retryId:text, note:text,
+})
+tool('implementation.cancel', 'Cancel the specified implementation when requested.', {...implementation, ...claim})
+tool('implementation.resume', 'Resume a blocked implementation only when authorized.', {...implementation, ...claim, note:text.optional()})
+tool('patch.prepare', 'Prepare a scoped patch for review without writing the destination. Use the locked design revision and its candidate.', {
+  ...candidate, planId:text.optional(), include:z.array(text).optional(), exclude:z.array(text).optional(),
   taskEdits:z.record(z.string(),z.array(z.strictObject({before:z.string(),after:z.string()}))).optional(),
 })
 tool('patch.inspect', 'Inspect a prepared patch and its verification state.', patch, true)
-tool('patch.verify', 'Run the permitted checks for a prepared patch.', patch)
+tool('patch.verify', 'Run named checks from the locally registered plan. Omitting checkIds only replays the patch.', {
+  ...patch, ...claim, checkIds:z.array(text).optional(), background:z.boolean().optional(), runId:text.optional(),
+})
+tool('patch.cancel','Stop a running check on this implementation when requested.', {
+  ...patch, ...claim, runId:text,
+})
 tool('artifact.export', 'Export selected previews as PNG, PDF or HTML, or the locked standalone project as source.', {
   ...task, ...display, format:z.enum(['png','pdf','html','source']), actionsById:z.record(text,steps).optional(),
   revisionIds:z.array(text).optional(), caseIds:z.array(text).optional(), step:text.nullable().optional(),
@@ -160,9 +188,17 @@ async function png(taskId:string, path:string) {
   } finally { await file.close() }
 }
 
+// Reviewer and remote-agent views carry named results. Editor identities,
+// command arguments and private source snapshots stay on the checkout host.
+export const localDeliveryFields = new Set([
+  'sourceDir','designDir','baselineDir','designSource','baselineSource','privateFacts','patchPath','diffPath',
+  'checkLogs','argv','command','commands','cwd','log','grant','claimId','editorId',
+])
+
 function redact(row:any) {
   if (!row || typeof row !== 'object') return
-  for (const field of ['marker','imagePath','screenImagePath','workingCopy','dir','editorId','originCheckout','listenerKey','handoff','piActivity']) delete row[field]
+  for (const field of ['marker','imagePath','screenImagePath','workingCopy','dir','originCheckout','listenerKey','handoff','piActivity',
+    ...localDeliveryFields]) delete row[field]
   for (const item of Object.values(row)) redact(item)
 }
 

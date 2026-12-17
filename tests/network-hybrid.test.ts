@@ -1,3 +1,4 @@
+import { adopt, labelCheck } from './implementation-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -154,10 +155,18 @@ test('Hybrid Studio reviews uncommitted worker code and returns the verified pat
   const capture = await call('state.capture',state)
   await call('state.review',{...state,observationId:capture.observationId,note:'Short label in context'})
   await page.getByText('All 1 reviewed').waitFor()
+  const prepared=await adopt(call,revision,[labelCheck('index.html','Short')])
+  assert.equal((await call('patch.verify',{...revision,patchId:prepared.patchId})).canApply,false)
   await button('Review').click()
   const checked = page.waitForResponse(r => r.url().endsWith('/api/patch.verify'))
   await button('Verify patch').click()
-  const {patchId} = await (await checked).json()
+  const verified = await checked
+  assert.ok(verified.ok(),await verified.text())
+  assert.partialDeepStrictEqual(verified.request().postDataJSON(),{
+    candidateId:prepared.candidateId,checkIds:prepared.checkIds,background:true,
+  })
+  const {patchId} = await verified.json()
+  assert.equal(patchId,prepared.patchId)
   await button('Apply patch…').click()
   await page.getByRole('dialog').getByText(/laptop/).waitFor()
   assert.equal(readFileSync(file,'utf8'),html('Uncommitted label'))
@@ -170,7 +179,8 @@ test('Hybrid Studio reviews uncommitted worker code and returns the verified pat
   assert.equal(existsSync(join(client.DESIGN_HOME,'service.json')),false)
   assert.deepEqual((await server.call('task.get',{taskId:central.id})).events,[])
   const saved:Task = await call('task.get',{taskId})
-  assert.deepEqual(saved.events.map(e => [e.id,e.status]),[[receipt.id,'acted'],[verify.id,'acted']])
+  assert.deepEqual(saved.events.map(e => [e.kind,e.status]),[['brief','acted'],['verify','acted'],['implement','acted']])
+  assert.deepEqual(saved.events.slice(0,2).map(e => e.id),[receipt.id,verify.id])
   await button('Export').click()
   await page.getByRole('dialog').getByRole('button',{name:'Export'}).click()
   const pending = page.waitForEvent('download')
@@ -190,7 +200,7 @@ test('Hybrid Studio reviews uncommitted worker code and returns the verified pat
   assert.equal(readFileSync(file,'utf8'),html('Short'))
   cli(worker.env,['undo',taskId,patchId],'yes\n')
   assert.equal(readFileSync(file,'utf8'),html('Uncommitted label'))
-  assert.equal((await studio.verifyPatch(id,slot.id,patchId)).canApply,true)
+  assert.equal((await studio.verifyPatch(id,slot.id,patchId,{candidateId:prepared.candidateId,checkIds:prepared.checkIds})).canApply,true)
   await assert.rejects(studio.call('patch.apply',choice),/unavailable/)
   cli(worker.env,['apply',taskId,patchId],'no\n')
   assert.equal(readFileSync(file,'utf8'),html('Uncommitted label'))

@@ -5,7 +5,7 @@ description: Inspect rendered UI and record visual evidence in Agentic Design fo
 
 # Review the actual render
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.7.2`. MCP maps `evidence.read` to `design_evidence_read` and similarly for other operations. Add the current host `claimId` to `policy.inspect`, `review.record`, `state.inventory` and `state.review` for bound tasks. Omit it in CLI mode.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.8.0`. MCP maps `evidence.read` to `design_evidence_read` and similarly for other operations. Add the current host `claimId` to `policy.inspect`, `preview.capture`, `review.record`, `state.inventory`, `state.capture`, `state.captureBatch`, `state.review` and `state.reviewBatch` for bound tasks. Omit it in CLI mode.
 
 Use the task for the requested checkout and story. If none exists, identify the affected UI with `design discover .` and, when project execution is authorized, run `design open . --trust` after the change. Read `task.get` and `policy.get` with `taskId`. Include changes to copy, data and configuration. Select a render from the current attempt and requested view. Replace every sample verdict with actual findings.
 
@@ -32,6 +32,6 @@ design call state.capture '{"taskId":"TASK_ID","revisionId":"LOCKED_ID","caseId"
 design call state.review '{"taskId":"TASK_ID","revisionId":"LOCKED_ID","caseId":"CASE_ID","observationId":"CASE_IMAGE_ID","passed":true,"note":"The menu fits the narrow viewport"}'
 ```
 
-For multiple cases, check `coverage.suggestions` for missing widths and themes, and `coverage.interactions` for manual checks. Use `state.captureBatch` with `taskId`, `revisionId` and up to 32 `caseIds`. Inspect unique images once. Use `evidence.read` for omitted evidence when needed. Submit `state.reviewBatch` with the same task and revision, the active claim if bound, and explicit `reviews` containing each `caseId`, fresh `observationId`, `note` and boolean `passed`. Unchanged pixels never approve a case automatically.
+For multiple cases, check `coverage.suggestions` for missing widths and themes, and `coverage.interactions` for manual checks. Use `state.captureBatch` with `taskId`, `revisionId`, the active claim if bound and up to 32 `caseIds`. Inspect unique images once. Use `evidence.read` for omitted evidence when needed. Submit `state.reviewBatch` with the same task and revision, the active claim if bound, and explicit `reviews` containing each `caseId`, fresh `observationId`, `note` and boolean `passed`. Unchanged pixels never approve a case automatically.
 
 Record failures truthfully with `passed:false` where supported. Leave missing evidence outstanding. After source changes use `task.changes` and inspect the refreshed render before recording a new result. Re-read `gaps` and the policy check before reporting readiness.

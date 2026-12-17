@@ -4,7 +4,7 @@ import type { MismatchReason } from '../sdk/explorer'
 
 // Record actions that have no corresponding API call and timings only the
 // browser can see. Never send DOM, text, URL, selection or exception data.
-type Action = 'open' | 'explore' | 'states' | 'review' | 'select' | 'conversation.open' | 'conversation.close'
+type Action = 'open' | 'explore' | 'states' | 'implement' | 'review' | 'select' | 'conversation.open' | 'conversation.close'
   | 'reference' | 'revisit' | 'retry' | 'edit' | 'offline' | 'reconnected' | 'exception' | 'rejection'
   | 'send' | 'preview.ready' | 'preview.timeout' | 'preview.mismatch' | 'choose' | 'toggle' | 'step'
 type Details = {revisionId?:string, eventId?:string, durationMs?:number, failed?:boolean, reason?:MismatchReason}

@@ -33,7 +33,8 @@ test('shipped skill examples take a real picker through choice, refinement and p
     `
     import assert from 'node:assert/strict'
     import {readFileSync} from 'node:fs'
-    assert.match(readFileSync('index.html', 'utf8'), /<button>Model<\\/button>/)
+    import {test} from 'node:test'
+    test('approved label', () => assert.match(readFileSync('index.html', 'utf8'), /<button>Model<\\/button>/))
   `,
   )
   const git = (...args: string[]) => execFileSync('git', args, { cwd: p.checkout })
@@ -62,7 +63,7 @@ test('shipped skill examples take a real picker through choice, refinement and p
   t.after(() => client.close())
   const run = (skill: string, operation: string, values: Record<string, string> = {}) => {
     const input = example('agentic-design' + skill, operation, { TASK_ID: taskId, ...values })
-    if (operation === 'patch.verify') assert.deepEqual(input.commands, [['node', '--test', 'picker.test.mjs']])
+    if (operation === 'verification.plan') assert.deepEqual(input.checks.map((c:any)=>c.argv), [['node', '--test', 'picker.test.mjs']])
     return p.call(operation, input)
   }
   const current = await p.ready(taskId)
@@ -121,14 +122,47 @@ test('shipped skill examples take a real picker through choice, refinement and p
     const capture = await run('-review', 'state.capture', ref)
     await run('-review', 'state.review', { ...ref, CASE_IMAGE_ID: capture.observationId })
   }
-  assert.deepEqual((await run('', 'task.get')).gaps, [])
-  const plan = await run('-deliver', 'patch.prepare', locked)
-  const patch = { ...locked, PATCH_ID: plan.patchId }
+  const approved = await run('', 'task.get')
+  assert.deepEqual(approved.gaps, [])
+  const assignment = {...locked, REQUEST_ID: randomUUID()}
+  await run('-deliver', 'implementation.request', assignment)
+  const requested = await run('-deliver', 'implementation.inspect', assignment)
+  assert.equal(requested.status, 'queued')
+  const inspect = CallToolResultSchema.parse(await client.callTool({name:'design_implementation_inspect',arguments:{
+    taskId,requestId:assignment.REQUEST_ID,
+  }}))
+  assert.equal(inspect.structuredContent?.requestId,assignment.REQUEST_ID)
+  const draft = await run('-deliver', 'implementation.reserve', assignment)
+  assert.equal(readFileSync(join(draft.dir,'index.html'),'utf8'),page)
+  assert.notEqual(draft.id,refined.id)
+  writeFileSync(join(draft.dir,'index.html'), '<main><button>Model</button></main>')
+  const candidate = {...assignment,CANDIDATE_ID:draft.id,EDITOR_ID:draft.editorId}
+  const build = await run('-deliver','preview.build',candidate)
+  await run('-explore','review.record',{
+    REVISION_ID:draft.id,IMAGE_ID:build.observationId,SCREEN_ID:build.screenObservationId,
+  })
+  for (const row of task.cases) {
+    const ref = {LOCKED_ID:draft.id, CASE_ID:row.id}
+    const capture = await run('-review', 'state.capture', ref)
+    await run('-review', 'state.review', {...ref, CASE_IMAGE_ID:capture.observationId})
+  }
+  const summary = CallToolResultSchema.parse(await client.callTool({name:'design_task_get',arguments:{taskId}}))
+  assert.partialDeepStrictEqual(summary.structuredContent?.implementation,{
+    revisionId:refined.id,candidateId:draft.id,status:'candidate',
+  })
+  assert.ok((summary.structuredContent?.revisions as any[]).some(r => r.id===draft.id && r.role==='implementation'))
+  const rules = await run('-deliver','verification.plan',candidate)
+  const plan = await run('-deliver', 'patch.prepare', {...candidate,PLAN_ID:rules.planId})
+  const patch = { ...candidate, PATCH_ID: plan.patchId }
   assert.equal((await run('-deliver', 'patch.inspect', patch)).canApply, false)
   const checked = await run('-deliver', 'patch.verify', patch)
   assert.equal(checked.verificationScope, 'replay')
   assert.equal(checked.canApply, true)
   assert.equal(checked.destinationVerified, false)
+  const result = await run('', 'task.get')
+  assert.equal(result.lockedId,refined.id)
+  assert.deepEqual(result.cases,approved.cases)
+  assert.equal(result.implementation.status,'verified')
   assert.equal(readFileSync(join(p.checkout, 'index.html'), 'utf8'), page)
   assert.deepEqual(readFileSync(join(p.checkout, '.git/index')), index)
 })

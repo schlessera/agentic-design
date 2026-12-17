@@ -75,14 +75,16 @@ function select(row:any, keys:string) {
 function summary(operation:string, result:any, input:Record<string,unknown>) {
   if (input.detail === 'full') return result
   if (operation === 'task.get') {
-    const task = select(result, 'id name feature checkout worker host mode connected autoDelivery nextAction offerCount transferred policy delegation decision reserved permissions standalone story view viewSettings simulated explorer framework lockedId pendingLock partLocks gaps coverage refresh previewBuild previewBuildError')
+    const task = select(result, 'id name feature checkout worker host mode connected autoDelivery nextAction offerCount transferred policy delegation decision reserved permissions standalone story view viewSettings simulated explorer framework lockedId pendingLock partLocks gaps coverage refresh previewBuild previewBuildError implementationVersion preparedPatch')
+    if (result.implementation) task.implementation = select(result.implementation,
+      'requestId revisionId candidateId status scope scopeReason repairNote attempts maxAttempts deadlineMs spentCents patchId planId runId checkIds checks review gaps')
     if (result.inputScope) task.inputScope = select(result.inputScope,'kind filters')
     const events = result.events
     const last = events.findLast((event:any) => event.status === 'acted')
     task.events = events.filter((event:any) => event.status !== 'acted' || event === last)
     task.revisions = result.revisions.filter((r:any) => !r.superseded || r.id === result.lockedId)
       .map((r:any) => {
-        const revision = select(r,'id label title intent status error superseded simulated refreshed buildComplete reviewInput nextAction screenVerdictRequired')
+        const revision = select(r,'id role label title intent status error superseded simulated refreshed buildComplete reviewInput nextAction screenVerdictRequired')
         // Keep the latest render IDs for evidence.read without the replay log.
         const renders = r.observations?.filter((o:any) => o.kind === 'render' && !o.caseId && (!r.attempt || r.attempt === o.attempt))
         if (renders?.length) revision.observations = renders.slice(-2).map((o:any) => select(o,'id view kind'))
@@ -99,7 +101,9 @@ function summary(operation:string, result:any, input:Record<string,unknown>) {
     if (operation === 'comparison.set') return {...receipt,...select(result,'view viewSettings')}
     receipt.gaps = result.gaps
     if (operation === 'state.review') {
-      const row = result.cases.find((c:any) => c.id === input.caseId)
+      const board = result.implementation?.candidateId === input.revisionId ? result.implementation : result
+      receipt.gaps = board.gaps
+      const row = board.cases.find((c:any) => c.id === input.caseId)
       return {...receipt,caseId:input.caseId,...select(row,'status revisionId observationId')}
     }
     receipt.cases = result.cases?.map((c:any)=>select(c,'id status required'))

@@ -46,10 +46,6 @@ test('Studio distinguishes checkout ownership, future builds and the server that
       })
       case '/api/task.list': return send([task])
       case '/api/task.get': return send(task)
-      case '/api/patch.prepare': return send({
-        patchId:'a'.repeat(64), revisionId:task.lockedId, destination:task.checkout,
-        status:'verified', files:[], checks:[], disputed:[], canApply:true,
-      })
       default: unexpected.push(pathname); return route.abort()
     }
   })
@@ -85,5 +81,11 @@ test('Studio distinguishes checkout ownership, future builds and the server that
   await text('Built on ' + previous).waitFor()
   await page.getByRole('button',{name:'Review',exact:true}).click()
   await text('Preview built on ' + previous + '. Patch verification and delivery run on Notebook.').waitFor()
+  const upgrade = page.getByText(/Upgrade Agentic Design on the checkout machine/)
+  await upgrade.waitFor()
+  assert.equal(await page.getByRole('button',{name:'Verify patch'}).count(),0)
+  await page.getByRole('button',{name:'Implement',exact:true}).click()
+  await upgrade.waitFor()
+  assert.equal(await page.getByRole('button',{name:'Start implementation'}).count(),0)
   assert.deepEqual(unexpected,[])
 })

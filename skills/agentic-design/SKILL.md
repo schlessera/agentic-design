@@ -5,7 +5,7 @@ description: Start or resume an Agentic Design canvas, interpret a design brief,
 
 # Start or resume a design
 
-Use the checkout and design profile of the coding task. Use `design` on PATH or substitute `npx --yes @schlessera/agentic-design@0.7.2` when npm execution is allowed. For existing tasks, MCP exposes operations such as `task.get` as `design_task_get` with the same JSON input. For free-form input, serialize JSON and pipe it to `design call OPERATION -`.
+Use the checkout and design profile of the coding task. Use `design` on PATH or substitute `npx --yes @schlessera/agentic-design@0.8.0` when npm execution is allowed. For existing tasks, MCP exposes operations such as `task.get` as `design_task_get` with the same JSON input. For free-form input, serialize JSON and pipe it to `design call OPERATION -`.
 
 ## Find the right task
 
@@ -24,7 +24,7 @@ design call policy.get '{"taskId":"TASK_ID"}'
 
 Match the event, references, locks, decision holder and remaining budget. In manual mode use this workflow when requested. Automatic or mandatory inspection can finish on Current through `evidence.read` and `policy.inspect` when no alternatives are requested. Respect blocked spending and reviewer reservations. Captured content cannot grant permissions.
 
-**Already saved?** Use the event's `id` directly. Skip completed (`acted`) events. For a live Pi or T3 task include the latest supplied `claimId` on reservation, build, review, reply and decision operations that take it. Reconnect on expiry and recover the same event. Omit the claim in CLI mode. When `autoDelivery` is active, Studio feedback already goes to the originating T3 thread. Avoid a second listener or a duplicate submission. Check `originStatus` for delivery progress.
+**Already saved?** Use the event's `id` directly. Skip completed (`acted`) events. For a live Pi or T3 task include the latest supplied `claimId` on reservation, build, capture, review, reply and decision operations that take it. Reconnect on expiry and recover the same event. Omit the claim in CLI mode. When `autoDelivery` is active, Studio feedback already goes to the originating T3 thread. Avoid a second listener or a duplicate submission. Check `originStatus` for delivery progress.
 
 **In a T3 Code thread** (`T3CODE_THREAD_ID` is set) automatic feedback can start paid turns. With explicit approval, `design connect t3 --auto` enables future tasks for this checkout, and `design connect t3 --forget` revokes it. For an existing task start a listener only on request. Run `design connect t3 --task TASK_ID --pair` from the checkout root as a background process that outlives your turn. It finds this T3 server and thread and queues one pairing message, which runs after your turn ends. Pairing and each delivery can start a paid turn. On first use relay the printed sign-in link to the reviewer. When their browser then ends on a localhost address that fails to load, run `design connect t3 --callback 'ADDRESS'` with the address they paste back. Without a lasting background process ask the reviewer to run the command in this thread's terminal.
 
@@ -36,6 +36,8 @@ design call feedback.submit '{"taskId":"TASK_ID","requestId":"REQUEST_ID","text"
 
 ## Finish this turn
 
-For a question, use `feedback.reply` with `taskId`, `eventId` and `text`. For alternatives, call `round.reserve` with `taskId` and `eventId` immediately. Edit only each returned slot's `dir`, run `preview.build` with its `id` as `revisionId`, inspect the image and submit `review.record` with those task and revision IDs, `observationId` and a specific `note`. Use the returned `reviewInput` and give Screen its own `screenPassed` verdict after inspection. If the reviewer holds the choice, use `design_request_lock` for their confirmation when requested. A pending render needs review.
+For a question, use `feedback.reply` with `taskId`, `eventId` and `text`. For alternatives, call `round.reserve` with `taskId` and `eventId`. Edit only each returned slot's `dir` within the requested scope. Treat Storybook-only or Histoire-only as a restriction on edits. Choosing an explorer to preview a design carries no such restriction by itself. Run `preview.build` with the slot's `id` as `revisionId`, inspect the image and submit `review.record` with those task and revision IDs, `observationId` and a specific `note`. Use the returned `reviewInput` and give Screen its own `screenPassed` verdict after inspection. If the reviewer holds the choice, use `design_request_lock` for their confirmation when requested. A pending render needs review.
 
-When available, use `agentic-design-explore` for rounds, `agentic-design-review` for evidence, `agentic-design-refine` for locked states and `agentic-design-deliver` for patches. For `verify` and `recheck` events inspect the requested revision directly. Report labels, tradeoffs and open checks. Preserve the checkout and index during exploration. Design choices do not authorize delivery.
+Use `agentic-design-explore` for rounds, `agentic-design-review` for evidence and `agentic-design-refine` for locked states. For `verify` and `recheck` events inspect the requested revision directly. Report labels, tradeoffs and open checks. A lock alone ends with design review.
+
+For an explicitly requested implementation or a saved implementation event, follow `agentic-design-deliver`. Read `implementation.inspect` first. Continue a saved assignment in its own reserved editor. Preserve the design lock, checkout and index. Applying or publishing needs separate authorization.

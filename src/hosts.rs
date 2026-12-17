@@ -21,6 +21,9 @@ use std::{
 // An inbox wake-up may start a paid turn before round.reserve runs. Check a
 // copy of the ledger here. Only the reservation transaction charges a round.
 pub fn check_dispatch(task: &Task, event: &Event) -> Result<()> {
+    if event.kind == "implement" {
+        return crate::implementation::allow_dispatch(task, event);
+    }
     if task.decision == "agent"
         && matches!(event.kind.as_str(), "brief" | "feedback")
         && event.case_id.is_none()

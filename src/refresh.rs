@@ -315,6 +315,7 @@ fn active(task: &Task) -> Vec<&Revision> {
         .iter()
         .filter(|r| {
             r.label != "Current"
+                && r.role != "implementation"
                 && !r.superseded
                 && (r.visible() || r.refreshed && r.editable())
                 && (round_number(&r.label) == round

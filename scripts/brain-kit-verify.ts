@@ -234,9 +234,9 @@ export async function inspectCase(page: Page, id: string, url: string, path: str
 
 // Keep install/build products out of the candidate. A temporary child of
 // the reserved directory contains only this candidate's pre-build files.
-export function nativeTests(dir: string, log: string) {
-  const files = readdirSync(dir)
-  const copy = mkdtempSync(join(dir,'.native-tests-'))
+export function nativeTests(dir: string, log: string, mode:'copy'|'built-replay' = 'copy') {
+  const files = mode==='copy' ? readdirSync(dir) : []
+  const copy = mode==='copy' ? mkdtempSync(join(dir,'.native-tests-')) : dir
   const stream = openSync(log,'w')
   const run = (cwd:string,command:string,...args:string[]) => {
     execFileSync(command,args,{
@@ -245,9 +245,11 @@ export function nativeTests(dir: string, log: string) {
     })
   }
   try {
-    for (const file of files) cpSync(join(dir,file),join(copy,file),{recursive:true,verbatimSymlinks:true})
-    run(copy,'bun','install','--frozen-lockfile','--ignore-scripts')
-    run(copy,'bun','scripts/build.ts','--for','ui-kit,ui-sdk,ui-react','--jobs=2')
+    if (mode==='copy') {
+      for (const file of files) cpSync(join(dir,file),join(copy,file),{recursive:true,verbatimSymlinks:true})
+      run(copy,'bun','install','--frozen-lockfile','--ignore-scripts')
+      run(copy,'bun','scripts/build.ts','--for','ui-kit,ui-sdk,ui-react','--jobs=2')
+    } else run(copy,'bun','run','capture:fonts')
     const app = join(copy,'packages/ui-react')
     for (const test of ['smoke-composer','handoff-entry','handoff']) {
       run(app,'bun','test','./tests/render/' + test + '.test.tsx','--timeout','30000')
@@ -257,6 +259,6 @@ export function nativeTests(dir: string, log: string) {
       'stories/chrome/ModelPicker.stories.tsx','stories/conversation/ComposerTheme.stories.tsx')
   } finally {
     closeSync(stream)
-    rmSync(copy,{recursive:true,force:true})
+    if (mode==='copy') rmSync(copy,{recursive:true,force:true})
   }
 }

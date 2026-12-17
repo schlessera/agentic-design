@@ -178,6 +178,7 @@ impl Store {
         for key in store.ids()? {
             store.update(&key, |t| {
                 crate::hosts::recover(t);
+                crate::implementation::recover(t);
                 for r in &mut t.revisions {
                     if r.status == "building" {
                         r.status = "interrupted".into();
@@ -223,7 +224,12 @@ impl Store {
     }
 
     pub fn get(&self, task: &str) -> Result<Task> {
-        load(&self.db.lock().unwrap(), task)
+        let db = self.db.lock().unwrap();
+        let mut current = load(&db, task)?;
+        if crate::implementation::expire(&mut current) {
+            save(&db, &current)?;
+        }
+        Ok(current)
     }
 
     pub fn origin_tasks(&self) -> Result<Vec<String>> {
@@ -261,6 +267,7 @@ impl Store {
         let tx = db.transaction()?;
         let mut t = load(&tx, task)?;
         let result = change(&mut t)?;
+        crate::implementation::invalidate(&mut t);
         save(&tx, &t)?;
         tx.commit()?;
         Ok(result)
@@ -277,10 +284,28 @@ impl Store {
         let tx = db.transaction()?;
         let (mut a, mut b) = (load(&tx, first)?, load(&tx, second)?);
         let result = change(&mut a, &mut b)?;
+        crate::implementation::invalidate(&mut a);
+        crate::implementation::invalidate(&mut b);
         save(&tx, &a)?;
         save(&tx, &b)?;
         tx.commit()?;
         Ok(result)
+    }
+
+    // A reviewer can manage a request independently of the bound coding
+    // session. Private changes must still own that session at commit time.
+    pub(crate) fn participant<R>(
+        &self,
+        task: &str,
+        private: bool,
+        claim: Option<&str>,
+        change: impl FnOnce(&mut Task) -> Result<R>,
+    ) -> Result<R> {
+        if private {
+            self.claimed(task, claim, None, change)
+        } else {
+            self.update(task, change)
+        }
     }
 
     // Validate the listener at each write, including the end of long builds.
@@ -482,7 +507,12 @@ impl Store {
         Ok(reply)
     }
 
-    fn resume_reserved(&self, task: &mut Task, rid: &str, claim: Option<&str>) -> Result<Value> {
+    pub(crate) fn resume_reserved(
+        &self,
+        task: &mut Task,
+        rid: &str,
+        claim: Option<&str>,
+    ) -> Result<Value> {
         let r = task.revision(rid)?;
         let owner = r.working_copy.as_ref().and_then(|d| d.owner.as_deref());
         let from = if r.status == "pending" {
@@ -511,6 +541,17 @@ impl Store {
         let rid = arg(input, "revisionId")?;
         let mut reply = task.review(input)?;
         if reply["status"] == "failed" {
+            if crate::implementation::current(task, rid) {
+                // A failed visual review still refers to a sealed candidate.
+                // Preserve it as the parent of an explicit, budgeted repair.
+                let revision = task.edit(rid)?;
+                revision.status = "rejected".into();
+                let finding = revision.error.clone().context("Missing review finding")?;
+                task.implementation["attempt"] = json!(revision.attempt);
+                crate::implementation::block(task, &finding);
+                reply["nextAction"] = json!("implementation.repair");
+                return Ok(reply);
+            }
             // Correct the exact source the agent saw. Late edits to the
             // previous working directory must not sneak into the retry.
             let from = self.snapshot(task, task.revision(rid)?);
@@ -583,6 +624,10 @@ impl Store {
                 "This request is for discussion only"
             );
             ensure!(
+                e.kind != "implement",
+                "Use implementation.reserve for this request"
+            );
+            ensure!(
                 !matches!(e.kind.as_str(), "verify" | "recheck"),
                 "This event needs verification, not a new round"
             );
@@ -603,7 +648,7 @@ impl Store {
                 // into a deletion, even if it is outside this editor's scope.
                 let current = &t.revisions[0].id;
                 let usable = |r: &Revision| {
-                    !r.superseded && (&r.id == current || r.base_id.as_ref() == Some(current))
+                    r.role != "implementation" && !r.superseded && (&r.id == current || r.base_id.as_ref() == Some(current))
                 };
                 let base = if refinement {
                     t.revision(
@@ -693,31 +738,7 @@ impl Store {
             }
             Ok((t.clone(), ids))
         })?;
-        for key in &ids {
-            let r = snapshot.revision(key)?;
-            if r.status != "draft" {
-                continue;
-            }
-            let dest = self.working_copy(&snapshot, r);
-            if dest.is_dir() {
-                continue;
-            }
-            let base = snapshot.revision(r.parent.as_deref().context("Missing parent")?)?;
-            let dir = dest.parent().unwrap();
-            fs::create_dir_all(dir)?;
-            let temp = tempfile::tempdir_in(dir)?;
-            let staged = temp.path().join("source");
-            source::project(
-                &self.snapshot(&snapshot, base),
-                &staged,
-                r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
-            )?;
-            if let Err(e) = fs::rename(staged, &dest)
-                && !dest.is_dir()
-            {
-                return Err(e.into());
-            }
-        }
+        self.materialize(&snapshot, &ids)?;
         self.claimed(task, claim, None, |t| {
             let slots = ids
                 .iter()
@@ -727,6 +748,35 @@ impl Store {
             response["slots"] = json!(slots);
             Ok(response)
         })
+    }
+
+    pub(crate) fn materialize(&self, snapshot: &Task, ids: &[String]) -> Result<()> {
+        for key in ids {
+            let r = snapshot.revision(key)?;
+            if r.status != "draft" {
+                continue;
+            }
+            let dest = self.working_copy(snapshot, r);
+            if dest.is_dir() {
+                continue;
+            }
+            let base = snapshot.revision(r.parent.as_deref().context("Missing parent")?)?;
+            let dir = dest.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let temp = tempfile::tempdir_in(dir)?;
+            let staged = temp.path().join("source");
+            source::project(
+                &self.snapshot(snapshot, base),
+                &staged,
+                r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
+            )?;
+            if let Err(e) = fs::rename(staged, &dest)
+                && !dest.is_dir()
+            {
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 
     fn root_for(&self, task: &str) -> PathBuf {
@@ -830,6 +880,11 @@ impl Store {
 
     pub fn view(&self, t: &Task, private: bool) -> Result<Value> {
         let mut v = json!(t);
+        v["implementationVersion"] = json!(1);
+        v.as_object_mut().unwrap().remove("implementationHistory");
+        if t.implementation.is_object() {
+            v["implementation"] = crate::implementation::public(self, t)?;
+        }
         v.as_object_mut().unwrap().remove("autoOrigin");
         if t.auto_origin.is_some() && crate::origin::active(&self.home, t) {
             v["autoDelivery"] = json!(true);
@@ -927,7 +982,7 @@ impl Store {
                 t.revisions
                     .iter()
                     .rev()
-                    .find(|r| r.visible() && !r.superseded)
+                    .find(|r| r.role != "implementation" && r.visible() && !r.superseded)
             });
         if let Some(r) = current {
             v["catalog"] = json!(r.catalog);
@@ -1125,7 +1180,12 @@ impl Store {
                 Ok(json!({"status":"disconnected"}))
             }
             "host.next" => {
-                let routed = assigned(&db, task_id)?;
+                let mut routed = assigned(&db, task_id)?;
+                for work in std::iter::once(&mut t).chain(&mut routed) {
+                    if crate::implementation::expire(work) {
+                        save(&db, work)?;
+                    }
+                }
                 let next = std::iter::once(&t).chain(&routed).find_map(|work| {
                     let claim = link.claim_for(work)?;
                     let event = work.events.iter().find(|e| {

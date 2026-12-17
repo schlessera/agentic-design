@@ -43,7 +43,7 @@ async function go(create = false) {
 <template>
   <div v-if="canStart || source || target" class="adaptation">
     <span v-if="link?.missing" class="warning" role="status"><CircleAlert /> Implementation missing from checkout. Review the original before restoring any changes.</span>
-    <span v-else-if="link?.awaitingVerification" class="warning" role="status"><CircleAlert /> Patch applied. Run <code>design call patch.verify</code> with the task ID, patch ID and project test commands. The standalone design stays active until those checks pass.</span>
+    <span v-else-if="link?.awaitingVerification" class="warning" role="status"><CircleAlert /> Patch applied. Run <code>design call patch.verify</code> with the task ID, patch ID and registered check IDs. The standalone design stays active until those checks pass.</span>
     <template v-else-if="source">
       <span>{{ link?.active ? 'Active checkout' : 'Adapting the standalone design' }} · {{ link?.original?.label }}</span>
     </template>

@@ -2,6 +2,7 @@ mod ci;
 mod container;
 mod delivery;
 mod hosts;
+mod implementation;
 mod jobs;
 mod logs;
 mod model;
@@ -19,7 +20,9 @@ mod scope;
 mod server;
 mod source;
 mod store;
+mod verification;
 mod workflow;
+mod write_scope;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -90,6 +93,8 @@ Operations
   host.connect, host.next, host.received, host.disconnect, host.offer
   project.defaults, project.discover, project.create, comparison.read, comparison.set, direction.lock, direction.unlock
   state.inventory, state.capture, state.captureBatch, state.review, state.reviewBatch
+  implementation.request, implementation.reserve, implementation.repair, implementation.inspect
+  implementation.cancel, implementation.resume, verification.plan, patch.cancel
   preview.capture, preview.foundations, patch.prepare
   task.list defaults to the current Git checkout. Use {"all":true} for every project.
   patch.verify, patch.inspect, delivery.record, policy.get, policy.inspect, integration.preview
@@ -945,6 +950,7 @@ fn reviewer_action(action: &str) -> bool {
             | "direction.unlock"
             | "reconciliation.propose"
             | "reconciliation.accept"
+            | "implementation.review"
             | "host.launchPi"
             | "host.stopPi"
     )

@@ -53,6 +53,7 @@ const publicRounds = computed(() => grid.value.rounds)
 const stateColumns = computed(() => canvasWidth.value && canvasWidth.value <= 540 ? 2 : 3)
 const progress: Record<Revision['status'], string> = {
   draft: 'Preparing source', building: 'Building preview', pending: 'Awaiting visual review',
+  rejected: 'Needs repair',
   interrupted: 'Build interrupted', failed: 'Build failed', ready: 'Preview unavailable', superseded: 'Superseded',
 }
 const presetSizes = [

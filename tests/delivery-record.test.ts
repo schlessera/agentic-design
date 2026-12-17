@@ -1,3 +1,4 @@
+import { adopt } from './implementation-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -50,7 +51,7 @@ function project(t: TestContext, simulated=false, realApp=true) {
 
 test('AC18, AC53–54 · reviewed decisions and evidence travel without the private design session', async t=>{
   const {call,checkout,state,ready,git,write,commit,verify,base} = project(t)
-  const task = await call('task.bind',{checkout,trusted:true,delegate:true,story:'picker',brief:'private concept'})
+  const task = await call('task.bind',{checkout,trusted:true,delegate:true,autoDesign:true,story:'picker',brief:'private concept'})
   const taskId = task.id
   await ready(taskId)
   const draft = await call('round.reserve',{taskId,eventId:task.events[0].id})
@@ -60,8 +61,19 @@ test('AC18, AC53–54 · reviewed decisions and evidence travel without the priv
   const preview = await call('preview.build',ref)
   await call('review.record',{...ref,observationId:preview.observationId,note:'private review'})
   await call('direction.lock',ref)
-  const {patchId,patchPath} = await call('patch.prepare',ref)
-  const selection = {...ref,patchId}
+  const initial = {repository:'example/picker',base,head:base,reviewer:'Reviewer'}
+  const request = () => call('implementation.request',{...ref,requestId:'review-gated'})
+  await assert.rejects(request(),/screen/i)
+  await call('review.record',{...ref,view:'screen',observationId:preview.screenObservationId,note:'private app'})
+  await call('state.inventory',{taskId,cases:[{id:'compact',title:'Narrow screen',view:'screen',width:320,height:480}]})
+  await assert.rejects(request(),/Narrow screen/)
+  const stateRef = {...ref,caseId:'compact'}
+  const {observationId} = await call('state.capture',stateRef)
+  await call('state.review',{...stateRef,observationId,note:'private compact'})
+  const {checkIds,patchPath,...checkedRef} = await adopt(call,ref,[{id:'picker',purpose:'Picker regression',
+    argv:['node','kit/picker.test.cjs'],evidence:'assertion',review:'The test asserts the picker label'}])
+  const selection=checkedRef
+  const record = (ci:object) => call('delivery.record',{...selection,ci})
   const decision = {
     title:'Name the model selector',rationale:'Make the choice clear when the menu is closed.',
     patterns:['Reuse the compact picker'],constraints:['Preserve keyboard focus'],
@@ -71,24 +83,26 @@ test('AC18, AC53–54 · reviewed decisions and evidence travel without the priv
   assert.deepEqual(Object.keys(text.decision),['text'])
   assert.match(text.decision.text,/compact picker/)
   for (const invalid of [{path:'../private.md'},{links:['undelivered.ts']},{path:'kit/picker.js'}]) {
-    await assert.rejects(call('delivery.record',{...ref,decision:{...decision,...invalid}}),/path|reviewed source/i)
+    await assert.rejects(call('delivery.record',{...selection,decision:{...decision,...invalid}}),/path|reviewed source/i)
   }
-  const initial = {repository:'example/picker',base,head:base,reviewer:'Reviewer'}
-  const record = (ci:object) => call('delivery.record',{...selection,ci})
-  await assert.rejects(record(initial),/screen/i)
-  await call('review.record',{...ref,view:'screen',observationId:preview.screenObservationId,note:'private app'})
-  await call('state.inventory',{taskId,cases:[{id:'compact',title:'Narrow screen',view:'screen',width:320,height:480}]})
-  await assert.rejects(record(initial),/Narrow screen/)
-  const stateRef = {...ref,caseId:'compact'}
-  const {observationId} = await call('state.capture',stateRef)
-  await call('state.review',{...stateRef,observationId,note:'private compact'})
+
   await assert.rejects(record(initial),/project checks/)
   await call('patch.verify',{...selection,commands:[['node','-e','process.exit(1)']]})
   await assert.rejects(record(initial),/project checks/)
-  const verified = await call('patch.verify',{...selection,commands:[['node','kit/picker.test.cjs']]})
+  const verified = await call('patch.verify',{...selection,checkIds})
   assert.equal(verified.status,'verified')
+  const inspection = {...ref,observationId:preview.observationId,choice:'Picker',reason:'Label fit',uncertainty:'Other languages'}
+  await call('policy.inspect',{...inspection,passed:false})
+  const blocked = await call('patch.inspect',selection)
+  assert.equal(blocked.canApply,false)
+  assert.match(blocked.gaps.join(' '),/Inspection is outstanding/)
+  await call('policy.inspect',inspection)
+  assert.equal((await call('patch.inspect',selection)).canApply,true)
   git('apply',patchPath)
   const ci = {...initial,head:commit('reviewed UI'),cases:{picker:'compact'}}
+  await call('policy.inspect',{...inspection,passed:false})
+  await assert.rejects(record(ci),/Inspection is outstanding/)
+  await call('policy.inspect',inspection)
   const index = readFileSync(join(checkout,'.git/index'))
   const status = git('status','--porcelain')
   await assert.rejects(record({...ci,cases:{picker:'absent'}}),/Unknown reviewed case/)

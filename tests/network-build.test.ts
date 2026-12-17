@@ -1,3 +1,4 @@
+import { adopt, labelCheck } from './implementation-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -182,8 +183,9 @@ test('server Docker builds local changes and drafts for Studio, and only the lap
     const capture=await call('state.capture',state)
     await call('state.review',{...state,observationId:capture.observationId,note:'Checked'})
   }
-  const plan=await studio.preparePatch(id,slot.id)
-  const checked=await studio.verifyPatch(id,slot.id,plan.patchId)
+  const plan=await adopt(call,revision,[labelCheck('index.html','Short')])
+  assert.equal((await studio.verifyPatch(id,slot.id,plan.patchId)).canApply,false)
+  const checked=await call('patch.verify',plan)
   assert.equal(checked.canApply,true)
   const render=await latestLog(laptop.env,'preview.render','--revision',slot.id)
   const remote=await latestLog(host.env,'network.request','--request',render.requestId,'--op','network.build')

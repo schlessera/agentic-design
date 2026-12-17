@@ -86,7 +86,12 @@ pub fn can_deliver(store: &Store, task: &Task) -> Result<()> {
                     || task.options["delivery"].is_null()
                         && task.reconciliation["assignedBy"] == "reviewer")
                 && other.options["delivery"] != "review-only"
-                && other.reconciliation["supersededBy"] == task.reconciliation["patchId"],
+                && other.reconciliation["supersededBy"]
+                    == task
+                        .reconciliation
+                        .get("reconciliationId")
+                        .unwrap_or(&task.reconciliation["patchId"])
+                        .clone(),
             "Recheck the combined patch owner and contributor restrictions."
         );
     }
@@ -143,7 +148,7 @@ fn feature(store: &Store, task: &Task, private: bool) -> Result<Value> {
         let revisions = t
             .revisions
             .iter()
-            .filter(|r| r.visible() && r.label != "Current")
+            .filter(|r| r.role != "implementation" && r.visible() && r.label != "Current")
             .map(|r| reference(store, &t, r, private))
             .collect::<Vec<_>>();
         let mut row = json!({"taskId":t.id,"name":t.name,"host":t.host,"lockedId":t.locked_id,
@@ -606,20 +611,21 @@ fn accept(
         "Inspect the combined design: {}",
         board.gaps().join(", ")
     );
-    let patch_id = delivery::combined_patch(store, &board)?;
-    choice["patchId"] = json!(patch_id);
+    // Ownership is settled now. Only the owner may attach a verified implementation later.
+    let reconciliation_id = id();
+    choice["reconciliationId"] = json!(reconciliation_id);
     choice["cases"] = json!(board.cases);
     for t in [&mut *a, &mut *b] {
         t.lock_history.push(
             json!({"by":choice["by"],"reason":reason,"revisionId":key,"taskId":board.id,
-            "replaces":t.locked_id,"patchId":patch_id,"cases":t.cases,"constraints":t.part_locks}),
+            "replaces":t.locked_id,"reconciliationId":reconciliation_id,"cases":t.cases,"constraints":t.part_locks}),
         );
         t.reconciliation = choice.clone();
     }
     a.locked_id = Some(key.into());
     a.cases = board.cases;
     b.locked_id = None;
-    b.reconciliation["supersededBy"] = json!(patch_id);
+    b.reconciliation["supersededBy"] = json!(reconciliation_id);
     Ok(choice)
 }
 

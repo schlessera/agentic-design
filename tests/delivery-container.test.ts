@@ -1,3 +1,4 @@
+import { adopt } from './implementation-fixture.ts'
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -29,11 +30,11 @@ test('AC56 · container replay and destination tests share only the verification
     const shot=await call('state.capture',{...ref,caseId})
     await call('state.review',{...ref,caseId,observationId:shot.observationId,note:'Static app fixture'})
   }
-  const {patchId}=await call('patch.prepare',ref)
   const commands=[
     ['node','-e',`
       const fs=require('node:fs'),assert=require('node:assert/strict')
       assert.equal(process.cwd(),'/tmp/src')
+      assert.deepEqual(JSON.parse(process.env.DESIGN_CHANGED_FILES),['index.html'])
       assert.equal(fs.existsSync('.git'),false)
       assert.equal(fs.existsSync('/tmp/site'),false)
       assert.equal(fs.readFileSync('index.html','utf8'),'<button>Choose a model</button>')
@@ -42,7 +43,10 @@ test('AC56 · container replay and destination tests share only the verification
     `],
     ['node','-e',`require('node:assert/strict').equal(require('node:fs').readFileSync('generated-check','utf8'),'isolated')`]
   ]
-  const verified=await call('patch.verify',{...ref,patchId,commands})
+  const {patchId,candidateId,checkIds}=await adopt(call,ref,commands.map((argv,i)=>({
+    id:'container-'+i,purpose:'Test isolated container '+i,argv,evidence:'assertion',review:'Inspect source and isolation'
+  })))
+  const verified=await call('patch.verify',{...ref,patchId,candidateId,checkIds})
   assert.equal(verified.canApply,true,JSON.stringify(verified.checks))
   assert.deepEqual(verified.checks.slice(1).map((c:{execution:string})=>c.execution),['container','container'])
   const url = new URL(task.url)
@@ -50,7 +54,7 @@ test('AC56 · container replay and destination tests share only the verification
     headers:{'content-type':'application/json'},body:JSON.stringify({code:url.hash.split('=')[1]})})
   const sdk=new DesignClient(url.origin,(await response.json()).token)
   assert.equal((await sdk.call<Patch>('patch.apply',{...ref,patchId,confirm:true})).status,'applied')
-  const checked=await call('patch.verify',{...ref,patchId,commands})
+  const checked=await call('patch.verify',{...ref,patchId,candidateId,checkIds})
   assert.equal(checked.destinationVerified,true,JSON.stringify(checked.checks))
   assert.equal(checked.status,'applied')
   assert.equal(existsSync(join(checkout,'generated-check')),false)
@@ -67,6 +71,6 @@ test('AC56 · container replay and destination tests share only the verification
   assert.equal(blocked.status,'applied')
   assert.equal(blocked.canUndo,true)
   assert.equal(blocked.destinationVerified,false)
-  assert.match(blocked.checks[1].detail,/Docker/)
+  assert.match(blocked.checks.at(-1).detail,/Docker/)
   assert.equal(existsSync(sentinel),false)
 })

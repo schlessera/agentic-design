@@ -29,6 +29,12 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_scope: Option<crate::scope::Scope>,
     pub automation: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub implementation: Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub implementation_history: Vec<Value>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub prepared_patch: Value,
     pub locked_id: Option<String>,
     pub lock_history: Vec<Value>,
     pub part_locks: Vec<Value>,
@@ -112,6 +118,8 @@ pub struct Handoff {
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Revision {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub role: String,
     pub title: Option<String>,
     pub intent: Option<String>,
     pub case_id: Option<String>,
@@ -552,7 +560,10 @@ impl Task {
         let mut comparison = self.view_settings.clone();
         if let Some(r) = revision {
             let rev = self.revision(r)?;
-            ensure!(rev.visible(), "Select a reviewed revision");
+            ensure!(
+                rev.role != "implementation" && rev.visible(),
+                "Select a reviewed design revision"
+            );
             if let Some(obs) = observation {
                 let observed = rev
                     .observations

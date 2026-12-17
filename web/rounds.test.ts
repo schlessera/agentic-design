@@ -7,6 +7,7 @@ import { chromium } from 'playwright'
 import { enableCapture } from '../scripts/browser.ts'
 import type { DesignEvent, Task } from '../sdk/client.ts'
 import { pilot } from '../tests/fixture.ts'
+import { labelCheck } from '../tests/implementation-fixture.ts'
 
 type Slot = { id: string; label: string; dir: string }
 
@@ -22,7 +23,7 @@ async function open(t: TestContext, baseline = true, standalone = false, steps =
     const choices=['Medium','High']
     if (heading === '1b') choices.reverse()
     mkdirSync(site)
-    const page = '<style>body{font:18px system-ui;margin:0;padding:36px 22px;background:#fafaff}' +
+    const page = '<meta charset="utf-8"><style>body{font:18px system-ui;margin:0;padding:36px 22px;background:#fafaff}' +
       'label,button{display:block;padding:15px;margin-bottom:12px;border:1px solid #ccd;background:white;border-radius:12px}' +
       'label:has(:checked){background:#e5e9ff;color:#274b9d}html[data-theme=dark] body{background:#343a5a;color:#a6b0ce}</style>' +
       '<div id="storybook-root"><h2>Choose effort · '+ heading +'</h2>' +
@@ -152,11 +153,53 @@ test('AC01–AC14 · compare five live designs, combine parts, refine a case and
   await button('Record review').click()
   await page.getByText('All 1 reviewed').waitFor()
 
+  // Neither tab starts work. The user approves a separate implementation
+  // and a local agent takes it through visual review and check registration.
+  const mutations:string[] = []
+  page.on('request',req => {
+    if (/\/api\/(patch\.prepare|implementation\.request)$/.test(req.url())) mutations.push(req.url())
+  })
   await button('Review').click()
+  await button('Go to Implement').click()
+  await page.getByLabel('Scope',{exact:true}).selectOption('feature')
+  await page.getByLabel('Allowed files or directories').fill('picker.txt')
+  assert.deepEqual(mutations,[])
+  const begin = page.waitForResponse(r => r.url().endsWith('/api/implementation.request'))
+  await button('Start implementation').click()
+  const receipt = await begin
+  assert.ok(receipt.ok(),await receipt.text())
+  const {requestId,revisionId} = await receipt.json()
+  assert.equal(revisionId,after.lockedId)
+  await page.getByText('Queued',{exact:true}).waitFor()
+  const taskId = after.id
+  const draft = await p.call('implementation.reserve',{taskId,requestId})
+  const file = join(draft.dir,'picker.txt')
+  assert.equal(readFileSync(file,'utf8'),'current')
+  writeFileSync(file,'shortened')
+  const candidate = {taskId,revisionId:draft.id}
+  const built = await p.call('preview.build',{...candidate,editorId:draft.editorId,
+    rationale:'Use the existing picker.txt label in both views.'})
+  await p.call('review.record',{...candidate,...built.reviewInput,screenPassed:true,note:'Both choices are visible.'})
+  const state = {...candidate,caseId:'pilot/default'}
+  const capture = await p.call('state.capture',state)
+  await p.call('state.review',{...state,observationId:capture.observationId,note:'Shortened confirmation matches.'})
+  const delivery = {taskId,revisionId,candidateId:draft.id}
+  const {planId} = await p.call('verification.plan',{...delivery,checks:[labelCheck('picker.txt','shortened')]})
+  await p.call('patch.prepare',{...delivery,planId})
+  await page.getByRole('img',{name:'Approved design · Default state'}).waitFor()
+  await page.getByRole('img',{name:'Implementation · Default state'}).waitFor()
+  await button('Review patch').click()
+  await button('Implementation changes').waitFor()
+  assert.equal(mutations.length,1)
   await page.locator('.addition').filter({ hasText:'shortened' }).waitFor()
   await button('Full feature').click()
   await page.locator('.addition').filter({ hasText:'shortened' }).waitFor()
+  const verify = page.waitForResponse(r => r.url().endsWith('/api/patch.verify'))
   await button('Verify patch').click()
+  const response = await verify
+  assert.ok(response.ok(),await response.text())
+  assert.partialDeepStrictEqual(response.request().postDataJSON(),{...delivery,checkIds:['behavior'],background:true})
+  await page.getByText(/behavior · Display the approved label in picker.txt · passed/).waitFor()
   await button('Apply patch…').click()
   const read = () => readFileSync(join(p.checkout,'picker.txt'),'utf8')
   assert.equal(read(),'current')
@@ -381,7 +424,9 @@ test('AC29, AC31 · borrow a task-local label, then request a single owner for b
   assert.equal(accepted.lockedId,combined.id)
   assert.equal((await p.call('task.get',{taskId:other.id})).lockedId,null)
   assert.equal(await dialog.locator('iframe').count(),3)
-  await dialog.getByText(accepted.reconciliation!.patchId!).waitFor()
+  assert.ok(accepted.reconciliation?.reconciliationId)
+  assert.equal(accepted.reconciliation.patchId,undefined)
+  await dialog.getByText(accepted.reconciliation.reconciliationId).waitFor()
   await button('Browse other designs').click()
   await dialog.frameLocator('iframe').getByText(/Expansive/).waitFor()
   await button('View combination').click()

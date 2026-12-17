@@ -25,7 +25,8 @@ test('worker pins calls to the selected task and requires separate reviewer and 
   for (const op of ['task.list','service.status','task.bind','project.discover','host.next','host.launchPi',
     'project.adapt','project.counterpart','task.resume','feature.inspect','reconciliation.accept','host.attach',
     'reference.library','reference.save','reference.import','integration.apply','session.export','patch.authorizeApply',
-    'workspace.url','studio.url','reviewer.confirm','preview.build','round.reserve']) {
+    'workspace.url','studio.url','reviewer.confirm','preview.build','round.reserve',
+    'implementation.reserve','implementation.repair','verification.plan']) {
     await assert.rejects(origin.execute(share,studio(op)))
     await assert.rejects(origin.execute(share,agent(op)))
   }
@@ -39,6 +40,8 @@ test('worker pins calls to the selected task and requires separate reviewer and 
     studio('reference.add',{path:'source.png'}),studio('reference.add',{data:'image',url:'https://example.com',authorized:true}),
     studio('reference.add',{data:'image',publicResearch:true}),studio('artifact.export',{format:'source'}),
     studio('patch.verify',{...patch,commands:[['npm','test']]}),agent('decision.set',{decision:'agent'}),
+    studio('implementation.request',{revisionId:'r',requestId:'q',scope:{kind:'feature',paths:['picker.ts'],command:'run'}}),
+    studio('implementation.resume',{requestId:'q',claimId:'private'}),agent('implementation.request',{revisionId:'r',requestId:'q'}),
   ]) await assert.rejects(origin.execute(share,work))
   const allowed = {...share,allowApply:true}
   for (const op of ['patch.apply','patch.undo']) {
@@ -50,10 +53,15 @@ test('worker pins calls to the selected task and requires separate reviewer and 
   await origin.execute(allowed,studio('patch.apply',{...patch,confirm:true}))
   await origin.execute(share,studio('reference.add',{data:'image'}))
   await origin.execute(share,agent('feedback.submit',feedback))
+  const request = {revisionId:'r',requestId:'q',scope:{kind:'story',paths:['picker.stories.ts']}}
+  await origin.execute(share,studio('implementation.request',request))
+  await origin.execute(share,studio('patch.verify',{...patch,candidateId:'c',checkIds:['picker']}))
   assert.deepEqual(calls,[
     {op:'patch.apply',input:{taskId:share.taskId,...patch,confirm:true},privateCall:false},
     {op:'reference.add',input:{taskId:share.taskId,data:'image'},privateCall:false},
     {op:'feedback.submit',input:{taskId:share.taskId,...feedback},privateCall:true},
+    {op:'implementation.request',input:{taskId:share.taskId,...request},privateCall:false},
+    {op:'patch.verify',input:{taskId:share.taskId,...patch,candidateId:'c',checkIds:['picker']},privateCall:false},
   ])
 })
 
@@ -63,6 +71,8 @@ test('only visible views of this task create preview routes, even after a restar
   const hidden = 'http://' + other + '.localhost:4010/'
   const task = {
     id:share.taskId,marker:'private',listenerKey:'private',piActivity:{transcript:'private'},integration:{original:{url:hidden}},
+    implementation:{candidateId:'c',designSource:'private',baselineSource:'private',grant:'private',
+      checks:[{id:'test',argv:['private'],log:'private',cwd:'private'}]},
     events:[{references:[{revisionId:'r',url:hidden,imagePath:'private'},{taskId:unshared,revisionId:'other'}]}],
     revisions:[
       {status:'ready',id:'r',url,screenUrl:url+'screen',observations:[{attempt}]},
@@ -87,6 +97,7 @@ test('only visible views of this task create preview routes, even after a restar
   const origin = new Origin(core)
   const view = await origin.execute(share,studio('task.get'))
   assert.equal(view.piActivity,undefined)
+  assert.deepEqual(view.implementation,{candidateId:'c',checks:[{id:'test'}]})
   const host = new URL(view.revisions[0].url).hostname
   const key = host.split('.')[0]
   assert.match(host,/^[a-f0-9]{32}\.worker\.invalid$/)
