@@ -1,3 +1,4 @@
+mod build_pool;
 mod ci;
 mod container;
 mod delivery;
@@ -16,6 +17,7 @@ mod reconcile;
 mod references;
 mod refresh;
 mod remote_build;
+mod render_pool;
 mod scope;
 mod server;
 mod source;

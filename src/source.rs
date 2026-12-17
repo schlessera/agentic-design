@@ -6,8 +6,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs, io,
-    os::unix::fs::{PermissionsExt, symlink},
+    fs,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -98,7 +99,31 @@ pub fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", sha.finalize()))
 }
 
-fn check_path(path: &Path) -> Result<()> {
+pub(crate) fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
+    let mut fa = fs::File::open(a)?;
+    let mut fb = fs::File::open(b)?;
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let na = fa.read(&mut ba)?;
+        if na == 0 {
+            return Ok(fb.read(&mut bb[..1])? == 0);
+        }
+        let mut read_b = 0;
+        while read_b < na {
+            let nb = fb.read(&mut bb[read_b..na])?;
+            if nb == 0 {
+                return Ok(false);
+            }
+            read_b += nb;
+        }
+        if ba[..na] != bb[..na] {
+            return Ok(false);
+        }
+    }
+}
+
+pub(crate) fn check_path(path: &Path) -> Result<()> {
     for component in path.components() {
         let std::path::Component::Normal(name) = component else {
             bail!("Unsafe path {}", path.display())
@@ -139,7 +164,7 @@ fn copy_entry(root: &Path, path: &Path, to: Option<&Path>, fingerprint: bool) ->
         return Ok(format!("link:{}", link.display()));
     }
     ensure!(
-        meta.is_file() && source.canonicalize()? == source,
+        meta.is_file() && (!fingerprint || source.canonicalize()? == source),
         "Expected a regular file: {}",
         source.display()
     );
@@ -224,7 +249,7 @@ pub fn verify(root: &Path, snapshot: &Manifest) -> Result<()> {
 
 // Writable copies must always own their inodes. Prefer copy-on-write where
 // supported and fall back to a normal copy on ext4 and across filesystems.
-fn independent_copy(from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn independent_copy(from: &Path, to: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
     if fs::metadata(from)?.len() >= 65536 {
         use std::os::fd::AsRawFd;
@@ -344,13 +369,13 @@ pub fn seal(
             if meta.is_file()
                 && (retained
                     || parent == draft
-                    || (original.symlink_metadata().is_ok_and(|m| {
+                    || original.symlink_metadata().is_ok_and(|m| {
                         m.is_file()
-                            && m.len() == meta.len()
-                            && m.permissions() == meta.permissions()
-                    }) && original.canonicalize()? == original
-                        && source.canonicalize()? == source
-                        && digest(&source)? == digest(&original)?))
+                            && ((m.dev() == meta.dev() && m.ino() == meta.ino())
+                                || (m.len() == meta.len()
+                                    && m.permissions() == meta.permissions()
+                                    && same_bytes(&source, &original).unwrap_or(false)))
+                    }))
                 && fs::hard_link(&original, &target).is_ok()
             {
                 continue;
@@ -434,15 +459,128 @@ pub fn release_editor(draft: &Path, snapshot: &Path, scope: Option<&crate::scope
     }
 }
 
+fn collect_tree_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let dir = root.join(rel);
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = rel.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            collect_tree_files(root, &path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for dir in [base.join(rel), candidate.join(rel)] {
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(&dir)? {
+                names.insert(entry?.file_name());
+            }
+        }
+    }
+    for name in names {
+        let path = rel.join(name);
+        let a_path = base.join(&path);
+        let b_path = candidate.join(&path);
+        let a = fs::symlink_metadata(&a_path).ok();
+        let b = fs::symlink_metadata(&b_path).ok();
+        match (a, b) {
+            (Some(ma), Some(mb)) => {
+                if ma.is_dir() && mb.is_dir() {
+                    diff_paths(base, candidate, &path, out)?;
+                } else if ma.is_dir() {
+                    collect_tree_files(base, &path, out)?;
+                    out.push(path);
+                } else if mb.is_dir() {
+                    out.push(path.clone());
+                    collect_tree_files(candidate, &path, out)?;
+                } else if ma.is_symlink() && mb.is_symlink() {
+                    if fs::read_link(&a_path)? != fs::read_link(&b_path)? {
+                        out.push(path);
+                    }
+                } else if ma.is_file() && mb.is_file() {
+                    if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                        continue;
+                    }
+                    if ma.len() != mb.len()
+                        || (ma.permissions().mode() & 0o100) != (mb.permissions().mode() & 0o100)
+                        || !same_bytes(&a_path, &b_path)?
+                    {
+                        out.push(path);
+                    }
+                } else {
+                    out.push(path);
+                }
+            }
+            (Some(ma), None) => {
+                if ma.is_dir() {
+                    collect_tree_files(base, &path, out)?;
+                } else {
+                    out.push(path);
+                }
+            }
+            (None, Some(mb)) => {
+                if mb.is_dir() {
+                    collect_tree_files(candidate, &path, out)?;
+                } else {
+                    out.push(path);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+fn stage_diff_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<()> {
+    let src = src_root.join(rel);
+    let Ok(meta) = fs::symlink_metadata(&src) else {
+        return Ok(());
+    };
+    if meta.is_dir() {
+        return Ok(());
+    }
+    let dst = dst_root.join(rel);
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if meta.is_symlink() {
+        symlink(fs::read_link(&src)?, &dst)?;
+    } else if meta.is_file() && fs::hard_link(&src, &dst).is_err() {
+        independent_copy(&src, &dst)?;
+    }
+    Ok(())
+}
+
 /// Compute a checkout-relative binary patch without touching any user Git
 /// object store or staging area. Both trees are synthetic and short lived.
 pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
+    let mut changed = Vec::new();
+    diff_paths(base, candidate, Path::new(""), &mut changed)?;
+    ensure!(
+        !changed.is_empty(),
+        "Edit the source in the reserved directory before building a variation"
+    );
     let scratch = tempfile::tempdir()?;
-    git(scratch.path(), &["init", "--quiet", "--bare"])?;
+    let git_dir = scratch.path().join("git");
+    let tree_a = scratch.path().join("a");
+    let tree_b = scratch.path().join("b");
+    fs::create_dir(&git_dir)?;
+    fs::create_dir(&tree_a)?;
+    fs::create_dir(&tree_b)?;
+    for rel in &changed {
+        stage_diff_entry(base, &tree_a, rel)?;
+        stage_diff_entry(candidate, &tree_b, rel)?;
+    }
+    git(&git_dir, &["init", "--quiet", "--bare"])?;
     let run = |tree: &Path, args: &[&str]| -> Result<Vec<u8>> {
         let out = Command::new("git")
             .current_dir(tree)
-            .env("GIT_DIR", scratch.path())
+            .env("GIT_DIR", &git_dir)
             .env("GIT_WORK_TREE", tree)
             .env_remove("GIT_INDEX_FILE")
             .args(args)
@@ -454,13 +592,13 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
         );
         Ok(out.stdout)
     };
-    run(base, &["add", "--force", "--all", "--", "."])?;
-    let tree = String::from_utf8(run(base, &["write-tree"])?)?;
+    run(&tree_a, &["add", "--force", "--all", "--", "."])?;
+    let tree = String::from_utf8(run(&tree_a, &["write-tree"])?)?;
     // Reset the private index so matching file timestamps cannot hide an edit.
-    run(candidate, &["read-tree", "--empty"])?;
-    run(candidate, &["add", "--force", "--all", "--", "."])?;
+    run(&tree_b, &["read-tree", "--empty"])?;
+    run(&tree_b, &["add", "--force", "--all", "--", "."])?;
     let patch = run(
-        candidate,
+        &tree_b,
         &[
             "diff",
             "--cached",

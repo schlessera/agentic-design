@@ -36,6 +36,12 @@ impl JobOutput {
         self.0.try_clone()
     }
 
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        let mut file = &self.0;
+        let _ = file.write_all(bytes);
+        self.trim();
+    }
+
     pub fn trim(&self) {
         if let Ok(meta) = self.0.metadata()
             && meta.is_file()

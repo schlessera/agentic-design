@@ -440,20 +440,78 @@ fn rebuild(
         r.intent = old.intent.clone();
         next.push(r);
     }
-    for r in next.iter_mut() {
-        let result = if r.refreshed {
-            let old = task.revision(r.previous_id.as_ref().unwrap())?;
-            replay(store, &staged, old, r, &manifest)
-                .and_then(|_| jobs.build_refresh(store, &staged, r, target.as_ref()))
-        } else if task.baseline {
-            jobs.build_refresh(store, &staged, r, target.as_ref())
-        } else {
-            Ok(())
-        };
-        if let Err(e) = result {
-            Jobs::record_failure(r, task.execution == "container", &e);
-            if target.is_some() && r.status == "interrupted" {
-                return Err(e.context(InterruptedRefresh));
+    if target.is_none() && next.len() > 1 {
+        let queue = Mutex::new(
+            std::mem::take(next)
+                .into_iter()
+                .enumerate()
+                .collect::<std::collections::VecDeque<_>>(),
+        );
+        let results: Mutex<Vec<(usize, Revision)>> = Mutex::new(Vec::new());
+        let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let request_id = crate::logs::request_id();
+        let workers = queue.lock().unwrap().len().min(4);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let queue = &queue;
+                let results = &results;
+                let fatal = &fatal;
+                let staged = &staged;
+                let manifest = &manifest;
+                let request_id = request_id.clone();
+                s.spawn(move || {
+                    crate::logs::scoped(request_id, || {
+                        loop {
+                            let item = queue.lock().unwrap().pop_front();
+                            let Some((idx, mut r)) = item else { break };
+                            let result = if r.refreshed {
+                                match task.revision(r.previous_id.as_ref().unwrap()) {
+                                    Ok(old) => replay(store, staged, old, &r, manifest)
+                                        .and_then(|_| jobs.build_refresh(store, staged, &mut r, None)),
+                                    Err(e) => {
+                                        let mut slot = fatal.lock().unwrap();
+                                        if slot.is_none() {
+                                            *slot = Some(e);
+                                        }
+                                        return;
+                                    }
+                                }
+                            } else if task.baseline {
+                                jobs.build_refresh(store, staged, &mut r, None)
+                            } else {
+                                Ok(())
+                            };
+                            if let Err(e) = result {
+                                Jobs::record_failure(&mut r, task.execution == "container", &e);
+                            }
+                            results.lock().unwrap().push((idx, r));
+                        }
+                    });
+                });
+            }
+        });
+        if let Some(err) = fatal.into_inner().unwrap() {
+            return Err(err);
+        }
+        let mut built = results.into_inner().unwrap();
+        built.sort_by_key(|(idx, _)| *idx);
+        *next = built.into_iter().map(|(_, r)| r).collect();
+    } else {
+        for r in next.iter_mut() {
+            let result = if r.refreshed {
+                let old = task.revision(r.previous_id.as_ref().unwrap())?;
+                replay(store, &staged, old, r, &manifest)
+                    .and_then(|_| jobs.build_refresh(store, &staged, r, target.as_ref()))
+            } else if task.baseline {
+                jobs.build_refresh(store, &staged, r, target.as_ref())
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result {
+                Jobs::record_failure(r, task.execution == "container", &e);
+                if target.is_some() && r.status == "interrupted" {
+                    return Err(e.context(InterruptedRefresh));
+                }
             }
         }
     }

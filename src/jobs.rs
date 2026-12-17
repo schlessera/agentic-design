@@ -1,4 +1,4 @@
-use crate::logs::process::{JobOutput, LoggedCommand, ProcessLog};
+use crate::logs::process::{JobOutput, ProcessLog};
 use crate::{
     model::{Revision, Task, arg, id},
     source,
@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fmt, fs,
-    io::{Seek, Write},
     os::unix::{
         fs::FileExt,
         process::{CommandExt, ExitStatusExt},
@@ -24,13 +23,13 @@ use std::{
 pub struct Jobs {
     running: Mutex<HashMap<String, (u32, bool)>>,
     batch: Mutex<()>,
+    renders: crate::render_pool::RenderPool,
+    builds: crate::build_pool::BuildPool,
 }
 
 enum Step<'a> {
     Adapter(&'a str),
     Server(&'a crate::offload::Target, &'a Value),
-    Capture,
-    Cases,
 }
 
 #[derive(Debug)]
@@ -49,16 +48,10 @@ fn stop(group: u32) {
     }
 }
 
-// A catalog can exceed the OS limit for a single command-line argument.
-fn render_input(folder: &Path, bytes: &[u8]) -> Result<fs::File> {
-    let mut settings = tempfile::tempfile_in(folder)?;
-    settings.write_all(bytes)?;
-    settings.rewind()?;
-    Ok(settings)
-}
-
 impl Jobs {
     pub fn shutdown(&self) {
+        self.renders.shutdown();
+        self.builds.shutdown();
         for (attempt, &(pid, docker)) in self.running.lock().unwrap().iter() {
             stop(pid);
             if docker {
@@ -86,12 +79,37 @@ impl Jobs {
     }
 
     pub(crate) fn stop_attempt(&self, attempt: &str) {
+        self.renders.cancel(attempt);
+        self.builds.cancel(attempt);
         if let Some(&(pid, docker)) = self.running.lock().unwrap().get(attempt) {
             stop(pid);
             if docker {
                 crate::container::stop(attempt)
             }
         }
+    }
+
+    fn verify_active(&self, store: &Store, t: &Task, r: &Revision, cases: bool) -> Result<()> {
+        let current = store.get(&t.id)?;
+        // A refresh stages an entire comparison before publishing any tiles.
+        // Its proposed baseline ID owns all of those otherwise private builds.
+        let staged = current.refresh["buildingId"] == t.revisions[0].id;
+        ensure!(
+            (!cases && staged)
+                || current.revision(&r.id).is_ok_and(|rev| {
+                    rev.attempt == r.attempt
+                        && !rev.superseded
+                        && if cases {
+                            rev.status == "ready"
+                                && (current.locked_id.as_ref() == Some(&r.id)
+                                    || crate::implementation::current(&current, &r.id))
+                        } else {
+                            rev.status == "building"
+                        }
+                }),
+            "Build superseded"
+        );
+        Ok(())
     }
 
     fn run(
@@ -104,15 +122,10 @@ impl Jobs {
         args: &[&str],
     ) -> Result<(Vec<u8>, &'static str)> {
         let attempt = r.attempt.as_ref().unwrap();
-        let process_key = if matches!(step, Step::Cases) {
-            id()
-        } else {
-            attempt.clone()
-        };
+        let process_key = attempt.clone();
         let log = folder.join("worker.log");
         let result = folder.join("result");
         let (script, execution) = match step {
-            Step::Capture | Step::Cases => ("scripts/render.ts", "native"),
             Step::Adapter(script) => (
                 script,
                 crate::policy::execution_for_source(store, &t.id, &folder.join("src"))?,
@@ -124,7 +137,7 @@ impl Jobs {
         };
         let remote = matches!(step, Step::Server(..));
         let docker = !remote && execution == "container";
-        let mut stdin = Stdio::null();
+        let stdin = Stdio::null();
         let mut cmd = if let Step::Server(target, options) = step {
             target.command(store, t, r, folder, options)?
         } else if docker {
@@ -146,47 +159,22 @@ impl Jobs {
             }
             cmd.arg("--experimental-strip-types")
                 .arg(crate::worker(script));
-            if matches!(step, Step::Capture | Step::Cases) {
-                let (settings, paths) = args.split_last().context("Missing render settings")?;
-                stdin = render_input(folder, settings.as_bytes())?.into();
-                cmd.args(paths).arg("-");
-            } else {
-                // Copies omit .git. Stop Storybook and Vue's TS service from
-                // walking into an unrelated repo that contains DESIGN_HOME.
-                // A tsconfig inside the copy still takes precedence.
-                cmd.env("STORYBOOK_PROJECT_ROOT", folder.join("src"));
-                if crate::logs::enabled() {
-                    cmd.env("DESIGN_BUILD_TIMINGS", "1");
-                }
-                fs::write(
-                    folder.join("tsconfig.json"),
-                    br#"{"files":[],"include":[]}"#,
-                )?;
-                cmd.args(args);
+            // Copies omit .git. Stop Storybook and Vue's TS service from
+            // walking into an unrelated repo that contains DESIGN_HOME.
+            // A tsconfig inside the copy still takes precedence.
+            cmd.env("STORYBOOK_PROJECT_ROOT", folder.join("src"));
+            if crate::logs::enabled() {
+                cmd.env("DESIGN_BUILD_TIMINGS", "1");
             }
+            fs::write(
+                folder.join("tsconfig.json"),
+                br#"{"files":[],"include":[]}"#,
+            )?;
+            cmd.args(args);
             cmd
         };
         let mut running = self.running.lock().unwrap();
-        let current = store.get(&t.id)?;
-        // A refresh stages an entire comparison before publishing any tiles.
-        // Its proposed baseline ID owns all of those otherwise private builds.
-        let staged = current.refresh["buildingId"] == t.revisions[0].id;
-        let cases = matches!(step, Step::Cases);
-        ensure!(
-            (!cases && staged)
-                || current.revision(&r.id).is_ok_and(|rev| {
-                    rev.attempt == r.attempt
-                        && !rev.superseded
-                        && if cases {
-                            rev.status == "ready"
-                                && (current.locked_id.as_ref() == Some(&r.id)
-                                    || crate::implementation::current(&current, &r.id))
-                        } else {
-                            rev.status == "building"
-                        }
-                }),
-            "Build superseded"
-        );
+        self.verify_active(store, t, r, false)?;
         let output = JobOutput::open(&log)?;
         let result_file = fs::File::options()
             .read(true)
@@ -202,7 +190,6 @@ impl Jobs {
         let action = match step {
             Step::Adapter(_) => "preview",
             Step::Server(..) => "offload",
-            Step::Capture | Step::Cases => "capture",
         };
         let (mut child, trace) = ProcessLog::new(&cmd, action)
             .task(
@@ -215,6 +202,7 @@ impl Jobs {
         running.insert(process_key.clone(), (child.id(), docker));
         drop(running);
         let start = Instant::now();
+        let mut poll_ms = 2u64;
         let (status, reason) = loop {
             if let Some(status) = child.try_wait()? {
                 break (status, None);
@@ -224,7 +212,8 @@ impl Jobs {
                 stop(child.id());
                 break (child.wait()?, Some("timeout"));
             }
-            std::thread::sleep(Duration::from_millis(75));
+            std::thread::sleep(Duration::from_millis(poll_ms));
+            poll_ms = (poll_ms * 2).min(50);
         };
         self.running.lock().unwrap().remove(&process_key);
         drop(output);
@@ -246,13 +235,6 @@ impl Jobs {
                 crate::container::stop(attempt)
             }
             bail!(AdapterInterrupted(status));
-        }
-        if cases && !status.success() {
-            let message = fs::read_to_string(&log).unwrap_or_default();
-            bail!(
-                "Case capture failed. {}",
-                message.trim().chars().take(1024).collect::<String>()
-            );
         }
         if remote && !status.success() {
             let message = fs::read_to_string(&log).unwrap_or_default();
@@ -386,6 +368,8 @@ impl Jobs {
 
     pub fn record_failure(r: &mut Revision, container: bool, error: &anyhow::Error) {
         r.status = if error.is::<AdapterInterrupted>()
+            || error.is::<crate::render_pool::RenderCanceled>()
+            || error.is::<crate::build_pool::BuildCanceled>()
             || error.to_string().starts_with("Server preview")
             || (container
                 && (error
@@ -499,7 +483,6 @@ impl Jobs {
             }
             diff = Some(path);
         }
-        let work = folder.join("src");
         let scope = crate::scope::Scope::plan(t, &snapshot);
         if target.is_some() {
             for previous in [
@@ -515,7 +498,6 @@ impl Jobs {
                 );
             }
         }
-        source::project(&snapshot, &work, scope.as_ref())?;
         let mut options = Value::Object(t.options.as_object().cloned().unwrap_or_default());
         options.as_object_mut().unwrap().remove("writeScope");
         options.as_object_mut().unwrap().remove("workspaceFilters");
@@ -531,31 +513,57 @@ impl Jobs {
         let site = folder.join("site");
         let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
             .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
-        let step = if let Some(server) = target {
-            server.check(store, t, r, &snapshot).context(
-                "Server preview inputs changed. Refresh the checkout or retry the draft.",
-            )?;
-            Step::Server(server, &options)
+        // Warm up Chromium in parallel while the preview bundle builds.
+        self.renders.warmup();
+        let use_warm_pool = target.is_none()
+            && adapter == "adapters/explorers/build.ts"
+            && crate::policy::execution_for_source(store, &t.id, &snapshot)? == "native";
+        let (result, execution) = if use_warm_pool {
+            self.verify_active(store, t, r, false)?;
+            let req = crate::build_pool::BuildRequest {
+                home: &store.home,
+                checkout: &t.checkout,
+                task_id: &t.id,
+                revision_id: &r.id,
+                attempt,
+                snapshot: &snapshot,
+                scope: scope.as_ref(),
+                folder,
+                site: &site,
+                story: &t.story,
+                options: &options,
+            };
+            (self.builds.build(&req)?, "native")
         } else {
-            Step::Adapter(&adapter)
+            let work = folder.join("src");
+            source::project(&snapshot, &work, scope.as_ref())?;
+            let step = if let Some(server) = target {
+                server.check(store, t, r, &snapshot).context(
+                    "Server preview inputs changed. Refresh the checkout or retry the draft.",
+                )?;
+                Step::Server(server, &options)
+            } else {
+                Step::Adapter(&adapter)
+            };
+            let (output, execution) = self.run(
+                store,
+                t,
+                r,
+                folder,
+                step,
+                &[
+                    as_str(&work)?,
+                    as_str(&site)?,
+                    &t.story,
+                    &options.to_string(),
+                ],
+            )?;
+            let mut result: Value = serde_json::from_slice(output.trim_ascii())?;
+            if target.is_none() {
+                crate::logs::process::adapter_commands(&mut result, execution, Some((&t.id, &r.id)));
+            }
+            (result, execution)
         };
-        let (output, execution) = self.run(
-            store,
-            t,
-            r,
-            folder,
-            step,
-            &[
-                as_str(&work)?,
-                as_str(&site)?,
-                &t.story,
-                &options.to_string(),
-            ],
-        )?;
-        let mut result: Value = serde_json::from_slice(output.trim_ascii())?;
-        if target.is_none() {
-            crate::logs::process::adapter_commands(&mut result, execution, Some((&t.id, &r.id)));
-        }
         let path = route(arg(&result, "path")?)?;
         let screen = result["screenPath"]
             .as_str()
@@ -640,19 +648,34 @@ impl Jobs {
         }
         // Share browser startup, never cookies, storage or a document between views.
         let tmp = tempfile::tempdir_in(folder)?;
-        let (rendered, _) = self.run(
-            store,
-            t,
-            r,
-            folder,
-            Step::Capture,
-            &[
-                "--batch",
-                as_str(tmp.path())?,
-                &serde_json::to_string(&captures)?,
-            ],
-        )?;
-        let rows: Vec<Value> = serde_json::from_slice(&rendered)?;
+        self.verify_active(store, t, r, false)?;
+        // When both views target the exact same URL and render settings (e.g.
+        // standalone app previews), capture once and share the resulting PNG.
+        let same_view_capture = captures.len() == 2
+            && captures[0]["url"] == captures[1]["url"]
+            && {
+                let render_key = |s: &Value| {
+                    let mut m = s.as_object().cloned().unwrap_or_default();
+                    m.remove("view");
+                    m
+                };
+                render_key(&captures[0]["settings"]) == render_key(&captures[1]["settings"])
+            };
+        let batch_jobs = if same_view_capture {
+            json!([captures[0]])
+        } else {
+            json!(captures)
+        };
+        let mut rows = self
+            .renders
+            .batch(tmp.path(), &batch_jobs, Some(attempt), &t.id, &r.id)?;
+        if same_view_capture && rows.len() == 1 {
+            let mut second = rows[0].clone();
+            if let Some(obj) = second.as_object_mut() {
+                obj.remove("features");
+            }
+            rows.push(second);
+        }
         ensure!(rows.len() == contexts.len(), "Missing build capture");
         if let Some(server) = target {
             server
@@ -692,7 +715,8 @@ impl Jobs {
             if let Some(features) = row["features"].as_array() {
                 context["features"] = json!(features);
             }
-            let hash = store.put_image(t, &fs::read(tmp.path().join(format!("{index}.png")))?)?;
+            let png_index = if same_view_capture { 0 } else { index };
+            let hash = store.put_image(t, &fs::read(tmp.path().join(format!("{png_index}.png")))?)?;
             rev.observe("render", Some(hash))?;
             let obs = rev.observations.last_mut().unwrap();
             obs.context = context.as_object().cloned().unwrap_or_default();
@@ -733,19 +757,16 @@ impl Jobs {
         let _slot = self.batch.lock().unwrap();
         let temp = tempfile::tempdir_in(&store.home)?;
         let folder = temp.path();
-        let (output, _) = self.run(
-            store,
-            t,
-            rev,
-            folder,
-            Step::Cases,
-            &[
-                "--batch",
-                as_str(folder)?,
-                &serde_json::to_string(&requests)?,
-            ],
-        )?;
-        let rendered: Vec<Value> = serde_json::from_slice(&output)?;
+        self.verify_active(store, t, rev, true)?;
+        let rendered = self
+            .renders
+            .batch(folder, &json!(requests), None, &t.id, &rev.id)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Case capture failed. {}",
+                    e.to_string().trim().chars().take(1024).collect::<String>()
+                )
+            })?;
         ensure!(rendered.len() == requests.len(), "Missing batch capture");
 
         // Stage content-addressed PNGs before acquiring the writer lock.
@@ -896,26 +917,15 @@ impl Jobs {
                 json!(r.label == "Current" || t.view_settings["sync"] != false),
             );
         }
-        let settings = render_input(temp.path(), &serde_json::to_vec(&rendering)?)?;
-        let out = Command::new("node")
-            .arg("--experimental-strip-types")
-            .arg(crate::worker("scripts/render.ts"))
-            .arg(&url)
-            .arg(&file)
-            .arg("-")
-            .stdin(settings)
-            .logged_output("capture")?;
-        ensure!(
-            out.status.success(),
-            "Capture failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let url = self
+            .renders
+            .single(&url, &file, &Value::Object(rendering), &t.id, rid)
+            .map_err(|e| anyhow::anyhow!("Capture failed: {e}"))?;
         if foundations {
             let details: Value = serde_json::from_slice(&fs::read(file)?)?;
             return Ok(json!({"revisionId":rid,"url":url,"view":view,"foundations":details}));
         }
         let hash = store.put_image(t, &fs::read(&file)?)?;
-        let url = String::from_utf8(out.stdout)?;
         context.insert("view".into(), json!(view));
         store.claimed(&t.id,input["claimId"].as_str(),None,|task|{
             if let Some(case) = case {

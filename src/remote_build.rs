@@ -48,19 +48,23 @@ fn wait(
         ensure!(start.elapsed() < TIMEOUT, "Server preview timed out");
         Ok(())
     };
+    let mut poll_ms = 2u64;
     while !output.is_finished() {
         check()?;
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(50);
     }
     let bytes = output
         .join()
         .map_err(|_| anyhow::anyhow!("Cannot read preview output"))??;
+    poll_ms = 2;
     loop {
         check()?;
         if let Some(status) = child.try_wait()? {
             return Ok((status, bytes));
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(50);
     }
 }
 
