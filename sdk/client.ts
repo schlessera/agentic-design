@@ -36,6 +36,7 @@ export interface Observation extends ObservationContext {
 }
 export interface Revision {
   id: string
+  role?: 'design' | 'implementation'
   label: string
   title?: string
   intent?: string
@@ -55,7 +56,7 @@ export interface Revision {
   catalog?: Story[]
   screenUrl?: string
   host?: Task['host']
-  status: 'draft' | 'building' | 'pending' | 'ready' | 'interrupted' | 'failed' | 'superseded'
+  status: 'draft' | 'building' | 'pending' | 'ready' | 'interrupted' | 'failed' | 'rejected' | 'superseded'
   url?: string
   note?: string
   error?: string
@@ -68,7 +69,7 @@ export interface DesignEvent {
   view?: View
   comparison?: ComparisonSettings
   requestId: string
-  kind: 'brief' | 'feedback' | 'question' | 'refine' | 'redirect' | 'verify' | 'recheck' | 'reconcile'
+  kind: 'brief' | 'feedback' | 'question' | 'refine' | 'redirect' | 'verify' | 'recheck' | 'reconcile' | 'implement'
   reply?: {host: Task['host']; text: string}
   text: string
   revisionId?: string
@@ -139,7 +140,46 @@ export interface MaterialDetail {
     state: Record<string,string>
   }[]
 }
+export interface WriteScope {
+  kind: 'story' | 'component' | 'feature' | 'shared'
+  paths: string[]
+  packages?: string[]
+  roles?: ('source'|'story'|'test'|'style'|'asset'|'config')[]
+  allEdits?: boolean
+  exclude?: string[]
+  story?: string
+}
+export interface ImplementationRequest {
+  requestId: string
+  revisionId: string
+  scope?: WriteScope
+  scopeReason?: string
+  maxAttempts?: number
+  minutes?: number
+}
+export interface Implementation extends ImplementationRequest {
+  status: 'queued' | 'implementing' | 'candidate' | 'verifying' | 'blocked' | 'verified' | 'cancelled' | 'stale'
+  scope: WriteScope
+  candidateId?: string
+  cases: StateCase[]
+  patchId?: string
+  planId?: string
+  runId?: string
+  checkIds?: string[]
+  checks?: {id: string | null; status: string}[]
+  deadlineMs?: number
+  spentCents?: number
+  repairNote?: string
+  attempts: number
+  maxAttempts: number
+  gaps?: string[]
+  rationale?: string
+  review?: {required: boolean; passed?: boolean; note?: string}
+}
 export interface Task {
+  implementationVersion?: number
+  implementation?: Implementation
+  preparedPatch?: Pick<Patch,'revisionId'|'patchId'|'candidateId'|'planId'|'checkIds'>
   autoDelivery?: boolean
   id: string
   // Use id for workspace calls. Only the worker's local CLI uses worker.taskId.
@@ -171,7 +211,7 @@ export interface Task {
   standalone?: boolean
   materials?: Material[]
   url?: string
-  options?: { package?: string; fullProject?: boolean; publicResearch?: boolean; archive?: {
+  options?: { package?: string; fullProject?: boolean; writeScope?: WriteScope; publicResearch?: boolean; archive?: {
     gaps?: string[]
     pages?: {path:string; revisionId?: string; contentWidth?:number; gaps:string[]}[]
   }}
@@ -254,7 +294,11 @@ export interface Artifact {
 export interface Patch {
   patchId: string
   revisionId: string
-  status: 'prepared' | 'verified' | 'failed' | 'applying' | 'applied' | 'undoing' | 'undone' | 'drifted' | 'recovery' | 'present' | 'reverted'
+  candidateId?: string
+  planId?: string
+  checkIds?: string[]
+  runId?: string
+  status: 'prepared' | 'interrupted' | 'replayed' | 'verifying' | 'verified' | 'failed' | 'applying' | 'applied' | 'undoing' | 'undone' | 'drifted' | 'recovery' | 'present' | 'reverted'
   files: { path: string; kind: 'added' | 'modified' | 'deleted'; before: string | null; after: string | null }[]
   designDiff: string
   featureDiff: string
@@ -268,7 +312,14 @@ export interface Patch {
   disputed: string[]
   verificationScope?: 'replay' | 'destination'
   destinationVerified?: boolean
-  checks: { name: string; status: string; detail: string; execution?: 'native' | 'container' }[]
+  checks: {
+    id?: string
+    name: string
+    status: string
+    detail: string
+    tests?: {passed: number; failed: number; skipped: number}
+    execution?: 'native' | 'container'
+  }[]
   gaps: string[]
   canApply: boolean
   canUndo: boolean
@@ -292,6 +343,7 @@ export interface Feature {
   tasks: { taskId:string; name:string; lockedId?:string; delivery?:string; revisions:SharedPreview[] }[]
 }
 export interface Reconciliation {
+  reconciliationId?: string
   status: 'proposed' | 'accepted' | 'conflict'
   comparison?: SharedPreview[]
   viewSettings?: ComparisonSettings
@@ -422,14 +474,30 @@ export class DesignClient {
   export(taskId: string, input: ExportInput): Promise<Artifact> {
     return this.call('artifact.export', {...input, taskId})
   }
-  preparePatch(taskId: string, revisionId: string, options: {include?: string[]; exclude?: string[]} = {}): Promise<Patch> {
+  requestImplementation(taskId: string, request: ImplementationRequest): Promise<Implementation> {
+    return this.call('implementation.request', { ...request, taskId })
+  }
+  inspectImplementation(taskId: string, requestId?: string): Promise<Implementation> {
+    return this.call('implementation.inspect', { taskId, requestId })
+  }
+  cancelImplementation(taskId: string, requestId: string): Promise<Implementation> {
+    return this.call('implementation.cancel', { taskId, requestId })
+  }
+  resumeImplementation(taskId: string, requestId: string, note?: string): Promise<Implementation> {
+    return this.call('implementation.resume', { taskId, requestId, note })
+  }
+  reviewImplementation(taskId: string, requestId: string, candidateId: string, passed: boolean, note: string): Promise<Implementation> {
+    return this.call('implementation.review', { taskId, requestId, candidateId, passed, note })
+  }
+  preparePatch(taskId: string, revisionId: string, options: {candidateId?: string; planId?: string; include?: string[]; exclude?: string[]} = {}): Promise<Patch> {
     return this.call('patch.prepare', {...options, taskId, revisionId})
   }
-  inspectPatch(taskId: string, revisionId: string, patchId: string): Promise<Patch> {
-    return this.call('patch.inspect', {taskId, revisionId, patchId})
+  inspectPatch(taskId: string, revisionId: string, patchId: string, candidateId?: string): Promise<Patch> {
+    return this.call('patch.inspect', {taskId, revisionId, patchId, candidateId})
   }
-  verifyPatch(taskId: string, revisionId: string, patchId: string): Promise<Patch> {
-    return this.call('patch.verify', {taskId, revisionId, patchId})
+  verifyPatch(taskId: string, revisionId: string, patchId: string,
+    options: { candidateId?: string; checkIds?: string[]; background?: boolean; runId?: string; claimId?: string } = {}): Promise<Patch> {
+    return this.call('patch.verify', {...options, taskId, revisionId, patchId})
   }
   async capture(taskId: string, revisionId: string, context: ObservationContext = {}): Promise<Observation> {
     const png = typeof window !== 'undefined' ? await window.__designCapture?.(revisionId, context.caseId) : undefined

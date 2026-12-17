@@ -1,3 +1,4 @@
+import { adopt, labelCheck } from './implementation-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -52,7 +53,6 @@ test('AC14–17 · one reviewed patch, two scopes, guards on source, approval an
   assert.doesNotMatch(plan.designDiff,/unrelated work/)
   assert.equal(plan.canApply,false)
   assert.ok(plan.gaps.some((s:string) => /screen/i.test(s)))
-  const selection = {...ref,patchId:plan.patchId}
   const scoped = await call('patch.prepare',{...ref,include:['picker.txt'],exclude:['other.md']})
   assert.deepEqual(scoped.disputed,[])
   assert.match(scoped.featureDiff,/-current/)
@@ -68,12 +68,17 @@ test('AC14–17 · one reviewed patch, two scopes, guards on source, approval an
     return new DesignClient(url.origin,(await result.json()).token)
   }
   const sdk = await pair(task.url)
-  const commands = [['node','-e',"if (!require('node:fs').readFileSync('picker.txt','utf8').includes('effort')) process.exit(1)"]]
+  const {checkIds,...selection} = await adopt(call,ref,[labelCheck('picker.txt','effort')])
+  const replay = await sdk.call<Patch>('patch.verify',selection)
+  assert.equal(replay.canApply,false)
+  assert.notEqual(replay.status,'verified')
+  const commands = [['node','--version']]
   await assert.rejects(sdk.call('patch.verify',{...selection,commands}),/trusted CLI/)
+  await assert.rejects(call('patch.verify',{...selection,commands,checkIds}),/replacement/)
   const failed = await call('patch.verify',{...selection,commands:[['node','-e','process.exit(3)']]})
-  assert.equal(failed.status,'failed')
+  assert.equal(failed.canApply,false)
   assert.equal((await sdk.call<Patch>('patch.verify',selection)).canApply,false)
-  const success = await call('patch.verify',{...selection,commands})
+  const success = await call('patch.verify',{...selection,checkIds})
   assert.equal(success.status,'verified')
   assert.equal(success.canApply,true)
   assert.equal(success.verificationScope,'replay')
@@ -88,12 +93,12 @@ test('AC14–17 · one reviewed patch, two scopes, guards on source, approval an
   assert.equal(readFileSync(picker,'utf8'),'late edit')
   writeFileSync(picker,before)
   git('apply','--binary',success.patchPath)
-  const external=await call('patch.verify',{...selection,commands})
+  const external=await call('patch.verify',{...selection,checkIds})
   assert.equal(external.status,'present')
   assert.equal(external.canUndo,false)
   assert.equal(external.destinationVerified,true)
   git('apply','--reverse','--binary',success.patchPath)
-  assert.equal((await call('patch.verify',{...selection,commands})).canApply,true)
+  assert.equal((await call('patch.verify',{...selection,checkIds})).canApply,true)
   const applied = await sdk.call<Patch>('patch.apply',choice)
   assert.equal(applied.status,'applied')
   assert.equal(applied.canUndo,true)
@@ -111,7 +116,7 @@ test('AC14–17 · one reviewed patch, two scopes, guards on source, approval an
   assert.equal(failure.checks.at(-1).name,'Source integrity')
   assert.equal(failure.checks.at(-1).status,'failed')
   assert.equal(readFileSync(picker,'utf8'),after)
-  const inspected=await call('patch.verify',{...selection,commands})
+  const inspected=await call('patch.verify',{...selection,checkIds})
   assert.equal(inspected.status,'applied')
   assert.equal(inspected.destinationVerified,true)
   assert.equal(inspected.checks[0].name,'Destination capture')

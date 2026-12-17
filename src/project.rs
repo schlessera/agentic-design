@@ -296,7 +296,12 @@ pub fn delivered(store: &Store, task: &Task, patch: &Value, verified: bool) -> R
             ensure!(
                 a.locked_id.as_deref() == b.integration["revisionId"].as_str()
                     && b.locked_id.as_deref() == patch["revisionId"].as_str()
-                    && b.gaps().is_empty(),
+                    && b.gaps().is_empty()
+                    && b.implementation["candidateId"].is_string()
+                    && b.implementation["candidateId"] == patch["candidateId"]
+                    && b.implementation["planId"] == patch["planId"]
+                    && b.implementation["patchId"] == patch_id
+                    && b.implementation["status"] == "verified",
                 "The chosen direction changed. Review again"
             );
         }

@@ -1,3 +1,4 @@
+import { adopt, labelCheck } from './implementation-fixture.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -82,8 +83,8 @@ test('Package drafts, immutable evidence, restart, portable work and complete pa
   const plan=await p.call('patch.prepare',ref)
   assert.deepEqual(plan.files.map((row:{path:string})=>row.path),[label])
   assert.equal(readFileSync(join(p.checkout,'picker.txt'),'utf8'),'current')
-  const verified=await p.call('patch.verify',{...ref,patchId:plan.patchId,commands:[['node','-e',
-    "require('node:assert').equal(require('node:fs').readFileSync('picker.txt','utf8'),'current')"]]})
+  const run=await adopt(p.call,ref,[labelCheck(label,'New label'),{...labelCheck('picker.txt','current'),id:'unchanged'}])
+  const verified=await p.call('patch.verify',run)
   assert.equal(verified.canApply,true,JSON.stringify(verified.gaps))
 })
 

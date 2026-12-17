@@ -16,6 +16,8 @@ pub fn operation(op: &str) -> &str {
         project.create project.defaults project.discover project.adapt project.counterpart
         host.connect host.disconnect host.next host.received host.attach host.status host.offer host.piModels host.launchPi host.stopPi
         reviewer.confirm decision.set comparison.set comparison.read direction.lock direction.unlock direction.confirm
+        implementation.request implementation.inspect implementation.reserve implementation.repair
+        implementation.cancel implementation.resume implementation.review verification.plan patch.cancel
         state.inventory state.review state.capture state.reviewBatch state.captureBatch feature.inspect feature.borrow
         reconciliation.propose reconciliation.inspect reconciliation.review reconciliation.accept
         reference.add reference.list reference.read reference.use reference.save reference.library reference.import
@@ -482,11 +484,11 @@ pub fn activity(tid: &str, input: &Value) -> Result<Value> {
     ensure!(task_id(tid) && entries.is_some(), "Invalid activity batch");
     for entry in entries.unwrap() {
         let Some(
-            action @ ("open" | "explore" | "states" | "review" | "select" | "conversation.open"
-            | "conversation.close" | "reference" | "revisit" | "retry" | "edit"
-            | "offline" | "reconnected" | "exception" | "rejection" | "send"
-            | "preview.ready" | "preview.timeout" | "preview.mismatch" | "choose"
-            | "toggle" | "step"),
+            action @ ("open" | "explore" | "states" | "implement" | "review" | "select"
+            | "conversation.open" | "conversation.close" | "reference" | "revisit"
+            | "retry" | "edit" | "offline" | "reconnected" | "exception" | "rejection"
+            | "send" | "preview.ready" | "preview.timeout" | "preview.mismatch"
+            | "choose" | "toggle" | "step"),
         ) = entry["action"].as_str()
         else {
             continue;

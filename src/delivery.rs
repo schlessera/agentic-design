@@ -1,7 +1,8 @@
 //! A delivery is pinned to one reviewed attempt. Its patch is a diff from the
 //! captured working tree, never from the user's index. Only the reviewer can
 //! write the checkout. The coding agent can also take the patch to its host.
-use crate::logs::process::{JobOutput, LoggedCommand, ProcessLog};
+use crate::logs::process::LoggedCommand;
+use crate::verification::{self, Lease, Receipt, Registry, Requirement, check};
 use crate::{
     model::{Revision, Task, arg, id},
     source,
@@ -15,10 +16,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{ErrorKind, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
 };
 
 type Tree = BTreeMap<String, String>;
@@ -63,7 +63,7 @@ fn entry(path: &Path) -> Result<Option<String>> {
     )))
 }
 
-fn tree(root: &Path) -> Result<Tree> {
+pub(crate) fn tree(root: &Path) -> Result<Tree> {
     fn visit(root: &Path, dir: &Path, files: &mut Tree) -> Result<()> {
         for item in fs::read_dir(dir)? {
             let item = item?;
@@ -89,7 +89,7 @@ fn tree(root: &Path) -> Result<Tree> {
     Ok(files)
 }
 
-fn tree_hash(files: &Tree) -> Result<String> {
+pub(crate) fn tree_hash(files: &Tree) -> Result<String> {
     Ok(hash(serde_json::to_vec(files)?))
 }
 
@@ -119,7 +119,7 @@ pub fn branch(at: &Path) -> Result<String> {
     )
 }
 
-fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().context("Missing delivery directory")?;
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     f.write_all(bytes)?;
@@ -166,6 +166,16 @@ fn changes(before: &Tree, after: &Tree) -> Vec<Change> {
 struct Plan {
     task_id: String,
     revision_id: String,
+    #[serde(default)]
+    candidate_id: Option<String>,
+    #[serde(default)]
+    plan_id: Option<String>,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    replay: Receipt,
+    #[serde(default)]
+    destination_checks: Receipt,
     baseline_id: String,
     attempt: String,
     patch_id: String,
@@ -178,11 +188,103 @@ struct Plan {
     after: String,
     files: Vec<Change>,
     status: String,
+    // Kept for historical inspection only. Legacy checks cannot authorize a write.
     checks: Vec<Value>,
     #[serde(default)]
     verification_scope: Option<String>,
     operation_id: Option<String>,
     attribution: Value,
+}
+
+impl Plan {
+    fn target(&self) -> &str {
+        self.candidate_id.as_deref().unwrap_or(&self.revision_id)
+    }
+
+    fn verifying(&self) -> bool {
+        self.run_id.as_deref().is_some_and(verification::running)
+    }
+
+    fn receipt(&self) -> &Receipt {
+        if self.verification_scope.as_deref() == Some("destination") {
+            &self.destination_checks
+        } else {
+            &self.replay
+        }
+    }
+
+    fn receipt_mut(&mut self) -> &mut Receipt {
+        if self.verification_scope.as_deref() == Some("destination") {
+            &mut self.destination_checks
+        } else {
+            &mut self.replay
+        }
+    }
+
+    fn registry(&self, store: &Store, board: &Task) -> Result<Option<Registry>> {
+        let Some(expected) = &self.plan_id else {
+            return Ok(None);
+        };
+        let current = Registry::load(store, board, &self.revision_id, self.target())?
+            .context("Missing verification plan")?;
+        ensure!(
+            &current.plan_id == expected,
+            "The verification plan was replaced. Prepare a new patch."
+        );
+        Ok(Some(current))
+    }
+
+    fn board(&self, store: &Store, task: &Task) -> Result<Task> {
+        ensure!(
+            task.locked_id.as_ref() == Some(&self.revision_id)
+                && task.revisions[0].id == self.baseline_id
+                && task.checkout == self.destination,
+            "The source or locked design changed"
+        );
+        reviewed(store, task, &self.revision_id)?;
+        let board = if self.candidate_id.is_some() {
+            crate::policy::check_delivery(store, task, &self.revision_id)?;
+            crate::implementation::target(store, task, self.candidate_id.as_deref())?
+        } else {
+            task.clone()
+        };
+        let r = reviewed(store, &board, self.target())?;
+        ensure!(
+            r.attempt.as_ref() == Some(&self.attempt),
+            "Choose the current reviewed build"
+        );
+        crate::policy::check_delivery(store, &board, self.target())?;
+        Ok(board)
+    }
+
+    // One authorization decision for the report, checkout preflight and CI
+    // evidence. Approval to write and the actual checkout position are separate.
+    fn requirements(&self, store: &Store, task: &Task) -> Result<Registry> {
+        let board = self.board(store, task)?;
+        let gaps = task.gaps();
+        ensure!(
+            gaps.is_empty(),
+            "Outstanding design reviews: {}",
+            gaps.join(", ")
+        );
+        let gaps = board.gaps();
+        ensure!(gaps.is_empty(), "Outstanding reviews: {}", gaps.join(", "));
+        if self.candidate_id.is_some() {
+            let gaps = crate::implementation::gaps(task);
+            ensure!(
+                gaps.is_empty(),
+                "Outstanding implementation checks: {}",
+                gaps.join(", ")
+            );
+        } else {
+            ensure!(
+                !crate::implementation::requires_candidate(task),
+                "Request and verify an implementation before delivery."
+            );
+        }
+        self.registry(store, &board)?
+            .context("Register project checks with verification.plan on the checkout machine.")
+    }
 }
 
 struct Inputs {
@@ -222,7 +324,16 @@ impl Inputs {
                     .is_none_or(|r| r == plan.revision_id),
             "Patch belongs to a different revision"
         );
-        let revision = task.revision(&plan.revision_id)?;
+        ensure!(
+            input["candidateId"]
+                .as_str()
+                .is_none_or(|c| Some(c) == plan.candidate_id.as_deref())
+                && input["planId"]
+                    .as_str()
+                    .is_none_or(|id| Some(id) == plan.plan_id.as_deref()),
+            "Patch belongs to a different candidate or verification plan"
+        );
+        let revision = task.revision(plan.target())?;
         let mut paths = Self::new(store, task, revision, patch_id)?;
         paths.base = store.snapshot(task, task.revision(&plan.baseline_id)?);
         Ok((paths, plan))
@@ -295,13 +406,36 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         .as_str()
         .or(task.locked_id.as_deref())
         .context("Choose a locked revision")?;
-    let r = reviewed(store, task, rid)?;
+    reviewed(store, task, rid)?;
+    let candidate = input["candidateId"].as_str();
+    let projected;
+    let board = if candidate.is_some() {
+        projected = crate::implementation::target(store, task, candidate)?;
+        &projected
+    } else {
+        task
+    };
+    let r = reviewed(store, board, candidate.unwrap_or(rid))?;
+    let registry = if candidate.is_none() && crate::implementation::requires_candidate(task) {
+        None
+    } else {
+        Registry::load(store, board, rid, &r.id)?
+    };
+    let plan_id = registry.map(|p| p.plan_id);
+    ensure!(
+        input["planId"]
+            .as_str()
+            .is_none_or(|v| Some(v) == plan_id.as_deref()),
+        "Unknown or stale verification plan"
+    );
     let attempt = r.attempt.as_deref().context("No reviewed build")?;
     let original = store.root(task).join(attempt).join("changes.patch");
     let design_hash = digest(&original)?;
     let patch_id = hash(serde_json::to_vec(&(
         &task.id,
         rid,
+        candidate,
+        &plan_id,
         attempt,
         &task.head,
         &task.index,
@@ -325,6 +459,15 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     }
     let before = tree(&paths.base)?;
     let after = tree(&paths.result)?;
+    if candidate.is_some() {
+        let impact = &task.implementation["privateFacts"]["impact"];
+        if impact.is_object() {
+            ensure!(
+                impact["before"] == tree_hash(&before)? && impact["after"] == tree_hash(&after)?,
+                "The approved implementation source changed. Rebuild and review it."
+            );
+        }
+    }
     let files = changes(&before, &after);
     ensure!(!files.is_empty(), "This design has no changes");
     for file in &files {
@@ -355,7 +498,12 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     );
     let plan = Plan {
         task_id: task.id.clone(),
-        revision_id: r.id.clone(),
+        revision_id: rid.into(),
+        candidate_id: candidate.map(str::to_owned),
+        plan_id,
+        run_id: None,
+        replay: Receipt::default(),
+        destination_checks: Receipt::default(),
         baseline_id: task.revisions[0].id.clone(),
         attempt: attempt.into(),
         patch_id,
@@ -381,18 +529,6 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     };
     paths.save(&plan)?;
     Ok((paths, plan))
-}
-
-// Called with the checkout lock and both task rows held. The same
-// deterministic patch ID is reused if acceptance loses its acknowledgement.
-pub(crate) fn combined_patch(store: &Store, task: &Task) -> Result<String> {
-    let (paths, plan) = prepare(store, task, &json!({}))?;
-    paths.validate(&plan)?;
-    ensure!(
-        position(&plan)?.0 == Position::Before,
-        "The combined delivery target changed"
-    );
-    Ok(plan.patch_id)
 }
 
 // Full feature attribution is deliberately separate from the shippable patch.
@@ -621,10 +757,6 @@ fn feature(plan: &Plan, paths: &Inputs) -> Result<(String, Vec<String>, String)>
     Ok((difference(&h, &f)?, disputed, difference(&h, &proposed)?))
 }
 
-fn check(name: &str, status: &str, detail: &str) -> Value {
-    json!({"name":name,"status":status,"detail":detail})
-}
-
 // A new ignore rule could hide a file after a successful physical write.
 // Check the proposed files against the target index and the replayed rules
 // before changing the checkout.
@@ -700,61 +832,6 @@ fn replay(paths: &Inputs, work: &Path) -> Result<()> {
     Ok(())
 }
 
-fn execute(dir: &Path, command: &[String], log: &Path, execution: &str, plan: &Plan) -> Result<()> {
-    let program = command
-        .first()
-        .filter(|s| !s.is_empty())
-        .context("Empty verification command")?;
-    let output = JobOutput::open(log)?;
-    let attempt = id();
-    let mut cmd = match execution {
-        "container" => crate::container::check_command(dir, command, &attempt)?,
-        "native" => {
-            let mut cmd = Command::new(program);
-            cmd.env_clear();
-            for key in ["PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"] {
-                if let Some(value) = std::env::var_os(key) {
-                    cmd.env(key, value);
-                }
-            }
-            cmd.current_dir(dir)
-                .args(&command[1..])
-                .env("CI", "1")
-                .env("STORYBOOK_DISABLE_TELEMETRY", "1");
-            cmd
-        }
-        _ => bail!("Unknown project execution mode"),
-    };
-    cmd.stdin(Stdio::null())
-        .stdout(output.writer()?)
-        .stderr(output.writer()?)
-        .process_group(0);
-    let (mut child, trace) =
-        ProcessLog::check(command, execution, &plan.task_id, &plan.revision_id)
-            .spawn(&mut cmd)
-            .with_context(|| format!("Cannot start {program}"))?;
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            trace.finish(Some(status), None);
-            ensure!(status.success(), "Command failed ({status})");
-            return Ok(());
-        }
-        output.trim();
-        if start.elapsed() > Duration::from_secs(600) {
-            unsafe {
-                libc::killpg(child.id() as i32, libc::SIGKILL);
-            }
-            if execution == "container" {
-                crate::container::stop(&attempt);
-            }
-            trace.finish(Some(child.wait()?), Some("timeout"));
-            bail!("Verification timed out");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
 fn capture_destination(plan: &Plan, work: &Path) -> Result<()> {
     let captured = source::capture(&plan.destination, work)?;
     ensure!(
@@ -767,113 +844,271 @@ fn capture_destination(plan: &Plan, work: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify(
+pub(crate) use verification::{busy as verify_busy, cancel_task};
+
+pub(crate) struct Run {
+    lease: Lease,
+    task: Task,
+    plan: Plan,
+    paths: Inputs,
+    destination: bool,
+    checks: Vec<Requirement>,
+    diagnostics: Vec<Vec<String>>,
+    private: bool,
+    claim: Option<String>,
+}
+
+pub(crate) fn start_verification(
     store: &Store,
-    paths: &Inputs,
-    plan: &mut Plan,
     task: &Task,
     input: &Value,
     private: bool,
-    destination: bool,
-) -> Result<()> {
-    let commands: Vec<Vec<String>> = if input["commands"].is_null() {
-        Vec::new()
-    } else {
+) -> Result<(Value, Run)> {
+    let _guard = checkout_lock(store, task)?;
+    let current = store.get(&task.id)?;
+    ensure!(current.checkout == task.checkout, "Destination changed");
+    let (paths, mut plan) = Inputs::load(store, &current, input)?;
+    ensure!(!plan.verifying(), "Verification already running");
+    ensure!(
+        input.get("argv").is_none() && input.get("checks").is_none(),
+        "Register project commands with verification.plan"
+    );
+    let ids: Vec<String> = input
+        .get("checkIds")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    let diagnostics = if let Some(raw) = input.get("commands") {
         ensure!(private, "Run project commands from the trusted CLI");
-        serde_json::from_value(input["commands"].clone())?
+        ensure!(
+            ids.is_empty(),
+            "A registered check cannot accept a replacement command"
+        );
+        serde_json::from_value(raw.clone())?
+    } else {
+        Vec::new()
     };
+    let pos = position(&plan)?.0;
+    ensure!(
+        matches!(pos, Position::Before | Position::Detached | Position::After),
+        "Checkout moved. Inspect it before verifying."
+    );
+    let destination = pos == Position::After;
+    let files = plan.files.iter().map(|file| &file.path).collect::<Vec<_>>();
+    let lease = Lease::new(&task.id, plan.target(), serde_json::to_string(&files)?);
+    plan.run_id = Some(lease.id.clone());
+    plan.verification_scope = Some(if destination { "destination" } else { "replay" }.into());
+    if !destination {
+        plan.status = "prepared".into();
+        // A reversion followed by another application is a new destination.
+        plan.destination_checks = Receipt::default();
+    }
+    let claim = input["claimId"].as_str();
+    let (current, checks) = store.participant(&task.id, private, claim, |task| {
+        let board = plan.board(store, task)?;
+        let registry = plan.registry(store, &board)?;
+        let checks = if ids.is_empty() {
+            Vec::new()
+        } else {
+            registry
+                .context(
+                    "Register project checks with verification.plan before running checks by ID",
+                )?
+                .select(&ids)?
+        };
+        plan.receipt_mut().begin(&checks, destination);
+        paths.save(&plan)?;
+        Ok((task.clone(), checks))
+    })?;
+    let report = report(store, &current, &plan, &paths, private)?;
+    Ok((
+        report,
+        Run {
+            lease,
+            task: current,
+            plan,
+            paths,
+            destination,
+            checks,
+            diagnostics,
+            private,
+            claim: claim.map(str::to_owned),
+        },
+    ))
+}
+
+impl Run {
+    // Update a single receipt under a fresh short lock. Re-read the journal
+    // because attribution and cancellation can change during project commands.
+    fn publish(
+        &self,
+        store: &Store,
+        edit: impl FnOnce(&mut Receipt),
+        finish: bool,
+    ) -> Result<Option<Value>> {
+        let _guard = checkout_lock(store, &self.task)?;
+        self.lease.current()?;
+        let (paths, mut plan) =
+            Inputs::load(store, &self.task, &json!({"patchId":self.plan.patch_id}))?;
+        ensure!(
+            plan.run_id.as_ref() == Some(&self.lease.id),
+            "Verification was superseded"
+        );
+        if finish {
+            let position = position(&plan)?.0;
+            ensure!(
+                if self.destination {
+                    position == Position::After
+                } else {
+                    matches!(position, Position::Before | Position::Detached)
+                },
+                "Checkout changed during verification"
+            );
+        }
+        let task =
+            store.participant(&self.task.id, self.private, self.claim.as_deref(), |task| {
+                let board = plan.board(store, task)?;
+                let registry = plan.registry(store, &board)?;
+                edit(plan.receipt_mut());
+                if finish {
+                    plan.run_id = None;
+                    if !self.destination {
+                        plan.status = if plan.replay.passed(registry.as_ref()) {
+                            "verified"
+                        } else if plan
+                            .replay
+                            .rows(registry.as_ref(), false)
+                            .iter()
+                            .any(|c| c["status"] == "failed")
+                        {
+                            "failed"
+                        } else {
+                            "prepared"
+                        }
+                        .into();
+                    }
+                } else if task.implementation["runId"] == self.lease.id
+                    && task.implementation["patchId"] == plan.patch_id
+                    && task.implementation["status"] == "verifying"
+                {
+                    task.implementation["checks"] = json!(
+                        plan.receipt()
+                            .rows(registry.as_ref(), true)
+                            .iter()
+                            .filter(|row| row["id"].is_string())
+                            .map(|row| json!({"id":row["id"],"status":row["status"]}))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                self.lease.current()?;
+                paths.save(&plan)?;
+                Ok(task.clone())
+            })?;
+        if finish {
+            let mut result = report(store, &task, &plan, &paths, self.private)?;
+            result["runId"] = json!(self.lease.id);
+            Ok(Some(result))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
+    run.lease.current()?;
     let scratch = tempfile::tempdir()?;
     let work = scratch.path().join("verification");
-    let scope = if destination { "destination" } else { "replay" };
-    let same_scope = plan.verification_scope.as_deref() == Some(scope);
-    plan.verification_scope = Some(scope.into());
-    // Applying a change and passing its destination checks are independent.
-    // A failed command must never take away recovery of a completed write.
-    if !destination || !matches!(plan.status.as_str(), "applied" | "applying" | "undoing") {
-        plan.status = "failed".into();
-    }
-    // Invalidate a previous pass before any long-running checks. A crash
-    // during a retest must not resurrect old authorization.
-    let previous = std::mem::take(&mut plan.checks);
-    plan.checks.push(check(
-        "Project commands",
-        "failed",
-        "Verification was interrupted. Rerun the project commands.",
-    ));
-    paths.save(plan)?;
-    plan.checks.clear();
-    let (name, result) = if destination {
-        ("Destination capture", capture_destination(plan, &work))
+    let result = run.paths.validate(&run.plan).and_then(|_| {
+        if run.plan.candidate_id.is_some() {
+            crate::write_scope::validate(
+                &run.paths.base,
+                &run.paths.result,
+                &run.task.implementation["scope"],
+            )?;
+        }
+        if run.destination {
+            capture_destination(&run.plan, &work)
+        } else {
+            replay(&run.paths, &work).and_then(|_| ignored_inputs(&run.plan, &work))
+        }
+    });
+    let name = if run.destination {
+        "Destination capture"
     } else {
-        (
-            "Patch replay",
-            replay(paths, &work).and_then(|_| ignored_inputs(plan, &work)),
-        )
+        "Patch replay"
     };
-    match result {
-        Ok(()) => plan.checks.push(check(
-            name,
-            "passed",
-            "Matches the entire reviewed source copy",
-        )),
-        Err(e) => {
-            plan.checks.push(check(name, "failed", &e.to_string()));
-            return paths.save(plan);
-        }
+    let base = match result {
+        Ok(()) => check(name, "passed", "Matches the entire reviewed source copy"),
+        Err(e) => check(name, "failed", &e.to_string()),
+    };
+    if base["status"] == "failed" || (run.checks.is_empty() && run.diagnostics.is_empty()) {
+        return run
+            .publish(store, |receipt| receipt.replay = Some(base), true)?
+            .context("Missing verification report");
     }
-    if commands.is_empty() {
-        // A browser-only replay cannot clear a failed native check.
-        plan.checks.extend(previous.into_iter().filter(|v| {
-            same_scope
-                && (v["command"].is_array()
-                    || v["name"] == "Source integrity"
-                    || (v["name"] == "Project commands" && v["status"] == "failed"))
-        }));
-        if plan.checks.len() == 1 {
-            plan.checks.push(check(
-                "Project commands",
-                "missing",
-                "No project commands supplied. Run patch.verify with commands in the CLI.",
-            ));
-        }
-    } else {
-        let logs = paths.dir.join("checks");
-        fs::create_dir_all(&logs)?;
-        for command in commands {
-            let name = command.join(" ");
-            let file = format!("{}.log", id());
-            let execution = crate::policy::execution_for_source(store, &task.id, &work)?;
-            let mut item = match execute(&work, &command, &logs.join(&file), execution, plan) {
-                Ok(()) => check(
-                    &name,
-                    "passed",
-                    if destination {
-                        "Ran in a fresh copy of the destination"
-                    } else {
-                        "Ran in the replayed copy"
-                    },
-                ),
-                Err(e) => check(&name, "failed", &e.to_string()),
-            };
-            item["command"] = json!(command);
-            item["execution"] = json!(execution);
-            item["log"] = json!(file);
-            plan.checks.push(item);
-        }
-        for (path, expected) in tree(&paths.result)? {
-            if entry(&work.join(&path))?.as_deref().map(contents) != Some(contents(&expected)) {
-                plan.checks.push(check(
+    run.publish(store, |receipt| receipt.replay = Some(base), false)?;
+    let logs = run.paths.dir.join("checks");
+    fs::create_dir_all(&logs)?;
+    let before = tree(&work)?;
+    // Checks may share generated artifacts, but deleted source files must
+    // stay absent from the replay just as on the reviewed candidate.
+    let protected = before
+        .iter()
+        .map(|(path, stamp)| (path, Some(stamp)))
+        .chain(
+            run.plan
+                .files
+                .iter()
+                .filter(|file| file.after.is_none())
+                .map(|file| (&file.path, None)),
+        )
+        .collect::<Vec<_>>();
+    let checks = run
+        .checks
+        .iter()
+        .map(|c| (Some(c), &[][..]))
+        .chain(run.diagnostics.iter().map(|argv| (None, argv.as_slice())));
+    let mut checks = checks.peekable();
+    while let Some((requirement, argv)) = checks.next() {
+        let mut item = run.lease.execute(store, &work, &logs, requirement, argv)?;
+        let mut issue = None;
+        for &(path, expected) in &protected {
+            if entry(&work.join(path))?.as_ref() != expected {
+                issue = Some(check(
                     "Source integrity",
                     "failed",
                     &format!("Project checks modified {path}"),
                 ));
+                item["status"] = json!("failed");
+                item["detail"] = json!("The check modified the source");
+                break;
             }
         }
+        // Never save the final pass separately from the generation commit.
+        // A crash between those writes would let a replay-only retry earn it.
+        let finish = issue.is_some() || checks.peek().is_none();
+        if finish {
+            run.paths.validate(&run.plan)?;
+        }
+        let report = run.publish(
+            store,
+            |receipt| {
+                if let Some(test) = requirement {
+                    receipt.results.insert(test.id.clone(), item);
+                } else {
+                    receipt.diagnostics.push(item);
+                }
+                if let Some(failure) = issue {
+                    receipt.diagnostics.push(failure);
+                }
+            },
+            finish,
+        )?;
+        if let Some(report) = report {
+            return Ok(report);
+        }
     }
-    if !destination && !plan.checks.iter().any(|c| c["status"] == "failed") {
-        plan.status = "verified".into();
-    }
-    paths.save(plan)
+    bail!("Missing verification report")
 }
 
 fn contents(stamp: &str) -> &str {
@@ -1106,8 +1341,13 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
     } else {
         crate::reconcile::can_deliver(store, task)?;
         ensure!(
-            status == "verified" && pos == Position::Before,
+            plan.run_id.is_none() && status == "verified" && pos == Position::Before,
             "Verify the patch against the current destination first. Inspect changes."
+        );
+        let required = plan.requirements(store, task)?;
+        ensure!(
+            plan.replay.passed(Some(&required)),
+            "Run and pass the project checks on this patch"
         );
         paths.validate(plan)?;
         store_before(paths, plan)?;
@@ -1115,15 +1355,10 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
     store.update(&task.id, |current| {
         ensure!(current.checkout == plan.destination, "Destination changed");
         if !undo {
-            let r = reviewed(store, current, &plan.revision_id)?;
+            let required = plan.requirements(store, current)?;
             ensure!(
-                r.attempt.as_ref() == Some(&plan.attempt),
-                "Choose the current reviewed build"
-            );
-            ensure!(
-                current.gaps().is_empty(),
-                "Resolve delivery gaps before applying: {}",
-                current.gaps().join(", ")
+                plan.replay.passed(Some(&required)),
+                "Run and pass the project checks on this patch"
             );
         }
         let source = if undo {
@@ -1140,6 +1375,10 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
             position(plan)?.0 == required,
             "Checkout changed during preflight"
         );
+        if let Some(run) = plan.run_id.take() {
+            verification::cancel(&run);
+        }
+        plan.destination_checks = Receipt::default();
         plan.operation_id = Some(id());
         plan.status = if undo { "undoing" } else { "applying" }.into();
         paths.save(plan)?;
@@ -1162,25 +1401,87 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
 
 fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool) -> Result<Value> {
     let (pos, drift) = inspect_position(plan);
-    let status = observed_status(plan, &pos);
+    let mut status = observed_status(plan, &pos);
     let mut gaps = task.gaps();
-    if let Err(e) = crate::reconcile::can_deliver(store, task) {
-        gaps.push(e.to_string());
+    let required = plan.requirements(store, task).and_then(|registry| {
+        if plan.run_id.is_none() && plan.receipt().passed(Some(&registry)) {
+            paths.validate(plan)?;
+        }
+        Ok(registry)
+    });
+    let registry = match required.as_ref() {
+        Ok(plan) => Some(plan),
+        Err(e) => {
+            gaps.push(e.to_string());
+            None
+        }
+    };
+    let active = plan.verifying();
+    let replay_passed = plan.run_id.is_none() && plan.replay.passed(registry);
+    let destination_verified =
+        pos == Position::After && plan.run_id.is_none() && plan.destination_checks.passed(registry);
+    if status == "verified" && !replay_passed {
+        status = "prepared";
     }
-    if let Err(e) = reviewed(store, task, &plan.revision_id) {
+    let visible;
+    let checks_plan = if registry.is_some() {
+        registry
+    } else {
+        visible = plan
+            .board(store, task)
+            .and_then(|board| plan.registry(store, &board))
+            .ok()
+            .flatten();
+        visible.as_ref()
+    };
+    let mut checks = plan.receipt().rows(checks_plan, active);
+    if plan.receipt().replay.is_none() && !plan.checks.is_empty() {
+        checks.extend(plan.checks.clone());
+    }
+    if active {
+        if matches!(status, "prepared" | "verified" | "failed") {
+            status = "verifying";
+        }
+    } else if plan.run_id.is_some() {
+        if pos == Position::Before {
+            status = "interrupted";
+        }
+        gaps.push("Verification was interrupted. Rerun the selected checks.".into());
+    } else if !replay_passed
+        && status == "prepared"
+        && plan
+            .replay
+            .replay
+            .as_ref()
+            .is_some_and(|r| r["status"] == "passed")
+    {
+        status = "replayed";
+    }
+    if registry.is_some() {
+        for row in &checks {
+            if row["status"] != "passed" {
+                gaps.push(format!(
+                    "{}: {}",
+                    row["name"].as_str().unwrap_or("Check"),
+                    row["status"].as_str().unwrap_or("missing")
+                ));
+            }
+        }
+    }
+    if let Err(e) = crate::reconcile::can_deliver(store, task) {
         gaps.push(e.to_string());
     }
     if matches!(pos, Position::Changed | Position::Mixed) {
         gaps.push("Checkout changed. Inspect the destination and refresh before applying.".into());
     }
-    let can_apply = gaps.is_empty() && status == "verified" && pos == Position::Before;
-    let destination_verified = pos == Position::After
-        && plan.verification_scope.as_deref() == Some("destination")
-        && plan.checks.iter().any(|c| c["command"].is_array())
-        && plan.checks.iter().all(|c| c["status"] == "passed");
     if plan.branch.is_empty() {
         gaps.push("Adapt to a checkout to apply this standalone design.".into());
     }
+    let can_apply = gaps.is_empty()
+        && replay_passed
+        && status == "verified"
+        && pos == Position::Before
+        && !active;
     let patch = paths.dir.join("design.patch");
     ensure!(digest(&patch)? == plan.design_hash, "Stored patch changed");
     let (feature, disputed, unfinished) = feature(plan, paths).unwrap_or_else(|err| {
@@ -1198,18 +1499,27 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
         "before":c.before.as_deref().map(contents),"after":c.after.as_deref().map(contents)})
         })
         .collect();
-    let mut checks = plan.checks.clone();
     if !private {
         for item in &mut checks {
-            if let Some(program) = item["command"][0].as_str() {
-                item["name"] = json!(program);
+            if item["id"].is_null() && item["command"].is_array() {
+                item["name"] = json!("Diagnostic");
             }
+            if item["command"].is_array() && item["status"] == "failed" {
+                item["detail"] = json!("Check failed. Inspect its log on the checkout machine.");
+            }
+            item.as_object_mut().unwrap().remove("cwd");
             item.as_object_mut().unwrap().remove("command");
             item.as_object_mut().unwrap().remove("log");
+            if let Some(tests) = item.get_mut("tests").and_then(Value::as_object_mut) {
+                tests.remove("names");
+            }
         }
     }
     let mut v = json!({
         "patchId":plan.patch_id,"revisionId":plan.revision_id,"status":status,"files":changes,
+        "candidateId":plan.candidate_id,"planId":plan.plan_id,
+        "runId":plan.run_id.as_ref().filter(|_|active),
+        "checkIds":checks_plan.map(|r|r.checks.iter().map(|c|&c.id).collect::<Vec<_>>()).unwrap_or_default(),
         "head":plan.head,"branch":plan.branch,"operationId":plan.operation_id,
         "designDiff":String::from_utf8_lossy(&fs::read(&patch)?),
         "featureDiff":feature,"disputed":disputed,"attributionDiff":unfinished,
@@ -1412,6 +1722,7 @@ struct ReviewTarget {
 
 fn review_record(
     store: &Store,
+    original: &Task,
     task: &Task,
     r: &Revision,
     input: &Value,
@@ -1427,15 +1738,16 @@ fn review_record(
     );
     let mut checks = json!({"component":"passed","screen":"passed"});
     if !current {
-        crate::reconcile::can_deliver(store, task)?;
-        let gaps = task.gaps();
-        ensure!(gaps.is_empty(), "Outstanding reviews: {}", gaps.join(", "));
-        let (paths, plan) = Inputs::load(store, task, input)?;
+        crate::reconcile::can_deliver(store, original)?;
+        let (paths, plan) = Inputs::load(store, original, input)?;
         paths.validate(&plan)?;
+        let registry = plan.requirements(store, original)?;
         ensure!(
-            Some(&plan.attempt) == r.attempt.as_ref()
-                && plan.checks.iter().any(|c| c["command"].is_array())
-                && plan.checks.iter().all(|c| c["status"] == "passed"),
+            plan.run_id.is_none()
+                && plan.target() == r.id
+                && Some(&plan.attempt) == r.attempt.as_ref()
+                && plan.replay.passed(Some(&registry))
+                && plan.receipt().passed(Some(&registry)),
             "Run and pass the project checks on this patch"
         );
         checks["project"] = json!("passed");
@@ -1529,7 +1841,14 @@ fn review_record(
 
 fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
     let rid = arg(input, "revisionId")?;
+    let original = task;
+    let projected;
+    let mut board = task;
     let r = if rid == task.revisions[0].id {
+        ensure!(
+            input["candidateId"].is_null() && input["patchId"].is_null(),
+            "Current cannot provide evidence for a patch"
+        );
         let r = &task.revisions[0];
         ensure!(
             task.baseline && r.status == "ready" && !r.superseded && r.review.is_some(),
@@ -1537,7 +1856,23 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         );
         r
     } else {
-        reviewed(store, task, rid)?
+        reviewed(store, task, rid)?;
+        let candidate = if input["patchId"].is_string() {
+            Inputs::load(store, task, input)?.1.candidate_id
+        } else {
+            input["candidateId"].as_str().map(str::to_owned)
+        };
+        if !input["ci"].is_null() {
+            let gaps = task.gaps();
+            ensure!(gaps.is_empty(), "Outstanding reviews: {}", gaps.join(", "));
+            ensure!(
+                candidate.is_some() || !crate::implementation::requires_candidate(task),
+                "Choose a reviewed implementation candidate"
+            );
+        }
+        projected = crate::implementation::target(store, task, candidate.as_deref())?;
+        board = &projected;
+        reviewed(store, board, candidate.as_deref().unwrap_or(rid))?
     };
     let attempt = r.attempt.as_ref().context("No reviewed build")?;
     let snapshot = store.root(task).join(attempt).join("snapshot");
@@ -1549,7 +1884,7 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         )?;
     }
     if !input["ci"].is_null() {
-        out["ci"] = review_record(store, task, r, input, &snapshot)?;
+        out["ci"] = review_record(store, original, board, r, input, &snapshot)?;
     }
     ensure!(out != json!({}), "Request a decision, CI record or both");
     Ok(out)
@@ -1565,7 +1900,16 @@ pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) 
             "Apply and undo require explicit reviewer confirmation for the selected patch"
         );
     }
-    if private && op == "patch.inspect" && input["revisionId"].is_null() {
+    if op == "patch.verify" {
+        let (_, run) = start_verification(store, task, input, private)?;
+        return finish_verification(store, run);
+    }
+    if private
+        && op == "patch.inspect"
+        && input["revisionId"].is_null()
+        && input.get("candidateId").is_none()
+        && input.get("planId").is_none()
+    {
         return status(store, task, arg(input, "patchId")?);
     }
     let _guard = checkout_lock(store, task)?;
@@ -1576,6 +1920,22 @@ pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) 
         ensure!(private, "Request private records through the coding task");
         return delivery_record(store, task, input);
     }
+    if op == "verification.plan" {
+        ensure!(private, "Register project checks from the trusted CLI");
+        return store.claimed(&task.id, input["claimId"].as_str(), None, |task| {
+            let design = arg(input, "revisionId")?;
+            reviewed(store, task, design)?;
+            let candidate = input["candidateId"].as_str();
+            ensure!(
+                candidate.is_some() || !crate::implementation::requires_candidate(task),
+                "Register checks for the reviewed implementation candidate"
+            );
+            let board = crate::implementation::target(store, task, candidate)?;
+            let target = candidate.unwrap_or(design);
+            reviewed(store, &board, target)?;
+            Registry::register(store, &board, design, target, input)
+        });
+    }
     let (paths, mut plan) = if op == "patch.prepare" {
         prepare(store, task, input)?
     } else {
@@ -1583,23 +1943,16 @@ pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) 
     };
     match op {
         "patch.prepare" | "patch.inspect" => {}
-        "patch.verify" => {
-            reviewed(store, task, &plan.revision_id)?;
-            let pos = position(&plan)?.0;
+        "patch.cancel" => {
+            let run = arg(input, "runId")?;
             ensure!(
-                matches!(pos, Position::Before | Position::Detached | Position::After),
-                "Checkout moved. Inspect it before verifying."
+                plan.run_id.as_deref() == Some(run),
+                "Verification is no longer current"
             );
-            paths.validate(&plan)?;
-            verify(
-                store,
-                &paths,
-                &mut plan,
-                task,
-                input,
-                private,
-                pos == Position::After,
-            )?;
+            store.participant(&task.id, private, input["claimId"].as_str(), |_| {
+                verification::cancel(run);
+                Ok(())
+            })?;
         }
         _ if apply || undo => write(store, task, &paths, &mut plan, undo)?,
         _ => bail!("Unknown patch operation"),
@@ -1612,8 +1965,7 @@ mod tests {
     use super::*;
     use crate::model::Observation;
 
-    #[test]
-    fn dirty_feature_replay_apply_recover_and_undo() -> Result<()> {
+    fn fixture() -> Result<(tempfile::TempDir, Store, Task, Value)> {
         let sandbox = tempfile::tempdir()?;
         let root = sandbox.path().canonicalize()?;
         let checkout = root.join("checkout");
@@ -1621,7 +1973,10 @@ mod tests {
         git(&checkout, &["init", "--quiet"])?;
         let picker = checkout.join("picker.js");
         let retired = checkout.join("retired.md");
-        fs::write(&picker, "title=Model layout=list debug=false\n")?;
+        fs::write(
+            &picker,
+            "module.exports = 'title=Model layout=list debug=false'\n",
+        )?;
         fs::write(&retired, "retired\n")?;
         git(&checkout, &["add", "."])?;
         git(
@@ -1637,10 +1992,12 @@ mod tests {
                 "--no-gpg-sign",
             ],
         )?;
-        fs::write(&picker, "title=Model layout=list debug=true\n")?;
+        fs::write(
+            &picker,
+            "module.exports = 'title=Model layout=list debug=true'\n",
+        )?;
         git(&checkout, &["add", "picker.js"])?;
-        let index = fs::read(checkout.join(".git/index"))?;
-        let unfinished = "title=Next message layout=list debug=true\n";
+        let unfinished = "module.exports = 'title=Next message layout=list debug=true'\n";
         fs::write(&picker, unfinished)?;
         fs::write(checkout.join("private.txt"), "unrelated\n")?;
         let store = Store::open(root.join("home"), 0)?;
@@ -1654,9 +2011,16 @@ mod tests {
         fs::create_dir(&build)?;
         let result = store.snapshot(&task, &revision);
         source::copy_tree(&baseline, &result)?;
-        let selected = "title=Next message layout=grid debug=true\n";
+        let selected = "module.exports = 'title=Next message layout=grid debug=true'\n";
         fs::write(result.join("picker.js"), selected)?;
-        fs::write(result.join("picker.test.js"), "test\n")?;
+        fs::write(
+            result.join("picker.test.js"),
+            r#"const test = require('node:test');
+            const assert = require('node:assert/strict');
+            test('grid layout', () => assert.match(require('./picker.js'), /layout=grid/));
+            test('planner inputs', () => assert.deepEqual(JSON.parse(process.env.DESIGN_CHANGED_FILES),
+              ['picker.js', 'picker.test.js', 'retired.md']));"#,
+        )?;
         fs::remove_file(result.join("retired.md"))?;
         source::diff(&baseline, &result, &build.join("changes.patch"))?;
         let png = b"\x89PNG\r\n\x1a\n0123456789abcdef0123456789abcdef";
@@ -1679,28 +2043,275 @@ mod tests {
             }
         }
         revision.status = "ready".into();
+        let mut candidate = revision.clone();
+        let cid = id();
+        candidate.id = cid.clone();
+        candidate.label = "Implementation".into();
+        let candidate_attempt = id();
+        candidate.attempt = Some(candidate_attempt.clone());
+        for obs in &mut candidate.observations {
+            obs.attempt = candidate_attempt.clone();
+            obs.revision_id = cid.clone();
+            obs.id = id();
+        }
+        candidate.review = Some(candidate.observations[0].id.clone());
+        candidate.screen_review = Some(candidate.observations[1].id.clone());
+        source::copy_tree(&build, &store.root(&task).join(&candidate_attempt))?;
         task.revisions.push(revision);
+        task.revisions.push(candidate);
         task.locked_id = Some(rid.clone());
+        crate::implementation::test_adopt(&mut task, &cid);
         store.update(&task.id, |t| {
             *t = task.clone();
             Ok(())
         })?;
-        let initial = call(
+        let registration = json!({"revisionId":rid,"candidateId":cid,"checks":[
+            {"id":"picker","purpose":"Grid layout","argv":["node","--test","picker.test.js"],"expectedTest":"picker.test.js"},
+            {"id":"old","purpose":"Retire old file","argv":["node","-e","require('node:assert')(!require('node:fs').existsSync('retired.md'))"],
+            "evidence":"assertion","review":"Checks the old file was removed"}
+        ]});
+        Ok((sandbox, store, task, registration))
+    }
+
+    fn register(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+        let registered = call(store, task, "verification.plan", input, true)?;
+        let mut request = json!({"revisionId":input["revisionId"],"candidateId":input["candidateId"],"planId":registered["planId"]});
+        let patch = call(store, task, "patch.prepare", &request, true)?;
+        request["patchId"] = patch["patchId"].clone();
+        request["confirm"] = json!(true);
+        Ok(request)
+    }
+
+    #[test]
+    fn replay_diagnostics_and_substitution_cannot_grant_readiness() -> Result<()> {
+        let (_sandbox, store, task, mut registration) = fixture()?;
+        let inspection = call(
             &store,
             &task,
             "patch.prepare",
-            &json!({"revisionId":rid}),
+            &json!({"revisionId":task.locked_id}),
             true,
         )?;
+        let legacy = json!({"patchId":inspection["patchId"],"confirm":true});
+        let (paths, mut journal) = Inputs::load(&store, &task, &legacy)?;
+        journal.status = "applying".into();
+        journal
+            .checks
+            .push(json!({"command":["node","--version"],"status":"passed"}));
+        paths.save(&journal)?;
+        assert_eq!(
+            call(&store, &task, "patch.inspect", &legacy, true)?["canApply"],
+            false
+        );
+        assert!(call(&store, &task, "patch.authorizeApply", &legacy, true).is_err());
+        assert!(call(&store, &task, "verification.plan", &registration, false).is_err());
+        registration["checks"][1]["argv"][2] = json!(
+            "require('node:assert').ok(require('node:fs').existsSync('retired.md'),'missing assertion')"
+        );
+        let mut input = register(&store, &task, &registration)?;
+        let replay = call(&store, &task, "patch.verify", &input, false)?;
+        assert_eq!(replay["status"], "replayed");
+        assert_eq!(replay["checks"][1]["status"], "missing");
+        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert!(call(&store, &task, "patch.authorizeApply", &input, true).is_err());
+        input["checkIds"] = json!(["old"]);
+        let failed = call(&store, &task, "patch.verify", &input, false)?;
+        assert_eq!(failed["checks"][2]["status"], "failed");
+        assert!(!failed.to_string().contains("missing assertion"));
+        input["commands"] = json!([["node", "--version"]]);
+        assert!(call(&store, &task, "patch.verify", &input, true).is_err());
+        input.as_object_mut().unwrap().remove("checkIds");
+        let rerun = call(&store, &task, "patch.verify", &input, true)?;
+        assert_eq!(rerun["status"], "failed");
+        assert_eq!(rerun["checks"][2]["status"], "failed");
+        assert_eq!(rerun["checks"][3]["status"], "passed");
+        registration["checks"][1]["argv"] = json!(["node", "--version"]);
+        assert!(call(&store, &task, "verification.plan", &registration, true).is_err());
+        registration["checks"].as_array_mut().unwrap().pop();
+        assert!(call(&store, &task, "verification.plan", &registration, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn project_checks_cannot_restore_a_deleted_source_file() -> Result<()> {
+        let (_sandbox, store, task, mut registration) = fixture()?;
+        registration["checks"][1]["argv"][2] = json!(
+            "const fs=require('node:fs');require('node:assert')(!fs.existsSync('retired.md'));fs.writeFileSync('retired.md','restored')"
+        );
+        let mut input = register(&store, &task, &registration)?;
+        input["checkIds"] = json!(["picker", "old"]);
+        let report = call(&store, &task, "patch.verify", &input, true)?;
+        assert_eq!(report["canApply"], false);
+        assert_eq!(report["checks"][2]["status"], "failed");
+        assert!(arg(&report["checks"][3], "detail")?.contains("retired.md"));
+        input["checkIds"] = json!(["picker"]);
+        let rerun = call(&store, &task, "patch.verify", &input, true)?;
+        assert_eq!(rerun["canApply"], false);
+        assert_eq!(rerun["checks"][2]["status"], "failed");
+        Ok(())
+    }
+
+    #[test]
+    fn interruptions_and_replacements_retire_the_correct_results() -> Result<()> {
+        let (_sandbox, store, task, mut registration) = fixture()?;
+        let mut input = register(&store, &task, &registration)?;
+        input["checkIds"] = json!(["picker", "old"]);
+        let checked = call(&store, &task, "patch.verify", &input, false)?;
+        assert_eq!(checked["canApply"], true, "{checked}");
+        input["checkIds"] = json!(["old"]);
+        let (running, run) = start_verification(&store, &task, &input, false)?;
+        assert_eq!(running["status"], "verifying");
+        assert_eq!(running["checks"][2]["status"], "pending");
+        assert_eq!(
+            call(&store, &task, "patch.inspect", &input, false)?["canApply"],
+            false
+        );
+        drop(run);
+        let home = store.home.clone();
+        drop(store);
+        let store = Store::open(home, 0)?;
+        let report = call(&store, &task, "patch.inspect", &input, false)?;
+        assert_eq!(report["checks"][1]["status"], "passed");
+        assert_eq!(report["checks"][2]["status"], "interrupted");
+        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert_eq!(
+            call(&store, &task, "patch.verify", &input, false)?["canApply"],
+            true
+        );
+        let (running, run) = start_verification(&store, &task, &input, false)?;
+        let mut cancel = input.clone();
+        cancel["runId"] = running["runId"].clone();
+        call(&store, &task, "patch.cancel", &cancel, false)?;
+        assert!(finish_verification(&store, run).is_err());
+        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert_eq!(
+            call(&store, &task, "patch.verify", &input, false)?["canApply"],
+            true
+        );
+        registration["checks"][0]["purpose"] = json!("Recheck layout");
+        let changed = register(&store, &task, &registration)?;
+        assert_ne!(changed["patchId"], input["patchId"]);
+        assert_eq!(
+            call(&store, &task, "patch.inspect", &input, false)?["canApply"],
+            false
+        );
+        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert_eq!(
+            call(&store, &task, "patch.inspect", &changed, false)?["checks"][0]["status"],
+            "missing"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_disconnected_host_cannot_start_cancel_or_publish_verification() -> Result<()> {
+        let (_sandbox, store, task, mut registration) = fixture()?;
+        let task = store.update(&task.id, |t| {
+            t.host = "t3".into();
+            Ok(t.clone())
+        })?;
+        let host = json!({"host":"t3","sessionId":task.session_id,"marker":task.marker});
+        let session = store.inbox(&task.id, "host.connect", &host)?;
+        assert!(call(&store, &task, "verification.plan", &registration, true).is_err());
+        registration["claimId"] = session["claimId"].clone();
+        let mut input = register(&store, &task, &registration)?;
+        input["checkIds"] = json!(["picker", "old"]);
+        assert!(start_verification(&store, &task, &input, true).is_err());
+        input["claimId"] = session["claimId"].clone();
+        let (response, run) = start_verification(&store, &task, &input, true)?;
+        store.inbox(&task.id, "host.disconnect", &session)?;
+        input["runId"] = response["runId"].clone();
+        assert!(call(&store, &task, "patch.cancel", &input, true).is_err());
+        let error = finish_verification(&store, run).unwrap_err();
+        assert!(error.to_string().contains("host claim"), "{error}");
+        assert!(start_verification(&store, &task, &input, true).is_err());
+        input.as_object_mut().unwrap().remove("claimId");
+        let stopped = call(&store, &task, "patch.inspect", &input, false)?;
+        assert_eq!(stopped["status"], "interrupted");
+        assert_eq!(stopped["canApply"], false);
+        let reviewer = call(&store, &task, "patch.verify", &input, false)?;
+        assert_eq!(reviewer["canApply"], true, "{reviewer}");
+        assert_eq!(reviewer["checks"][1]["tests"]["passed"], 2);
+        assert!(reviewer["checks"][1]["tests"]["names"].is_null());
+        let local = call(&store, &task, "patch.inspect", &input, true)?;
+        assert_eq!(
+            local["checks"][1]["tests"]["names"],
+            json!(["grid layout", "planner inputs"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repairs_and_new_requests_cannot_drop_a_failed_check_in_the_same_scope() -> Result<()> {
+        let (_sandbox, store, task, mut registration) = fixture()?;
+        registration["checks"][1]["argv"][2] =
+            json!("require('node:assert').ok(require('node:fs').existsSync('retired.md'))");
+        let mut original = register(&store, &task, &registration)?;
+        original["checkIds"] = json!(["old"]);
+        let failed = call(&store, &task, "patch.verify", &original, true)?;
+        assert_eq!(failed["checks"][2]["status"], "failed");
+        let replacement = id();
+        let repaired = store.update(&task.id, |t| {
+            let mut r = t.revision(arg(&registration, "candidateId")?)?.clone();
+            t.edit(&r.id)?.superseded = true;
+            r.id = replacement.clone();
+            for obs in &mut r.observations {
+                obs.revision_id = replacement.clone();
+            }
+            t.revisions.push(r);
+            t.implementation["candidateId"] = json!(replacement);
+            Ok(t.clone())
+        })?;
+        registration["candidateId"] = json!(replacement);
+        let mut reduced = registration.clone();
+        reduced["checks"].as_array_mut().unwrap().pop();
+        let err = call(&store, &repaired, "verification.plan", &reduced, true).unwrap_err();
+        assert!(
+            err.to_string().contains("Retain required check old"),
+            "{err}"
+        );
+        let repaired = store.update(&task.id, |t| {
+            t.implementation_history.push(t.implementation.clone());
+            t.implementation["requestId"] = json!(id());
+            Ok(t.clone())
+        })?;
+        let err = call(&store, &repaired, "verification.plan", &reduced, true).unwrap_err();
+        assert!(
+            err.to_string().contains("Retain required check old"),
+            "{err}"
+        );
+        let next = register(&store, &repaired, &registration)?;
+        assert_ne!(original["planId"], next["planId"]);
+        assert_ne!(original["patchId"], next["patchId"]);
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_feature_replay_apply_recover_and_undo() -> Result<()> {
+        let (sandbox, store, task, registration) = fixture()?;
+        let root = sandbox.path().canonicalize()?;
+        let checkout = &task.checkout;
+        let picker = checkout.join("picker.js");
+        let retired = checkout.join("retired.md");
+        let index = fs::read(checkout.join(".git/index"))?;
+        let selected = "module.exports = 'title=Next message layout=grid debug=true'\n";
+        let unfinished = "module.exports = 'title=Next message layout=list debug=true'\n";
+        let mut input = register(&store, &task, &registration)?;
+        let initial = call(&store, &task, "patch.inspect", &input, true)?;
         assert_eq!(initial["disputed"], json!(["picker.js", "private.txt"]));
-        let input = json!({"revisionId":rid,"patchId":initial["patchId"],"confirm":true,
-            "taskEdits":{"picker.js":[{"before":"title=Model","after":"title=Next message"}]},
-            "exclude":["private.txt"]});
+        input["taskEdits"] =
+            json!({"picker.js":[{"before":"title=Model","after":"title=Next message"}]});
+        input["exclude"] = json!(["private.txt"]);
+        input["checkIds"] = json!(["picker", "old"]);
         let review = call(&store, &task, "patch.prepare", &input, true)?;
         assert_eq!(review["disputed"], json!([]));
-        assert!(arg(&review, "designDiff")?.contains("+title=Next message layout=grid debug=true"));
         assert!(
-            arg(&review, "featureDiff")?.contains("+title=Next message layout=grid debug=false")
+            arg(&review, "designDiff")?
+                .contains("+module.exports = 'title=Next message layout=grid debug=true")
+        );
+        assert!(
+            arg(&review, "featureDiff")?
+                .contains("+module.exports = 'title=Next message layout=grid debug=false")
         );
         assert!(!arg(&review, "featureDiff")?.contains("private.txt"));
         assert!(call(&store, &task, "patch.apply", &input, false).is_err());
@@ -1724,7 +2335,9 @@ mod tests {
         assert_eq!(recovery["status"], "recovery");
         let remaining = arg(&recovery, "recoveryDiff")?;
         assert!(remaining.contains("picker.test.js") && remaining.contains("retired.md"));
-        assert!(!remaining.contains("picker.js") && !remaining.contains("private.txt"));
+        assert!(
+            !remaining.contains("diff --git a/picker.js") && !remaining.contains("private.txt")
+        );
         assert!(call(&store, &task, "patch.apply", &input, false).is_err());
         for file in &plan.files[1..] {
             install_one(&plan, file, &paths.result, false)?;
@@ -1738,6 +2351,18 @@ mod tests {
         assert_eq!(fs::read_to_string(&picker)?, selected);
         assert!(!retired.exists());
         assert_eq!(fs::read(checkout.join(".git/index"))?, index);
+        let mut diagnostic = input.clone();
+        diagnostic.as_object_mut().unwrap().remove("checkIds");
+        diagnostic["commands"] = json!([["node", "-e", "process.exit(1)"]]);
+        let failed = call(&store, &task, "patch.verify", &diagnostic, true)?;
+        assert_eq!(failed["destinationVerified"], false);
+        assert_eq!(failed["canUndo"], true);
+        drop(store);
+        let store = Store::open(root.join("home"), 0)?;
+        assert_eq!(
+            call(&store, &task, "patch.inspect", &input, true)?["canUndo"],
+            true
+        );
         let undone = call(&store, &task, "patch.undo", &input, false)?;
         assert_eq!(undone["status"], "undone", "{undone}");
         assert_eq!(fs::read_to_string(&picker)?, unfinished);

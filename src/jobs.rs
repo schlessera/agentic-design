@@ -81,13 +81,17 @@ impl Jobs {
             r.error = Some("Preview canceled. Retry when ready.".into());
             r.attempt.clone().context("Missing attempt")
         })?;
-        if let Some(&(pid, docker)) = self.running.lock().unwrap().get(&attempt) {
+        self.stop_attempt(&attempt);
+        Ok(json!({"status":"interrupted","attempt":attempt}))
+    }
+
+    pub(crate) fn stop_attempt(&self, attempt: &str) {
+        if let Some(&(pid, docker)) = self.running.lock().unwrap().get(attempt) {
             stop(pid);
             if docker {
-                crate::container::stop(&attempt)
+                crate::container::stop(attempt)
             }
         }
-        Ok(json!({"status":"interrupted","attempt":attempt}))
     }
 
     fn run(
@@ -174,7 +178,9 @@ impl Jobs {
                     rev.attempt == r.attempt
                         && !rev.superseded
                         && if cases {
-                            rev.status == "ready" && current.locked_id.as_ref() == Some(&r.id)
+                            rev.status == "ready"
+                                && (current.locked_id.as_ref() == Some(&r.id)
+                                    || crate::implementation::current(&current, &r.id))
                         } else {
                             rev.status == "building"
                         }
@@ -277,10 +283,20 @@ impl Jobs {
         task: &str,
         rid: &str,
         claim: Option<&str>,
-        editor: Option<&str>,
+        input: &Value,
     ) -> Result<Value> {
         let attempt = id();
         let t = store.claimed(task, claim, Some(rid), |t| {
+            let editor = input["editorId"].as_str();
+            if t.revision(rid)?.role == "implementation" {
+                ensure!(
+                    crate::implementation::current(t, rid) && t.revision(rid)?.editable(),
+                    "Stale or sealed implementation"
+                );
+                crate::implementation::check_deadline(t)?;
+                ensure!(editor.is_some(), "Provide the implementation editorId");
+                t.implementation["rationale"] = json!(arg(input, "rationale")?);
+            }
             let r = t.edit(rid)?;
             ensure!(editor.is_none_or(|id| id == r.working_copy.as_ref().map_or(&r.id, |d| &d.id)),
                 "Obsolete editor. Use the current correction directory and editorId from round.reserve.");
@@ -288,6 +304,9 @@ impl Jobs {
                 !r.superseded && r.editable(),
                 "This revision already has a build"
             );
+            if input["requireScreen"] == true && !r.views.iter().any(|v| v == "screen") {
+                r.views.push("screen".into());
+            }
             // An editor retry can contain new work, even after a failed
             // automatic replay. Only a source refresh can reveal before review.
             r.refreshed = false;
@@ -306,6 +325,15 @@ impl Jobs {
             .context("Server preview settings are unavailable. Check the local build permission.")
             .and_then(|target| self.render(store, &t, r, target.as_ref()))
             .and_then(|(built, reply)| {
+                let impact = if r.role == "implementation" {
+                    Some(crate::write_scope::impact(
+                        &store.snapshot(&t, &t.revisions[0]),
+                        &store.snapshot(&t, &built),
+                        &t.implementation["scope"],
+                    )?)
+                } else {
+                    None
+                };
                 store.claimed(task, claim, Some(rid), |task| {
                     if built.build_server.is_some() {
                         ensure!(
@@ -320,6 +348,19 @@ impl Jobs {
                     {
                         task.view_settings["width"] = viewport["width"].clone();
                         task.view_settings["height"] = viewport["height"].clone();
+                    }
+                    if let Some(impact) = impact {
+                        ensure!(
+                            crate::implementation::current(task, rid),
+                            "Candidate is stale"
+                        );
+                        let info = &mut task.implementation;
+                        if impact["reviewRequired"] == true {
+                            info["review"]["required"] = json!(true);
+                        }
+                        // Request requirements also include any contributing
+                        // task's protected checks. Candidate facts cannot remove them.
+                        info["privateFacts"]["impact"] = impact;
                     }
                     let rev = task.edit(rid)?;
                     ensure!(
@@ -439,6 +480,14 @@ impl Jobs {
         store.seal(t, r, &snapshot)?;
         let mut diff = None;
         if r.id != current.id {
+            let writable = if r.role == "implementation" {
+                Some(t.implementation["scope"].clone())
+            } else {
+                crate::write_scope::exploration(&base, t)?
+            };
+            if let Some(scope) = writable {
+                crate::write_scope::validate(&base, &snapshot, &scope)?;
+            }
             let path = archive.join("changes.patch");
             source::diff(&base, &snapshot, &path)?;
             if let Some(rejected) = &r.rejected_digest {
@@ -468,6 +517,7 @@ impl Jobs {
         }
         source::project(&snapshot, &work, scope.as_ref())?;
         let mut options = Value::Object(t.options.as_object().cloned().unwrap_or_default());
+        options.as_object_mut().unwrap().remove("writeScope");
         options.as_object_mut().unwrap().remove("workspaceFilters");
         options.as_object_mut().unwrap().remove("staticPackage");
         if scope.as_ref().is_some_and(|s| s.kind == "static") {
@@ -709,19 +759,20 @@ impl Jobs {
             let bytes = fs::read(folder.join(format!("{index}.png")))?;
             captures.push((store.put_image(t, &bytes)?, bytes.len()));
         }
-        store.update(&t.id, |task| {
+        store.claimed(&t.id, input["claimId"].as_str(), None, |task| {
+            let board = crate::implementation::review_target(store, task, rid)?;
             let mut results = Vec::new();
             let mut images = HashMap::new();
             let mut remaining = 8 * 1024 * 1024;
             for ((case_id, request), (hash, size)) in ids.iter().zip(requests).zip(captures) {
                 let key = case_id.as_str().unwrap();
                 ensure!(
-                    case_target(store, task, rid, key)? == request,
+                    case_target(store, &board, rid, key)? == request,
                     "The case changed. Capture again"
                 );
                 let context = request["settings"].as_object().unwrap();
                 let mut row = json!({"caseId":key,"change":"new"});
-                if let Some(prior) = previous_render(task, key, context) {
+                if let Some(prior) = previous_render(&board, key, context) {
                     row["previousObservationId"] = json!(prior.id);
                     row["change"] = json!(if prior.hash.as_ref() == Some(&hash) {
                         "unchanged"
@@ -866,7 +917,12 @@ impl Jobs {
         let hash = store.put_image(t, &fs::read(&file)?)?;
         let url = String::from_utf8(out.stdout)?;
         context.insert("view".into(), json!(view));
-        store.update(&t.id,|task|{
+        store.claimed(&t.id,input["claimId"].as_str(),None,|task|{
+            if let Some(case) = case {
+                let current = crate::implementation::review_target(store,task,rid)?;
+                ensure!(case_target(store,t,rid,&case.id)? == case_target(store,&current,rid,&case.id)?,
+                        "Case changed during capture. Capture again");
+            }
             let rev=task.edit(rid)?;
             ensure!(rev.attempt==r.attempt && !rev.superseded,"The preview changed. Capture again");
             rev.observe(if case.is_some(){"render"}else{"replay"},Some(hash))?;

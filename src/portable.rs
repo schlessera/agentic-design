@@ -512,9 +512,31 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
         lock_history: task.lock_history.clone(),
         materials: task.materials.clone(),
         cases: task.cases.clone(),
-        revisions: task.revisions.clone(),
-        events: task.events.clone(),
+        revisions: task
+            .revisions
+            .iter()
+            .filter(|r| r.role != "implementation")
+            .cloned()
+            .collect(),
+        events: task
+            .events
+            .iter()
+            .filter(|e| e.kind != "implement")
+            .cloned()
+            .collect(),
     };
+    // A reference can be used by both the design and a private candidate.
+    // Preserve the material and only the uses the receiving task can resolve.
+    let retained: HashSet<_> = data.revisions.iter().map(|r| r.id.as_str()).collect();
+    for material in &mut data.materials {
+        if let Some(uses) = material["uses"].as_array_mut() {
+            uses.retain(|entry| {
+                entry["revisionId"]
+                    .as_str()
+                    .is_some_and(|id| retained.contains(id))
+            });
+        }
+    }
     for event in &mut data.events {
         event.received_by = None;
         event.origin_status = None;
@@ -772,6 +794,11 @@ fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
     ensure!(
         data.version == 1 && !data.revisions.is_empty() && data.view_settings.is_object(),
         "Unsupported or empty session"
+    );
+    ensure!(
+        data.revisions.iter().all(|r| r.role != "implementation")
+            && data.events.iter().all(|e| e.kind != "implement"),
+        "Request a fresh implementation in the destination checkout"
     );
     let checkout = if data.standalone {
         PathBuf::new()

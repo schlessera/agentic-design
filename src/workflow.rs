@@ -57,7 +57,10 @@ impl Task {
         ensure!(refs.len() <= 64, "Too many references");
         for reference in &refs {
             let r = self.revision(arg(reference, "revisionId")?)?;
-            ensure!(r.visible(), "Select a reviewed revision");
+            ensure!(
+                r.role != "implementation" && r.visible(),
+                "Select a reviewed revision"
+            );
             if let Some(key) = reference["observationId"].as_str() {
                 ensure!(
                     r.observations
@@ -172,6 +175,9 @@ impl Task {
     pub fn complete_events(&mut self) {
         let complete = self.locked_id.is_some() && self.gaps().is_empty();
         for e in &mut self.events {
+            if e.kind == "implement" {
+                continue;
+            }
             if e.kind == "verify" {
                 if complete || e.revision_id != self.locked_id {
                     e.status = "acted".into();
@@ -322,7 +328,7 @@ impl Task {
         json!({"suggestions":suggestions,"interactions":interactions})
     }
 
-    fn set_cases(&mut self, key: &str) -> Result<()> {
+    pub(crate) fn set_cases(&mut self, key: &str) -> Result<()> {
         let r = self
             .revisions
             .iter()
@@ -470,7 +476,7 @@ impl Task {
         );
         let r = self.revision(key)?;
         ensure!(
-            r.label != "Current" && !r.superseded && r.visible(),
+            r.role != "implementation" && r.label != "Current" && !r.superseded && r.visible(),
             "Choose a current, reviewed alternative"
         );
         ensure!(
@@ -842,7 +848,8 @@ pub fn comparison(store: &crate::store::Store, t: &Task, input: &Value) -> Resul
     let mut found = false;
     for r in &t.revisions {
         let baseline = r.label == "Current";
-        if r.superseded
+        if r.role == "implementation"
+            || r.superseded
             || (baseline && !t.baseline)
             || (!baseline && round_number(&r.label) != Some(round))
         {

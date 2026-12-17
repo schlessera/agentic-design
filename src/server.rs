@@ -60,6 +60,7 @@ pub struct Service {
     hosts: crate::hosts::Hosts,
     pub(crate) origins: crate::origin::Dispatcher,
     deliveries: Background,
+    verification_starts: Mutex<()>,
     drain: RwLock<Option<Instant>>,
     previews: Background,
     editor_cleanup: Arc<tokio::sync::RwLock<()>>,
@@ -118,6 +119,9 @@ impl Service {
         if self.hosts.running() {
             return Ok(Some("Workspace Pi is running"));
         }
+        if crate::delivery::verify_busy() {
+            return Ok(Some("Patch verification in progress"));
+        }
         if self.deliveries.active() {
             return Ok(Some("Studio feedback delivery in progress"));
         }
@@ -142,10 +146,13 @@ impl Service {
             let service = self.clone();
             self.previews.spawn(move || {
                 // Jobs records the result, including background failures.
-                let _ =
-                    service
-                        .jobs
-                        .build(&service.store, &task.id, &task.revisions[0].id, None, None);
+                let _ = service.jobs.build(
+                    &service.store,
+                    &task.id,
+                    &task.revisions[0].id,
+                    None,
+                    &Value::Null,
+                );
             });
         }
         Ok(view)
@@ -393,7 +400,19 @@ impl Service {
                             "Selection changed. Review the current alternatives."
                         );
                     }
-                    t.workflow(op, input, review)?;
+                    if op == "state.review"
+                        && t.revision(arg(input, "revisionId")?)?.role == "implementation"
+                    {
+                        crate::implementation::review_cases(
+                            store,
+                            t,
+                            arg(input, "revisionId")?,
+                            std::slice::from_ref(input),
+                            false,
+                        )?;
+                    } else {
+                        t.workflow(op, input, review)?;
+                    }
                     Ok(t.clone())
                 };
                 let updated = if review || op == "comparison.set" {
@@ -401,6 +420,12 @@ impl Service {
                 } else {
                     store.claimed(tid, claim, None, change)?
                 };
+                if op == "state.review"
+                    && crate::implementation::current(&updated, arg(input, "revisionId")?)
+                {
+                    crate::implementation::refresh_readiness(store, &updated)?;
+                    return store.view(&store.get(tid)?, private);
+                }
                 store.view(&updated, private)
             }
             "feature.inspect"
@@ -425,8 +450,19 @@ impl Service {
             "artifact.export" | "session.export" => {
                 crate::portable::call(store, &task, op, input, private)
             }
+            "implementation.request"
+            | "implementation.inspect"
+            | "implementation.reserve"
+            | "implementation.repair"
+            | "implementation.review"
+            | "implementation.resume"
+            | "implementation.cancel" => {
+                crate::implementation::call(self, &task, op, input, private)
+            }
             "delivery.record" if private => crate::delivery::call(store, &task, op, input, private),
             "patch.prepare"
+            | "verification.plan"
+            | "patch.cancel"
             | "patch.verify"
             | "patch.inspect"
             | "patch.apply"
@@ -441,13 +477,23 @@ impl Service {
                 {
                     crate::policy::check_delivery(store, &task, key)?;
                 }
+                if op == "patch.verify" {
+                    return self.start_verification(&task, input, private);
+                }
                 let report = crate::delivery::call(store, &task, op, input, private)?;
-                if op != "patch.prepare" {
-                    crate::project::delivered(store, &task, &report, op == "patch.verify")?;
+                if matches!(op, "verification.plan" | "patch.prepare" | "patch.cancel") {
+                    crate::implementation::record(store, &task, op, &report)?;
+                }
+                if !matches!(op, "patch.prepare" | "verification.plan" | "patch.cancel") {
+                    crate::project::delivered(store, &task, &report, false)?;
                 }
                 Ok(report)
             }
-            "state.captureBatch" if private => self.jobs.capture_batch(store, &task, input),
+            "state.captureBatch" if private => {
+                let board =
+                    crate::implementation::review_target(store, &task, arg(input, "revisionId")?)?;
+                self.jobs.capture_batch(store, &board, input)
+            }
             "state.reviewBatch" if private => {
                 let rid = arg(input, "revisionId")?;
                 let reviews = input["reviews"].as_array().context("Expected reviews")?;
@@ -466,13 +512,30 @@ impl Service {
                     self.evidence(&task, &entry, true)?;
                     entries.push(entry);
                 }
-                store.claimed(tid, claim, None, |t| t.review_cases(rid, &entries))
+                let result = store.claimed(tid, claim, None, |t| {
+                    if t.revision(rid)?.role == "implementation" {
+                        crate::implementation::review_cases(store, t, rid, &entries, true)
+                    } else {
+                        t.review_cases(rid, &entries)
+                    }
+                })?;
+                if crate::implementation::current(&task, rid) {
+                    crate::implementation::refresh_readiness(store, &store.get(tid)?)?;
+                }
+                Ok(result)
             }
             "state.capture" | "preview.capture" | "preview.foundations" if private => {
-                let candidate = crate::reconcile::proposal_task(
-                    &task,
-                    input["revisionId"].as_str().unwrap_or(""),
-                )?;
+                let rid = input["revisionId"]
+                    .as_str()
+                    .or_else(|| {
+                        task.cases
+                            .iter()
+                            .find(|c| input["caseId"] == c.id)?
+                            .revision_id
+                            .as_deref()
+                    })
+                    .context("Choose a revision or case")?;
+                let candidate = crate::implementation::review_target(store, &task, rid)?;
                 self.jobs
                     .capture(store, &candidate, input, op == "preview.foundations")
             }
@@ -558,18 +621,10 @@ impl Service {
             "round.reserve" => store.reserve_round(tid, arg(input, "eventId")?, claim, input),
             "preview.build" => {
                 let rid = arg(input, "revisionId")?;
-                if input["requireScreen"] == true {
-                    store.claimed(tid, claim, Some(rid), |t| {
-                        let r = t.edit(rid)?;
-                        ensure!(r.editable(), "Revision is already built");
-                        if !r.views.iter().any(|v| v == "screen") {
-                            r.views.push("screen".into())
-                        }
-                        Ok(())
-                    })?;
+                if task.revision(rid)?.role == "implementation" {
+                    crate::refresh::ensure_current(store, &task)?;
                 }
-                self.jobs
-                    .build(store, tid, rid, claim, input["editorId"].as_str())
+                self.jobs.build(store, tid, rid, claim, input)
             }
             "job.cancel" => self
                 .jobs
@@ -588,6 +643,9 @@ impl Service {
                     ensure!(t.refresh["status"] != "building", "Refresh is in progress");
                     let pending = t.revision(rid)?.status == "pending";
                     let review = store.record_review(t, input, claim)?;
+                    if review["status"] == "ready" {
+                        crate::implementation::reviewed(t, rid)?;
+                    }
                     trace["complete"] = json!(
                         t.events
                             .iter()
@@ -839,6 +897,7 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
         hosts: crate::hosts::Hosts::default(),
         origins: Default::default(),
         deliveries: Background::default(),
+        verification_starts: Mutex::new(()),
         drain: RwLock::default(),
         previews: Background::default(),
         editor_cleanup: Default::default(),
@@ -898,4 +957,79 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
     );
     let _ = fs::remove_file(info);
     Ok(())
+}
+
+impl Service {
+    fn start_verification(
+        self: &Arc<Self>,
+        task: &Task,
+        input: &Value,
+        private: bool,
+    ) -> Result<Value> {
+        use crate::{delivery, implementation};
+        // A second tab may retry before the first receipt has reached SQLite.
+        // Serialize only registration. The runner owns neither this nor the
+        // checkout lock while installing dependencies and running tests.
+        let _start = self.verification_starts.lock().unwrap();
+        let task = &self.store.get(&task.id)?;
+        let background = input["background"] == true;
+        let client_id = if background {
+            Some(arg(input, "runId")?)
+        } else {
+            None
+        };
+        let key = arg(input, "patchId")?;
+        if let Some(client_id) = client_id {
+            ensure!(
+                task.implementation["patchId"] == key,
+                "Select the prepared implementation patch"
+            );
+            if let Some(previous) = task.implementation["runs"].get(client_id) {
+                ensure!(
+                    previous["patchId"] == key && previous["checkIds"] == input["checkIds"],
+                    "Run ID used for different checks"
+                );
+                let mut observed =
+                    delivery::call(&self.store, task, "patch.inspect", input, private)?;
+                ensure!(
+                    task.implementation["runId"] == previous["runId"],
+                    "Verification was superseded"
+                );
+                observed["runId"] = previous["runId"].clone();
+                return Ok(observed);
+            }
+        }
+        let (report, run) = delivery::start_verification(&self.store, task, input, private)?;
+        let generation = arg(&report, "runId")?.to_owned();
+        let mut receipt = report.clone();
+        receipt["requestedRunId"] = json!(client_id);
+        receipt["requestedChecks"] = input["checkIds"].clone();
+        implementation::record(&self.store, task, "verification.started", &receipt)?;
+        let store = self.store.clone();
+        let task = task.clone();
+        drop(_start);
+        let finish = move || {
+            let completed = delivery::finish_verification(&store, run).and_then(|result| {
+                implementation::record(&store, &task, "verification.finished", &result)?;
+                crate::project::delivered(&store, &task, &result, true)?;
+                Ok(result)
+            });
+            if completed.is_err() {
+                let _ = store.update(&task.id, |t| {
+                    if t.implementation["status"] == "verifying" && t.implementation["runId"] == generation {
+                        implementation::block(t, "Verification interrupted or superseded. Inspect the patch before retrying.");
+                    }
+                    Ok(())
+                });
+            }
+            completed
+        };
+        if !background {
+            return finish();
+        }
+        self.deliveries.spawn(move || {
+            let _ = finish();
+        });
+        Ok(report)
+    }
 }

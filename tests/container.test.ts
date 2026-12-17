@@ -113,8 +113,8 @@ test('AC56 · verification rechecks isolation before running project commands', 
   const result = await p.call('patch.verify',{...ref,patchId,commands})
   assert.equal(existsSync(sentinel),false)
   assert.equal(result.canApply,false)
-  assert.equal(result.checks[1].execution,'container')
-  assert.match(result.checks[1].detail,/Docker/i)
+  assert.equal(result.checks.at(-1).execution,'container')
+  assert.match(result.checks.at(-1).detail,/Docker/i)
   assert.equal((await p.call('task.get',{taskId})).execution,'container')
 })
 
