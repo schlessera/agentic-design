@@ -127,7 +127,9 @@ test('the agent endpoint checks strict inputs before reaching the core and only 
   const mock = async () => { calls++; return {} }
   for (const op of ['task.bind','task.resume','task.refresh','host.next','host.launchPi','decision.set',
     'workspace.url','service.backup','reference.add','reference.import','integration.apply','patch.apply',
-    'patch.verify','round.reserve','preview.build','artifact.export','project.adapt','reviewer.confirm']) {
+    'patch.verify','round.reserve','preview.build','artifact.export','project.adapt','reviewer.confirm',
+    'implementation.request','implementation.reserve','implementation.repair','implementation.resume','implementation.cancel',
+    'implementation.review','verification.plan']) {
     await assert.rejects(agentCall(op,{taskId:'task'},mock),/unavailable/)
   }
   for (const extra of [{trusted:true},{marker:'x'},{command:'x'},{imagePath:'file'},{confirm:true},
@@ -140,9 +142,11 @@ test('the agent endpoint checks strict inputs before reaching the core and only 
   await assert.rejects(agentCall('evidence.read',{taskId,revisionId:'r',observationId:'o'},
     async () => ({imagePath:path})),/evidence path/)
   const response = await agentCall('task.get',{taskId},async () => ({id:taskId,piActivity:{transcript:'private'},
+    implementation:{candidateId:'c',designDir:path,checks:[{argv:['private'],command:['private'],log:path}]},
     events:[{references:[{marker:'private',imagePath:path,screenImagePath:path}]}]}))
   assert.equal(response.piActivity,undefined)
   assert.deepEqual(response.events[0].references,[{}])
+  assert.deepEqual(response.implementation,{candidateId:'c',checks:[{}]})
 })
 
 test('stdio remote MCP forwards only profile calls and emits inline images without reading peer paths', async t => {

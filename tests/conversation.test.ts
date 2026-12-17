@@ -92,6 +92,60 @@ test('Studio waits for an open T3 question and delivers only the original saved 
   assert.ok(!(await p.call('task.get',{taskId:before.id})).autoDelivery)
 })
 
+test('A saved implementation reaches the original CLI thread once with the approved lock intact',async t=>{
+  const p = fixture(t)
+  p.env.DESIGN_STORYBOOK_ADAPTER = 'adapters/explorers/build.ts'
+  writeFileSync(join(p.checkout,'index.html'),'<button>Original</button>')
+  p.configure()
+  const task = await p.call('task.bind',{checkout:p.checkout,trusted:true,delegate:true,
+    story:'auto',brief:'Tighten the label',baseline:false})
+  const taskId = task.id
+  const draft = await p.call('round.reserve',{taskId,eventId:task.events[0].id,requireScreen:true})
+  writeFileSync(join(draft.dir,'index.html'),'<button>Short</button>')
+  const design = {taskId,revisionId:draft.id}
+  const preview = await p.call('preview.build',{...design,editorId:draft.editorId})
+  await p.call('review.record',{...design,...preview.reviewInput,screenPassed:true,note:'Short label fits.'})
+  const lock = await p.call('direction.lock',design)
+  for (const {id:caseId} of lock.cases) {
+    const state = {...design,caseId}
+    const capture = await p.call('state.capture',state)
+    await p.call('state.review',{...state,observationId:capture.observationId,note:'Short label matched.'})
+  }
+  assert.equal(existsSync(p.queue),false)
+  const reviewer = await pair(task.url)
+  const input = {revisionId:design.revisionId,requestId:'approved',scope:{kind:'feature' as const,paths:['index.html']}}
+  await reviewer.requestImplementation(taskId,input)
+  await reviewer.requestImplementation(taskId,input)
+  const active = await reviewer.get(taskId)
+  const events = active.events.filter(e=>e.kind==='implement')
+  assert.equal(events.length,1)
+  await p.waitFor(taskId,events[0].id,'received')
+  const messages = p.messages()
+  assert.equal(messages.length,1)
+  assert.match(messages[0].message,/implementation\.inspect/)
+  assert.match(messages[0].message,new RegExp(events[0].id))
+  assert.doesNotMatch(messages[0].message,/round\.reserve|Tighten the label|index\.html/)
+  assert.equal((await reviewer.get(taskId)).lockedId,design.revisionId)
+  // A deliberate repair must be delivered once, distinct from a retry of the
+  // original handoff. The project still belongs to the same implementation.
+  const editor = await p.call('implementation.reserve',{taskId,requestId:input.requestId})
+  writeFileSync(join(editor.dir,'index.html'),'<button>Short</button>')
+  const built = await p.call('preview.build',{taskId,revisionId:editor.id,
+    editorId:editor.editorId,rationale:'Update the existing label in index.html.'})
+  await p.call('review.record',{taskId,...built.reviewInput,screenPassed:true,note:'Label fits.'})
+  await reviewer.reviewImplementation(taskId,input.requestId,editor.id,false,'Missing assertion')
+  const note = 'Exercise the submit action'
+  await reviewer.resumeImplementation(taskId,input.requestId,note)
+  const resumed = (await reviewer.get(taskId)).events.filter(e=>e.kind==='implement')
+  assert.equal(resumed.length,2)
+  assert.notEqual(resumed[0].id,resumed[1].id)
+  await p.waitFor(taskId,resumed[1].id,'received')
+  assert.equal(p.messages().length,2)
+  assert.match(p.messages()[1].message,new RegExp(resumed[1].id))
+  assert.equal((await reviewer.inspectImplementation(taskId,input.requestId)).repairNote,note)
+  await reviewer.cancelImplementation(taskId,input.requestId)
+})
+
 test('A standalone project remembers the originating checkout and receives Studio feedback through its existing CLI inbox',async t=>{
   const p = fixture(t)
   p.configure()

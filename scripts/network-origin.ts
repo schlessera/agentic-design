@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { z } from 'zod/v4'
-import { agentCall, agentTools, localTools } from './network-agent.ts'
+import { agentCall, agentTools, localDeliveryFields, localTools } from './network-agent.ts'
 import { requestId, type Core } from './network-transport.ts'
 
 export type LocalShare = {id:string, taskId:string, allowApply:boolean}
@@ -9,7 +9,7 @@ export type Work = {kind:'studio'|'agent', op:string, input:Record<string,unknow
 
 const id = z.string().min(1)
 const task = {taskId:id}
-const patch = {...task,revisionId:id,patchId:id,confirm:z.literal(true)}
+const patch = {...task,revisionId:id,candidateId:id.optional(),patchId:id,confirm:z.literal(true)}
 const writes = z.strictObject(patch)
 const comparison = localTools.get('comparison.set')!.inputSchema
 const views = new Set([
@@ -22,9 +22,11 @@ const views = new Set([
 const studio = new Map<string,z.ZodObject>()
 for (const op of ['task.changes','task.refresh','feedback.submit','direction.lock','direction.unlock',
   'state.inventory','state.review','evidence.read','policy.get','reference.read','reference.list','reference.use',
+  'implementation.request','implementation.inspect','implementation.resume','implementation.cancel',
   'patch.prepare','patch.inspect','patch.verify','artifact.export'])
   studio.set(op,localTools.get(op)!.inputSchema)
 studio.set('task.get',z.strictObject({...task,watch:z.literal(false).optional()}))
+studio.set('implementation.review',z.strictObject({...task,requestId:id,candidateId:id,passed:z.boolean(),note:id}))
 studio.set('decision.set',z.strictObject({...task,decision:z.enum(['agent','reviewer'])}))
 studio.set('comparison.set',comparison.extend({
   step:z.string().nullish(), selection:z.record(z.string(),z.unknown()).nullish(),
@@ -52,7 +54,8 @@ const preview = /^http:\/\/([a-f0-9]{32})\.localhost:(\d+)(\/(?!\/)[^\\\r\n]*)$/
 const maxAsset = 32 * 1024 * 1024
 const localFields = new Set([
   'marker','listenerKey','handoff','claimId','token','imagePath','screenImagePath','workingCopy',
-  'originCheckout','editorId','dir','sourceDir','patchPath','diffPath','checkLogs','piActivity','attempt','preview','screenPreview','integration','reconciliation',
+  'originCheckout','dir','piActivity','attempt','preview','screenPreview','integration','reconciliation',
+  ...localDeliveryFields,
   'url','screenUrl','previewUrl','downloadUrl',
 ])
 

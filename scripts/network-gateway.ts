@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { announceGateway, Devices, type Device, type Profile } from './network-auth.ts'
-import { agentCall, agentTools } from './network-agent.ts'
+import { agentCall, agentTools, localDeliveryFields } from './network-agent.ts'
 import { BuildServer } from './network-build-server.ts'
 import { failure, record } from './network-logs.ts'
 import { Relay } from './network-relay.ts'
@@ -30,6 +30,7 @@ const operations = new Set([
   'decision.set','state.inventory','state.review','observation.record','evidence.read','policy.get',
   'reference.add','reference.list','reference.read','reference.use','reference.save','reference.library','reference.import',
   'patch.prepare','patch.inspect','patch.verify','patch.apply','patch.undo','artifact.export',
+  'implementation.request','implementation.inspect','implementation.resume','implementation.cancel','implementation.review',
   'feature.inspect','feature.borrow','reconciliation.propose','reconciliation.inspect','reconciliation.accept',
 ])
 
@@ -107,7 +108,7 @@ class Assets {
 function adapt(result:any, op:string, preview:string|undefined, origin:string,
   source?:{assets:Assets,device:Device,port:number}, share?:string) {
   const clean = (key:string,value:any) => {
-    if (['marker','listenerKey','imagePath','screenImagePath'].includes(key)) return undefined
+    if (localDeliveryFields.has(key) || ['marker','listenerKey','imagePath','screenImagePath'].includes(key)) return undefined
     if (typeof value !== 'string' || !['url','screenUrl','previewUrl'].includes(key)) return value
     const match = share ? workerPreview.exec(value) : source ? localPreview.exec(value) : /^https:\/\/([a-f0-9]{32})\.preview\.invalid()(\/.*)$/.exec(value)
     if (share && (!match || result.worker?.online === false)) return undefined

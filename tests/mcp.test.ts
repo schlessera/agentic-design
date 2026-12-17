@@ -58,8 +58,14 @@ test('stdio MCP and CLI share tasks, receipts and rendered evidence without gran
   const {tools} = await client.listTools()
   const byName = new Map(tools.map(tool => [tool.name, tool]))
   assert.deepEqual(byName.get('design_direction_lock')?.inputSchema.required, ['taskId','revisionId'])
-  for (const name of ['round_reserve','state_inventory','comparison_set','patch_prepare','patch_verify','artifact_export'])
+  for (const name of ['round_reserve','state_inventory','comparison_set','patch_prepare','patch_verify','artifact_export',
+    'implementation_request','implementation_inspect','implementation_reserve','implementation_repair','implementation_cancel','implementation_resume'])
     assert.ok(byName.has('design_' + name))
+  assert.ok(byName.get('design_patch_verify')?.inputSchema.properties?.checkIds)
+  assert.ok(byName.get('design_patch_verify')?.inputSchema.properties?.claimId)
+  assert.ok(byName.get('design_patch_cancel')?.inputSchema.properties?.runId)
+  assert.ok(byName.get('design_patch_prepare')?.inputSchema.properties?.candidateId)
+  assert.equal((await call('design_patch_verify', {taskId, revisionId:'r', patchId:'p', commands:[['npm','test']]})).isError,true)
   assert.ok(byName.get('design_feedback_submit')?.inputSchema.properties?.references)
   assert.ok(byName.get('design_feedback_submit')?.inputSchema.properties?.count)
   const tasks = await call('design_task_list', {})
@@ -119,7 +125,8 @@ test('stdio MCP and CLI share tasks, receipts and rendered evidence without gran
   assert.equal(lock.isError, true)
   assert.match(JSON.stringify(lock.content), /reviewer/i)
   assert.equal((await call('design_feedback_submit', {...input, count:0})).isError, true)
-  for (const operation of ['task.bind','task.resume','workspace.url','workspace.embed','host.connect','patch.apply','patch.undo'])
+  for (const operation of ['task.bind','task.resume','workspace.url','workspace.embed','host.connect','patch.apply','patch.undo',
+    'verification.plan','implementation.review'])
     assert.equal((await call('design_call', {operation, input:{taskId}})).isError, true)
   for (const args of [{...input, trusted:true},{...input, authorize:true}]) {
     assert.equal((await call('design_feedback_submit', args)).isError, true)
@@ -132,9 +139,11 @@ test('MCP compact receipts, scoped discovery, labelled unique images and full hi
   t.after(()=>p.cleanup())
   p.env.DESIGN_STORYBOOK_ADAPTER='adapters/explorers/build.ts'
   writeFileSync(resolve(p.checkout,'index.html'),'<button>Original</button>')
-  const task=await p.call('task.bind',{checkout:p.checkout,trusted:true,delegate:true,
+  const host={host:'pi',sessionId:'mcp',marker:'bound'}
+  const task=await p.call('task.bind',{...host,checkout:p.checkout,trusted:true,delegate:true,
     story:'auto',brief:'Tighten the label',baseline:false})
   const taskId=task.id
+  const {claimId}=await p.call('host.connect',{...host,taskId})
   const client=new Client({name:'compact-fixture',version:'1'})
   await client.connect(new StdioClientTransport({command:p.env.DESIGN_BIN,args:['mcp'],cwd:p.checkout,
     env:{DESIGN_HOME:p.env.DESIGN_HOME}}))
@@ -150,22 +159,24 @@ test('MCP compact receipts, scoped discovery, labelled unique images and full hi
   const list=await call('task_list',{})
   assert.equal(list.row.tasks[0].brief,'Tighten the label')
   assert.ok(!list.row.tasks[0].revisions)
-  const {row:slot}=await call('round_reserve',{taskId,eventId:task.events[0].id,requireScreen:true})
+  const {row:slot}=await call('round_reserve',{taskId,claimId,eventId:task.events[0].id,requireScreen:true})
   writeFileSync(resolve(slot.dir,'index.html'),'<button>Label</button>')
-  const ref={taskId,revisionId:slot.id}
+  const ref={taskId,claimId,revisionId:slot.id}
   const {row:built,images}=await call('preview_build',{...ref,editorId:slot.editorId})
   assert.equal(images.length,1)
   assert.equal(built.screenSameImageAs,built.observationId)
   assert.notEqual(built.screenObservationId,built.observationId)
   const {row:pending}=await call('task_get')
   assert.deepEqual(pending.revisions.at(-1).reviewInput,built.reviewInput)
-  await call('review_record',{taskId,...built.reviewInput,screenPassed:true,note:'Fitted label'})
+  await call('review_record',{taskId,claimId,...built.reviewInput,screenPassed:true,note:'Fitted label'})
   const {row:lock}=await call('direction_lock',ref)
   assert.equal(lock.lockedId,slot.id)
   assert.ok(!lock.revisions)
   const cases=Array.from({length:12},(_,i)=>({id:'case-'+i,title:'Label '+i}))
-  const {row:inventory}=await call('state_inventory',{taskId,cases})
+  const {row:inventory}=await call('state_inventory',{taskId,claimId,cases})
   assert.ok(!inventory.events)
+  assert.ok((await call('preview_capture',ref)).row.observationId)
+  assert.ok((await call('state_capture',{...ref,caseId:cases[0].id})).row.observationId)
   const {row:captures,images:batch}=await call('state_captureBatch',{...ref,caseIds:inventory.cases.map((c:any)=>c.id)})
   assert.equal(batch.length,1)
   const [first,...rest]=captures.results.map(({caseId,observationId}:any)=>({caseId,observationId,note:'Fits',passed:true}))
