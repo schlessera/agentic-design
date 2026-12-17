@@ -127,6 +127,7 @@ function decide(compatible: boolean) {
         <template v-if="proposal?.status">
           <p v-if="proposal.status === 'accepted'"><Check /> Accepted. {{ owner?.name }} owns the combined patch.</p>
           <p v-if="proposal.patchId">Combined patch <code>{{ proposal.patchId }}</code></p>
+          <p v-else-if="proposal.reconciliationId">Combination <code>{{ proposal.reconciliationId }}</code> awaits implementation.</p>
           <p v-if="proposal.status === 'conflict'" class="warning">Both original locks remain in place.</p>
           <p v-if="proposal.reason">{{ proposal.reason }}</p>
           <p v-if="proposal.status === 'proposed'">

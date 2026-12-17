@@ -1,3 +1,4 @@
+import { adopt, labelCheck } from './implementation-fixture.ts'
 import {execFileSync} from 'node:child_process'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
@@ -101,18 +102,16 @@ test('AC27, AC28 and AC42 · application, verification, restart and reversal pre
   assert.equal(readFileSync(join(draft.integration.original.sourceDir,"picker.txt"),"utf8"),"Save page")
   await p.ready(draft.id)
   const adapted=await run(draft,'Save page to journals')
-  const plan=await p.call('patch.prepare',adapted)
-  const ref={...adapted,patchId:plan.patchId}
-  const commands=[['node','-e',"process.exit(require('node:fs').readFileSync('picker.txt','utf8')==='Save page to journals'?0:1)"]]
+  const {checkIds,...ref}=await adopt(p.call,adapted,[labelCheck('picker.txt','Save page to journals')])
   const user=await reviewer(draft.url)
-  assert.ok((await p.call('patch.verify',{...ref,commands})).canApply)
+  assert.ok((await p.call('patch.verify',{...ref,checkIds})).canApply)
   await user.call('patch.apply',{...ref,confirm:true})
   const source=()=>p.call('task.get',{taskId:original.taskId})
   assert.equal((await source()).integration.active,false)
   const failed=await p.call('patch.verify',{...ref,commands:[['node','-e','process.exit(2)']]})
   assert.equal(failed.destinationVerified,false)
   assert.equal((await source()).integration.active,false)
-  const passed=await p.call('patch.verify',{...ref,commands})
+  const passed=await p.call('patch.verify',{...ref,checkIds})
   assert.equal(passed.destinationVerified,true)
   p.stop()
   assert.equal((await source()).integration.active,true)

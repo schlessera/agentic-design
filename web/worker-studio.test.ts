@@ -22,7 +22,11 @@ test('Studio preserves live edits and patch attribution while a worker reconnect
     id, worker, host:'cli', sessionId:'session', mode:'temporary', checkout:'/work/editor',
     connected:false, policy:'reported', delegation:'none', decision:'reviewer', reserved:false,
     permissions:[], story:'picker', events:[], lockedId:'revision',
-    revisions:[{id:'revision',label:'1a',status:'ready',observations:[]}],
+    implementationVersion:1,
+    implementation:{requestId:'requested',revisionId:'revision',candidateId:'candidate',status:'verified',
+      patchId,planId:'checks',checkIds:['picker'],scope:{kind:'component',paths:['picker.ts']},cases:[],attempts:1,maxAttempts:2},
+    revisions:[{id:'revision',label:'1a',status:'ready',observations:[]},
+      {id:'candidate',role:'implementation',label:'Implementation',status:'ready',observations:[]}],
   }
   const unexpected:string[] = []
   const submissions:object[] = []
@@ -60,7 +64,10 @@ test('Studio preserves live edits and patch attribution while a worker reconnect
         return send(task)
       }
       case '/api/patch.inspect':
-      case '/api/patch.prepare': return send({
+        assert.equal(input.candidateId,'candidate')
+        assert.equal(input.patchId,patchId)
+        return send({
+        candidateId:'candidate',planId:'checks',checkIds:['picker'],
         patchId,revisionId:'revision',destination:task.checkout,status:'verified',
         files:[],checks:[],disputed:['picker.ts'],canApply:true,
       })

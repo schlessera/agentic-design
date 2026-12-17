@@ -111,7 +111,7 @@ function delay() {
   // separate interaction signals and workers maintain their own leases.
   if (document.hidden) return server ? 60_000 : 15_000
   if (error.value || current?.worker?.online === false) return 4000
-  if (current?.refresh?.status === 'building' || current?.revisions.some(r=>r.status === 'building') ||
+  if (current?.refresh?.status === 'building' || current?.implementation?.status === 'verifying' || current?.revisions.some(r=>r.status === 'building') ||
       (current?.connected || current?.autoDelivery) && current.events.some(e=>e.status !== 'acted')) return 1200
   return Math.min(8000,1200 * 2 ** Math.min(idle,3))
 }

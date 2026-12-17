@@ -3,7 +3,7 @@ import { selectedPreview } from '../sdk/explorer.ts'
 import { current } from './labels'
 
 export function activeRevisions(task: Task) {
-  return task.revisions.filter(r => (!r.caseId || r.status === 'ready') && !r.superseded && (!current(r) || task.baseline !== false))
+  return task.revisions.filter(r => r.role !== 'implementation' && (!r.caseId || r.status === 'ready') && !r.superseded && (!current(r) || task.baseline !== false))
 }
 
 export function roundOf(revision: Revision) {

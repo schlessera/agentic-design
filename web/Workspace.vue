@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowUp, Check, CheckCheck, ChevronDown, CircleAlert, CornerDownRight, Image as ImageIcon, ImageOff,
   Info, LoaderCircle, MessageSquare, RefreshCw, ScanLine, Sparkles, X, Plus, LockKeyhole,
-  Download, FileDiff, LayoutGrid, PanelsTopLeft, Link2, LockKeyholeOpen, Images, Unplug, Server, FolderGit2,
+  Download, FileDiff, LayoutGrid, PanelsTopLeft, Link2, LockKeyholeOpen, Images, Unplug, Server, FolderGit2, CodeXml,
 } from '@lucide/vue'
 import type { AgentCandidate, Artifact, ComparisonSettings, DesignClient, ExportInput, Feedback, Material, Observation, ObservationContext, Reference, Revision, Task } from '../sdk/client'
 import Comparison from './Comparison.vue'
@@ -12,6 +12,7 @@ import Adaptation from './Adaptation.vue'
 import Materials from './Materials.vue'
 import FeatureTasks from './FeatureTasks.vue'
 import PatchReview from './PatchReview.vue'
+import Implementation from './Implementation.vue'
 import StatePanel from './StatePanel.vue'
 import { activeRevisions, groups, settings, stepUrl, type Tile } from './board'
 import { builtOn, current, evidenceLabels, hostNames, message } from './labels'
@@ -38,7 +39,7 @@ const stateBoard = ref<InstanceType<typeof Comparison>>()
 const materials = ref<InstanceType<typeof Materials>>()
 const related = ref<InstanceType<typeof FeatureTasks>>()
 const modeKey = 'design.board.' + props.task.id
-type Mode = 'explore' | 'states' | 'review'
+type Mode = 'explore' | 'states' | 'implement' | 'review'
 const mode = ref<Mode>(sessionStorage.getItem(modeKey) === 'states' && props.task.lockedId ? 'states' : 'explore')
 track('open')
 watch(mode, value => track(value))
@@ -128,7 +129,7 @@ const alternatives = computed(() => revisions.value.filter(r => !current(r)))
 const selected = computed(() => revision(revisionId.value))
 const evidence = computed(() => selected.value?.observations ?? [])
 const evidenceImage = computed(() => observation.value && props.client.imageUrl(observation.value))
-const result = (id?: string) => props.task.revisions.find(r => r.id === id && r.status === 'ready')
+const result = (id?: string) => props.task.revisions.find(r => r.id === id && r.status === 'ready' && r.role !== 'implementation')
 const events = computed(() => props.task.events.map(event => {
   const source = revision(event.revisionId)
   return {
@@ -571,6 +572,7 @@ function edit() {
           <LayoutGrid /> States
           <span v-if="pendingCases.length" class="counter">{{ pendingCases.length }}</span>
         </button>
+        <button v-if="!task.standalone" :disabled="!locked" :aria-pressed="mode === 'implement'" title="Implement the approved design" @click="mode = 'implement'"><CodeXml /> Implement</button>
         <button :disabled="!locked" :aria-pressed="mode === 'review'" title="Review code changes" @click="mode = 'review'"><FileDiff /> Review</button>
         <div class="board-actions">
           <button v-if="mode === 'explore' && selected && !current(selected) && selected.id !== locked?.id && !selected.superseded"
@@ -620,8 +622,10 @@ function edit() {
           @visit="visitCase" @refresh="emit('refresh')" />
         <Comparison v-if="cases.length" ref="stateBoard" v-show="mode === 'states'" :active="!offline && mode === 'states'"
           :task="task" state-mode :case-id="caseId" :capturing="capturing" :track="track" @capture="capture" @activate="activate" />
+        <Implementation v-if="mode === 'implement'" :key="locked.id" :task="task" :design="locked" :client="client"
+          @states="mode = 'states'" @review="mode = 'review'" @refresh="emit('refresh')" />
         <PatchReview v-if="mode === 'review'" :key="locked.id" :task="task" :revision="locked" :client="client" :server="server"
-          @states="mode = 'states'" @refresh="emit('refresh')" />
+          @states="mode = 'states'" @implement="mode = 'implement'" @refresh="emit('refresh')" />
       </template>
     </div>
     <button v-if="!panelOpen" class="open-chat primary" @click="panelOpen = true">
@@ -714,7 +718,7 @@ function edit() {
         <template v-for="event in events" :key="event.id">
           <article class="request">
             <div class="byline">
-              {{ event.kind === 'brief' ? 'Your brief' : ['verify','recheck'].includes(event.kind) ? 'Verification' : 'You' }}
+              {{ event.kind === 'brief' ? 'Your brief' : event.kind === 'implement' ? 'Implementation' : ['verify','recheck'].includes(event.kind) ? 'Verification' : 'You' }}
               <button v-if="event.source" class="tag" :disabled="offline" @click="revisit({revisionId:event.source.id,observationId:event.observationId,view:event.view}, event.comparison)">
                 {{ describeRevision(event.source) }} {{ event.region }}
               </button>
