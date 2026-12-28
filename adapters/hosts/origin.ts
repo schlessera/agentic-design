@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import metadata from "../../package.json" with { type: "json" };
 import { BindingError, checkTask, deliveryKey, type Task } from "./inbox.ts";
-import { outsideAgent, supportedAgent, waitingForInput, type ThreadPage } from "./t3.ts";
+import { outsideAgent, stillQueued, supportedAgent, waitingForInput, type ThreadPage } from "./t3.ts";
 
 type Request = {
   profile: { environmentId: string; projectId: string; url: string; npx: boolean };
@@ -63,7 +63,14 @@ async function deliver({ profile, task, event, queued, cursor }: Request) {
   }
   const state = await inspect();
   if (state === "received" || state === "queued") return state;
-  if (queued) return "queued";
+  if (queued) {
+    // The message can start between the two reads, so read the thread again.
+    if (await stillQueued(tools, target, key)) return "queued";
+    await delay(1000);
+    const latest = await inspect();
+    if (latest) return latest;
+    throw new BindingError("The queued request was removed in T3");
+  }
   if (state === "waiting") return state;
   console.log("ready " + cursor);
   if ((await lines.next()).value !== "send") return "paused";

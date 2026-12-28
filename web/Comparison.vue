@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch, wat
 import { createViewport, definePrimitive } from '@ui-sdk/core'
 import {
   Aperture, Camera, Check, ChevronDown, ChevronUp, CircleAlert, Expand, GitFork, Hand,
-  Link2, LoaderCircle, LockKeyhole, Minus, Monitor, Moon, MousePointer2, Plus, Scan,
+  Link2, LoaderCircle, LockKeyhole, Minus, Monitor, Moon, MousePointer2, Plus, RotateCcw, Scan,
   ScanSearch, ShieldCheck, Smartphone, Sun, Unlink, ListTree, Palette,
 } from '@lucide/vue'
 import type { ComparisonSettings, ObservationContext, Revision, Story, Task, Theme } from '../sdk/client'
@@ -277,19 +277,40 @@ const selectionResult = computed(() => {
 // Record only observed or acknowledged actions on this particular document.
 // The export worker applies its fixture first, then these additional actions.
 const actions = new Map<string, PreviewAction[]>()
+const replayLimit = 40
+// A case is reviewed with its own steps only, and an export replays a limited
+// number. Offer a fresh preview once a tile shows something else.
+const resettable = ref(new Set<string>())
 function remember(key: string, action: PreviewAction) {
   const trace = actions.get(key) ?? []
-  if (trace.length <= 40) trace.push(action)
+  if (trace.length <= replayLimit) trace.push(action)
   actions.set(key,trace)
+  if (props.stateMode || trace.length > replayLimit) resettable.value.add(key)
 }
 function actionsById(ids: string[]) {
   const result:Record<string,PreviewAction[]> = Object.create(null)
   for (const id of ids) {
     if (queues.has(id)) throw new Error('Wait for the previews to finish matching before exporting.')
     const trace = actions.get(id)
-    if (trace?.length) result[id] = trace
+    if (!trace?.length) continue
+    const tile = tiles.value.find(t => t.key === id)
+    if (trace.length + (tile?.state?.steps?.length ?? 0) > replayLimit)
+      throw new Error('Reset ' + (tile?.label ?? 'the preview') + ' before exporting. It has too many interactions to replay.')
+    result[id] = trace
   }
   return result
+}
+const resets = ref(new Map<string, number>())
+const frameKey = (tile: Tile) => mountId(tile) + '\n' + (resets.value.get(tile.key) ?? 0)
+function reset(tile: Tile) {
+  const group = groupKey(tile)
+  const synced = controls.value.sync && !props.stateMode
+  // The other previews would replay the same interactions in this one.
+  if (synced) history.delete(group)
+  for (const target of synced ? tiles.value.filter(t => groupKey(t) === group) : [tile]) {
+    detach(target.key)
+    resets.value.set(target.key, (resets.value.get(target.key) ?? 0) + 1)
+  }
 }
 // Replaying only the final click would skip a disclosure or a previous step.
 // Keep a bounded sequence per round and example, and wait for each result
@@ -318,6 +339,7 @@ function detach(key: string) {
   mismatches.delete(key)
   restored.value.delete(key)
   actions.delete(key)
+  resettable.value.delete(key)
   replayed.value.delete(key)
   queues.delete(key)
 }
@@ -389,7 +411,7 @@ function attach(event: Event, tile: Tile) {
       // Storybook re-renders on every globals update, even an unchanged one.
       if (mounted.theme && mounted.theme !== sources.get(mount)?.theme) bridge.theme(mounted.theme)
       if (mounted.state?.steps?.length) {
-        if (mounted.state.steps.length > 40) warn('Too many interactions to restore')
+        if (mounted.state.steps.length > replayLimit) warn('Too many interactions to restore')
         else enqueue(key, mounted.state.steps)
         return
       }
@@ -430,7 +452,11 @@ function attach(event: Event, tile: Tile) {
     synced(success) {
       const queue = queues.get(key)
       if (!queue) return
-      if (!success) { queues.delete(key); return }
+      if (!success) {
+        queues.delete(key)
+        if (props.stateMode) resettable.value.add(key)
+        return
+      }
       const action = queue.shift()
       if (action && !props.stateMode) remember(key,action)
       if (queue.length) return bridge.send(queue[0], props.stateMode)
@@ -588,7 +614,8 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
         :style="{ transform: 'translate(' + x + 'px,' + y + 'px)', width: w + 'px', height: h + 'px' }">
         <header class="tile-bar">
           <button v-if="tile.revision || tile.state" class="tile-name" :disabled="!tile.state && !tile.url"
-            :title="tile.title || tile.label" :aria-label="'Reference ' + tile.label" @click="emit('activate', tile)">
+            :title="tile.title || tile.label" :aria-label="'Reference ' + tile.label"
+            :aria-pressed="(stateMode ? caseId : reference) === tile.key" @click="emit('activate', tile)">
             <span :class="tile.baseline || tile.state || task.options?.archive ? 'tile-label' : 'code'">{{ tile.label }}</span>
             <span v-if="tile.title" class="tile-label secondary-title">{{ tile.title }}</span>
             <LockKeyhole v-if="!stateMode && task.lockedId === tile.key" class="locked-icon" aria-label="Locked" />
@@ -597,6 +624,8 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
           <span v-else-if="tile.original" class="tile-label">{{ tile.label }}</span>
           <template v-else><span class="code">1a</span><span class="tile-label">Round 1</span></template>
           <div class="tile-controls">
+            <button v-if="resettable.has(tile.key)" class="icon" :aria-label="'Reset ' + tile.label"
+              title="Undo interactions in this preview" @click="reset(tile)"><RotateCcw /></button>
             <button v-if="tile.url && !tile.original && !task.options?.archive" class="icon camera" :disabled="!!capturing || !canCapture(tile)"
               :aria-label="'Capture ' + (tile.baseline ? 'Current' : tile.label)" title="Capture this view for feedback"
               @pointerdown.prevent @click="capture(tile)">
@@ -607,7 +636,7 @@ watch(() => !!tiles.value.length, () => nextTick(resizeBoard))
           </div>
         </header>
         <div class="window">
-          <iframe v-if="tile.url && live" v-timing="tile.revision?.id" :key="mountId(tile)" :src="frameSrc(tile)" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
+          <iframe v-if="tile.url && live" v-timing="tile.revision?.id" :key="frameKey(tile)" :src="frameSrc(tile)" :data-revision-id="tile.revision?.id" :data-case-id="tile.state?.id"
             :width="tile.width" :height="tile.height" :style="{transform: 'scale(' + zoom + ')',
               colorScheme: tile.theme === 'system' ? 'light dark' : tile.theme, backgroundColor: tile.theme ? 'Canvas' : undefined}"
             :title="(tile.baseline && !tile.original ? 'Current' : tile.label) + ' preview'" sandbox="allow-scripts allow-same-origin"

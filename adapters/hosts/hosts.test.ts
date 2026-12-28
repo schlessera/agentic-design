@@ -213,6 +213,92 @@ test("Pi includes the primary capture followed by each distinct available visual
   assert.equal(delivered, 1);
 });
 
+test("T3 offers a removed queued message once more under a new ID, then leaves it saved", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const thread = {
+    threadId: "thread", projectId: "project", providerInstanceId: "codex",
+    status: "running", pendingRequestCount: 0, worktreePath: process.cwd(),
+  };
+  const items = [{ sourceThreadId: "thread", type: "user_message", visibility: "local", status: "completed", text: marker(task) }];
+  const queue = Array.from({ length: 3 }, (_, i) => ({ text: "Something else " + i }));
+  const keys: string[] = [];
+  let access = true;
+  const tools: Tools = async <T>(name: string, input: object) => {
+    if (name === "t3_project_read") return { id: "project" } as T;
+    if (name === "t3_thread_read") return { thread, items } as T;
+    const args = input as { clientRequestId: string; message: string; cursor?: number };
+    if (name === "t3_queue") {
+      if (!access) throw new Error("No permission");
+      const start = args.cursor ?? 0;
+      return { items: queue.slice(start, start + 2), nextCursor: start + 2 < queue.length ? start + 2 : null } as T;
+    }
+    keys.push(args.clientRequestId);
+    queue.push({ text: args.message.slice(0, 1000) });
+    return { delivery: "queued", threadId: "thread" } as T;
+  };
+  const rpc: Call = async <T>(name: string) => (name === "host.connect" ? { connectionId: "a" } : { event }) as T;
+  const inbox = await connect(task, t3Destination(task, "env", "project", tools), rpc);
+  const key = deliveryKey(task, event);
+  await inbox.poll();
+  t.mock.timers.tick(3_600_000);
+  await inbox.poll();
+  assert.deepEqual(keys, [key], "A long wait in the queue is not a removal");
+  queue.pop();
+  await inbox.poll();
+  t.mock.timers.tick(29_999);
+  await inbox.poll();
+  assert.equal(keys.length, 1);
+  access = false;
+  t.mock.timers.tick(1);
+  await inbox.poll();
+  assert.equal(keys.length, 1, "Without queue access the message may still be waiting");
+  access = true;
+  await inbox.poll();
+  t.mock.timers.tick(30_000);
+  await inbox.poll();
+  assert.deepEqual(keys, [key, key + "-2"]);
+  queue.pop();
+  await inbox.poll();
+  t.mock.timers.tick(30_000);
+  await assert.rejects(inbox.poll(), /removed from the queue twice/);
+  await assert.rejects(inbox.poll(), /removed from the queue twice/);
+  assert.equal(keys.length, 2);
+  assert.equal(inbox.closed, false);
+});
+
+test("Pi offers a message again after Escape emptied the queue, but not while the agent works", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const piTask = { ...task, host: "pi" as const };
+  let idle = false;
+  let pending = false;
+  let injected = 0;
+  const ctx: Parameters<typeof piDestination>[2] = {
+    sessionManager: {
+      getBranch: () => [{ type: "custom", customType: "agentic-design.binding", data: piTask }],
+      getSessionId: () => task.sessionId, getCwd: () => task.checkout,
+    },
+    ui: { notify: () => {} }, isIdle: () => idle, hasPendingMessages: () => pending,
+  };
+  const dest = piDestination(piTask, { sendUserMessage() { injected++; pending = true; } }, ctx, () => true);
+  const phases: string[] = [];
+  const poll = async (ms = 0) => {
+    t.mock.timers.tick(ms);
+    assert.equal(await dest.deliver(event, undefined, phase => phases.push(phase)), false);
+    return injected;
+  };
+  assert.equal(await poll(), 1);
+  assert.equal(await poll(60_000), 1);
+  pending = false;
+  assert.equal(await poll(60_000), 1, "The agent may have just taken the message");
+  idle = true;
+  assert.equal(await poll(), 1);
+  assert.equal(await poll(30_000), 2);
+  pending = false;
+  await poll();
+  assert.equal(await poll(30_000), 2);
+  assert.deepEqual(phases, ["queued", "queued", "removed"]);
+});
+
 test("T3 never queues after disconnect or takeover during a history read", async () => {
   for (const reason of ["closed", "superseded"]) {
     let entered!: () => void, release!: () => void;

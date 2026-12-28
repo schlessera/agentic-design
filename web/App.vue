@@ -72,6 +72,8 @@ const ready = ref(false)
 const error = ref('')
 const panelOpen = ref(!matchMedia('(max-width: 860px)').matches)
 const story = computed(() => title(task.value?.story ?? ''))
+const reachable = computed(() => !!task.value && !error.value && task.value.worker?.online !== false &&
+  (task.value.connected || !!task.value.autoDelivery))
 const taskLabel = (t: ProjectRow) => t.worker ? t.worker.name + ' · ' + project(t) : project(t)
 
 let timer: ReturnType<typeof setTimeout>
@@ -305,8 +307,9 @@ onUnmounted(() => {
     <template v-if="task && client">
       <div class="story" :title="task.story">{{ story[0] }} <span v-if="story[1]">/</span> {{ story[1] }}</div>
       <span class="connection" :title="task.sessionId">
-        <i :class="{ online: (task.connected || task.autoDelivery) && task.worker?.online !== false && !error }"></i>
-        {{ task.autoDelivery ? 'T3 inbox' : hostNames[task.host] }}
+        <i :class="{ online: reachable }"></i>
+        <span class="host">{{ task.autoDelivery ? 'T3 inbox' : hostNames[task.host] }}</span>
+        <small>{{ reachable ? 'Connected' : 'Not connected' }}</small>
       </span>
       <AgentMenu v-if="!task.options?.archive" :key="task.id" :server="server" :client="client" :task="task" @refresh="refresh()" />
       <button class="icon" aria-label="Toggle conversation" title="Toggle conversation"
@@ -355,6 +358,7 @@ onUnmounted(() => {
 .connection ~ .forget, .updates + .forget { margin-left: 0 }
 @media (max-width: 640px) {
   .app-bar { position: relative }
+  .connection .host { display: none }
 }
 @media (max-width: 550px) {
   .app-bar:has(.forget) { gap: 3px; padding: 0 6px }

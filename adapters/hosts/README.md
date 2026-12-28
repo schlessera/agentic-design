@@ -85,7 +85,7 @@ node -e 'console.log(JSON.stringify({
 node "$APP/adapters/hosts/t3.ts" "$TASK" "$ENVIRONMENT" "$PROJECT" -- mcp-remote "$T3_MCP_URL"
 ```
 
-The adapter calls `t3_project_read`, `t3_thread_read`, and `t3_thread_send` with explicit queue and stable client request IDs (it fails setup rather than falling back to generic sends that could answer an unrelated pending question). Replace `temporary` with `persistent` and run under your own process supervisor for long-lived tasks. The adapter installs no background service, changes no T3 settings, and never creates or unarchives threads.
+The adapter calls `t3_project_read`, `t3_thread_read`, and `t3_thread_send` with explicit queue and stable client request IDs (it fails setup rather than falling back to generic sends that could answer an unrelated pending question). It also reads `t3_queue` when available, to notice a request that you removed from the queue before the agent read it. Replace `temporary` with `persistent` and run under your own process supervisor for long-lived tasks. The adapter installs no background service, changes no T3 settings, and never creates or unarchives threads.
 
 </details>
 

@@ -1,9 +1,11 @@
 // Local, static input analysis. All decisions about changes use the baseline's
 // package boundaries. A candidate cannot relax those rules by editing a manifest.
 import { readFileSync } from 'node:fs'
+import { isBuiltin } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse as parseVue } from 'vue/compiler-sfc'
+import { aliases, resembles, resolveFile } from './aliases.ts'
 import { discover, type Package } from './discover.ts'
 import { checkStory, parseModule, walk } from './story-scope.ts'
 
@@ -89,14 +91,16 @@ function exported(pkg:Package, key:string) {
   return pkg.exports.includes(patterns[0])
 }
 
-function checkEdge(file:string, spec:string, owner:Package, target:Package) {
+function checkEdge(file:string, spec:string, owner:Package, target:Package, path?:string) {
   if (fixture.test(file)) return
   if (/^(?:@storybook\/|storybook(?:\/|$)|@histoire\/|histoire(?:\/|$))/.test(spec))
     throw new Error('Explorer tooling belongs in a story or test')
-  if (spec.startsWith('.') && fixture.test(join(dirname(file),spec))) throw new Error('Production imports a story or test')
+  if (path && fixture.test(path)) throw new Error('Production imports a story or test')
   if (owner.path === target.path) return
   if (target.application && !owner.application) throw new Error('A library cannot import an application')
   if (spec.startsWith('.')) throw new Error('Use a public package export instead of a cross-package path')
+  // The project configured this route between its packages. It still needs review.
+  if (path) return
   if (!owner.dependencies.includes(target.name)) throw new Error('Undeclared runtime dependency on ' + target.name)
   const key = '.'+spec.slice(target.name.length)
   if (!exported(target,key) || (!target.exports && /^\.\/src\//.test(key))) throw new Error('Private package entry ' + spec)
@@ -117,6 +121,9 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
   const touched = new Set([...changed].map(file => owner(file)))
   const sources = [...new Set([...modules,...after])]
   const files = validateOnly ? [...changed].filter(file => sourceFile.test(file)) : sources
+  const exists = (file:string) => after.has(file) || modules.has(file)
+  const resolveAlias = aliases(base,packages,exists)
+  const unresolved = new Map<string,Set<string>>()
   let dependencyChange = false
   for (const file of files) {
     const pkg = owner(file)
@@ -150,31 +157,38 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
       const added = edited && (!old.imports.has(spec) || (current.imports.get(spec) && !old.imports.get(spec)))
       let target = pkg
       let referenced:string | undefined
+      let path:string | undefined
       if (spec.startsWith('.')) {
-        const path = join(dirname(file),spec)
+        path = join(dirname(file),spec)
         if (path === '..' || path.startsWith('../')) {
           if (added) problem('Import escapes the repository: '+spec)
           continue
         }
         target = owner(path)
-        const stem = path.replace(/\.js$/,'')
-        for (const suffix of ['', '.tsx','.ts','.jsx','.js','.vue','.css','/index.ts','/index.tsx','/index.js']) {
-          if (after.has(stem+suffix) || modules.has(stem+suffix)) { referenced = stem+suffix; break }
-        }
+        referenced = resolveFile(path,exists)
         if (!referenced && changed.has(path)) referenced = path
         if (!referenced && added) warnings.add('Unresolved local dependency '+spec+' in '+file)
       } else {
         const name = spec.split('/').slice(0,spec.startsWith('@') ? 2 : 1).join('/')
         const matched = packages.filter(p => p.manifest && p.name === name)
         if (matched.length > 1 && added) problem('Ambiguous package '+name)
-        if (matched.length === 1) target = matched[0]
-        else if (added && !spec.startsWith('node:') && !pkg.dependencies.includes(name) && !pkg.development.includes(name))
-          warnings.add('Unresolved import or alias '+spec+' in '+file)
+        const declared = (p:Package) => p.dependencies.includes(name) || p.development.includes(name)
+        const external = isBuiltin(spec) || declared(pkg)
+        if (matched.length === 1 && matched[0] !== pkg) target = matched[0]
+        else {
+          referenced = path = resolveAlias(file,spec,pkg)
+          if (path) target = owner(path)
+          else if (added && !external && !matched.length) warnings.add('Unresolved import or alias '+spec+' in '+file)
+          else if (!external && !packages.some(p => inPath(file,p.path) && declared(p))) {
+            if (!unresolved.has(spec)) unresolved.set(spec,new Set())
+            unresolved.get(spec)!.add(file)
+          }
+        }
         if (added && !fixture.test(file) && pkg.development.includes(name) && !pkg.dependencies.includes(name))
           problem('Production imports development dependency '+name)
       }
       if (added) {
-        try { checkEdge(file,spec,pkg,target) } catch (error) { problem(String(error)) }
+        try { checkEdge(file,spec,pkg,target,path) } catch (error) { problem(String(error)) }
         if (target !== pkg) dependencyChange = true
       }
       if (!validateOnly) {
@@ -200,6 +214,24 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
       affected.add(pkg)
       pending.add(pkg.path)
     }
+  }
+  // An alias can live in a bundler configuration that we never run. Say so when
+  // it could name something affected, instead of leaving out its importer.
+  for (const [spec,importers] of unresolved) {
+    // "@/ui" cannot be an npm package. "@ui/button" can, so look only nearby.
+    const alias = !/^(?:@[a-z\d][\w.-]*\/)?[a-z\d]/i.test(spec)
+    const target = [...changed].find(path => resembles(spec,path))
+    const indirect = alias && !target ? [...found].filter(path => resembles(spec,path)) : []
+    let path:string | undefined
+    const missed = [...importers].filter(file => {
+      if (changed.has(file) || found.has(file)) return false
+      const near = (path:string) => path !== file && owner(path) === owner(file)
+      const named = target && (alias || near(target)) ? target : indirect.find(near)
+      path ??= named
+      return named
+    })
+    if (missed.length) warnings.add('Unresolved import '+spec+' in '+missed[0]+
+      (missed.length > 1 ? ' and '+(missed.length-1)+' more' : '')+' may refer to '+path)
   }
   const facts = [...affected].map(({modules:_,...summary}) => summary)
   const instructions = packages.flatMap(pkg => pkg.instructions.map(file => join(pkg.path,file))).filter(file => {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { BindingError, call, checkTask, connect, deliveryKey, message } from "./inbox.ts";
+import { BindingError, call, checkTask, connect, deliveryKey, message, offers } from "./inbox.ts";
 import type { Call, Connection, Destination, Task } from "./inbox.ts";
 import { observePi } from "./telemetry.ts";
 
@@ -42,7 +42,7 @@ function binding(ctx: Context) {
 export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: Context, active: () => boolean,
   queuedTurn?: (key: string, taskId: string, eventId: string) => void): Destination {
   const session = ctx.sessionManager;
-  let queued: string | undefined;
+  const offer = offers();
   function verify() {
     checkTask(task, "pi", session.getSessionId(), session.getCwd());
     const saved = binding(ctx);
@@ -62,7 +62,13 @@ export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: 
         return text?.startsWith(`[${key}]\n`);
       });
       if (received) return true;
-      if (queued === key) return false;
+      // Escape in Pi stops the agent and empties its queue. An idle session
+      // with nothing pending no longer has the message.
+      const next = await offer.next(key, () => ctx.hasPendingMessages() || !ctx.isIdle());
+      if (typeof next === "string") {
+        if (next === "removed") progress?.("removed");
+        return false;
+      }
       if (ctx.hasPendingMessages()) {
         progress?.("waiting");
         return false;
@@ -84,7 +90,7 @@ export function piDestination(task: Task, pi: Pick<Pi, "sendUserMessage">, ctx: 
       if (ctx.hasPendingMessages()) return false;
       queuedTurn?.(key, event.taskId ?? task.id, event.id);
       pi.sendUserMessage(parts, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
-      queued = key;
+      offer.sent(key);
       progress?.("queued");
       return false;
     },

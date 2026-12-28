@@ -274,7 +274,7 @@ watch([() => props.selected?.revisionId, () => props.selected?.id, () => JSON.st
         </fieldset>
         <label>Review note<textarea v-model="note" required placeholder="What did you verify?" /></label>
       </template>
-      <p v-else>Use the camera on this case to capture the view before recording a check. Exact captures require a managed browser.</p>
+      <p v-else>Use the camera on this case to capture the view before recording a check. If you interacted with it, reset it first. Exact captures require a managed browser.</p>
       <p v-if="error" role="alert" class="error">{{ error }}</p>
       <p v-if="offline" role="status" class="warning">Waiting for {{ task.worker?.name }} to reconnect.</p>
       <footer><button type="button" @click="review?.close()">Close</button><button v-if="evidence" class="primary" :disabled="offline || busy || !shot || !note.trim()">Record review</button></footer>
