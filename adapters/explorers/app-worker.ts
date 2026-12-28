@@ -3,6 +3,7 @@
 // completely separate from concurrent Storybook/Histoire builds in the parent thread.
 import { parentPort } from 'node:worker_threads'
 import { pathToFileURL } from 'node:url'
+import { forgetVueTypes } from './fast.ts'
 
 type BuildRequest = {
   id: number
@@ -10,6 +11,7 @@ type BuildRequest = {
   root: string
   outDir: string
   base: string
+  edited: string[]
 }
 
 let loadedEntry: string | undefined
@@ -25,6 +27,7 @@ parentPort?.on('message', async (req: BuildRequest) => {
     }
     const build = viteBuild
     if (!build) throw new Error('Vite module missing build()')
+    forgetVueTypes([req.root], req.edited)
     await build({
       root: req.root,
       base: req.base,
