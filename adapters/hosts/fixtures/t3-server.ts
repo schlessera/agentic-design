@@ -55,6 +55,10 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       ? { thread, items: [{ ...item, text: marker }] }
       : { thread, earlierPosition: 1, items: [...(payload ? [{ ...item, text: payload }] : []),
         ...(process.argv[2] === "auto" ? [{ ...item, text: marker }] : [])] };
+  } else if (params.name === "t3_queue") {
+    assert.deepEqual(args, { environmentId: "env", threadId: "thread", action: "list" });
+    const waiting = origin && existsSync(origin + ".defer") && !existsSync(origin + ".removed") ? messages : [];
+    data = { items: waiting.map(({ message }: { message: string }) => ({ queuedRunId: "run", text: message, truncated: false })), nextCursor: null };
   } else {
     assert.equal(params.name, "t3_thread_send");
     assert.equal(args.threadId, "thread");

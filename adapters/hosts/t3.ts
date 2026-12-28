@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import metadata from "../../package.json" with { type: "json" };
 import { failure, record } from "../../scripts/network-logs.ts";
 import { hostProcess } from "./telemetry.ts";
-import { BindingError, call, checkTask, connect, deliveryKey, marker, message } from "./inbox.ts";
+import { BindingError, call, checkTask, connect, deliveryKey, marker, message, offers } from "./inbox.ts";
 import type { Destination, Task } from "./inbox.ts";
 
 export type ThreadPage = {
@@ -54,9 +54,9 @@ export type DesignTask = Omit<Task, "host"> & {
 };
 
 const methods = new Set(["tools/list", "t3_environment_read", "t3_project_list", "t3_project_read",
-  "t3_thread_list", "t3_thread_read", "t3_thread_send"]);
+  "t3_thread_list", "t3_thread_read", "t3_thread_send", "t3_queue"]);
 const argumentNames = ["environmentId", "projectId", "threadId", "cursor", "beforePosition", "limit", "maxCharsPerItem",
-  "clientRequestId", "mode", "message"];
+  "clientRequestId", "mode", "message", "action"];
 
 export async function outsideAgent(client: Client, taskId?: string): Promise<Tools> {
   async function observe<T>(name: string, input: object, request: () => Promise<T>) {
@@ -97,10 +97,29 @@ export async function outsideAgent(client: Client, taskId?: string): Promise<Too
   });
 }
 
+// Whether T3 still holds this message in the thread's queue. A T3 version or
+// permission without queue access cannot tell us, so assume that it does.
+export async function stillQueued(tools: Tools, target: { environmentId: string; threadId: string }, key: string) {
+  try {
+    let cursor: number | null | undefined;
+    do {
+      const page: { items: { text: string }[]; nextCursor: number | null } = await tools("t3_queue", {
+        ...target, action: "list", ...(cursor ? { cursor } : {}),
+      });
+      if (page.items.some(item => item.text.startsWith(`[${key}]\n`))) return true;
+      if (page.nextCursor !== null && page.nextCursor <= (cursor ?? 0)) return true;
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export function t3Destination(task: Task, environmentId: string, projectId: string, tools: Tools): Destination {
   const threadId = task.sessionId;
   const target = { environmentId, threadId };
-  let queued: string | undefined;
+  const offer = offers();
   let provider: string | undefined;
 
   async function inspect(key?: string) {
@@ -147,14 +166,20 @@ export function t3Destination(task: Task, environmentId: string, projectId: stri
         progress?.("waiting");
         return false;
       }
-      if (queued === key || (canSend && !await canSend())) return false;
+      const next = await offer.next(key, () => stillQueued(tools, target, key));
+      if (typeof next === "string") {
+        if (next === "removed") progress?.("removed");
+        return false;
+      }
+      if (canSend && !await canSend()) return false;
       const result = await tools<{ threadId: string; delivery: string }>("t3_thread_send", {
-        ...target, clientRequestId: key, mode: "queue", message: message(task, event),
+        // T3 answers a repeated ID with its first result, even after a removal.
+        ...target, clientRequestId: next === 1 ? key : `${key}-${next}`, mode: "queue", message: message(task, event),
       });
       if (result.threadId !== threadId || !["queued", "started"].includes(result.delivery)) {
         throw new Error("Unexpected T3 queue response. Check the original thread.");
       }
-      queued = key;
+      offer.sent(key);
       progress?.("queued");
       return false;
     },

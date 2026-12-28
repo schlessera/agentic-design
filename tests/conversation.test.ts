@@ -92,6 +92,22 @@ test('Studio waits for an open T3 question and delivers only the original saved 
   assert.ok(!(await p.call('task.get',{taskId:before.id})).autoDelivery)
 })
 
+test('Feedback removed from the T3 queue stays saved and no longer blocks another agent',{timeout:45_000},async t=>{
+  const p = fixture(t)
+  p.configure()
+  const task = await p.call('task.bind',{checkout:p.checkout,trusted:true,baseline:false,brief:'Start in T3'})
+  const sdk = await pair(task.url)
+  writeFileSync(p.queue+'.defer','')
+  const saved = await sdk.submit(task.id,{text:'Shorten the heading',requestId:'removed'})
+  await p.waitFor(task.id,saved.id,'queued')
+  const attach = {taskId:task.id,checkout:p.checkout,host:'pi',marker:'marker',sessionId:'session'}
+  await assert.rejects(p.call('host.attach',attach),/already queued/)
+  writeFileSync(p.queue+'.removed','')
+  assert.equal((await p.waitFor(task.id,saved.id,'disconnected')).status,'saved')
+  assert.equal(p.messages().length,1)
+  await p.call('host.attach',attach)
+})
+
 test('A saved implementation reaches the original CLI thread once with the approved lock intact',async t=>{
   const p = fixture(t)
   p.env.DESIGN_STORYBOOK_ADAPTER = 'adapters/explorers/build.ts'

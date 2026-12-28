@@ -133,12 +133,40 @@ export function message(task: Task, event: Notice) {
   ].join("\n");
 }
 
+// A person can remove a queued message in the host before the agent reads it.
+// Offer it once more after a grace period, then leave the choice to them.
+export function offers() {
+  let key: string | undefined;
+  let count = 0;
+  let missingSince: number | undefined;
+  return {
+    next(event: string, withHost: () => boolean | Promise<boolean>) {
+      return key === event ? check(withHost) : 1;
+    },
+    sent(event: string) {
+      count = key === event ? count + 1 : 1;
+      key = event;
+      missingSince = undefined;
+    },
+  };
+  // The number of the next offer, or why there is none.
+  async function check(withHost: () => boolean | Promise<boolean>) {
+    if (await withHost()) {
+      missingSince = undefined;
+      return "sent";
+    }
+    missingSince ??= Date.now();
+    if (Date.now() - missingSince < 30_000) return "sent";
+    return count < 2 ? count + 1 : "removed";
+  }
+}
+
 export interface Destination {
   readonly provider?: string;
   check(): Promise<void>;
   // Return true only if this exact message appears in the bound conversation.
   // A queued or accepted transport response is insufficient.
-  deliver(event: Notice, canSend?: () => Promise<boolean>, progress?: (phase: "waiting" | "queued") => void): Promise<boolean>;
+  deliver(event: Notice, canSend?: () => Promise<boolean>, progress?: (phase: "waiting" | "queued" | "removed") => void): Promise<boolean>;
 }
 
 export async function connect(task: Task, destination: Destination, rpc: Call = call, ifDisconnected = false) {
@@ -211,7 +239,7 @@ export async function connect(task: Task, destination: Destination, rpc: Call = 
       if (pending?.id !== event.id) pending = { id: event.id, start: performance.now() };
       const currentDelivery = pending;
       // One transition per phase even when the thread waits for hours for input.
-      const progress = (phase: "waiting" | "queued" | "received") => {
+      const progress = (phase: "waiting" | "queued" | "removed" | "received") => {
         if (phase === currentDelivery.phase) return;
         currentDelivery.phase = phase;
         record("host.delivery", { ...context, ...delivery, phase, kind: event.kind,
@@ -231,6 +259,8 @@ export async function connect(task: Task, destination: Destination, rpc: Call = 
         await rpc("host.received", { ...binding, eventTaskId: event.taskId, eventId: event.id });
         progress("received");
         pending = undefined;
+      } else if (currentDelivery.phase === "removed" && !closed) {
+        throw new Error("The design request was removed from the queue twice. It stays saved in Studio. Reconnect to send it again.");
       }
       failureReason = undefined;
     } catch (error) {
