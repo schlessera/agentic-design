@@ -1,12 +1,12 @@
 # Agentic Design · Product specification
 
-**Behavioral specification · Updated for v0.5.0** · [README](../README.md) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Milestones](milestones.md) · [Decision record](research/README.md#what-you-chose) · [Brain Kit walkthrough](research/brain-kit-walkthrough.html)
+**Behavioral specification · Updated for 0.9.0** · [README](../README.md) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Milestones](milestones.md) · [Decision record](research/README.md#what-you-chose) · [Brain Kit walkthrough](research/brain-kit-walkthrough.html)
 
 Ask a coding agent for five ways to improve a screen. Try them side by side, tell the agent which parts work, then choose a direction. The same task carries the design through edge cases, application code, stories, and tests. Nobody has to paste a design into an issue or notify another agent to start implementation.
 
 Start from an existing checkout or a brief alone. Work entirely on the canvas, entirely in a coding conversation, or move between them. Delegate decisions when useful and come back to inspect the result. By default, Agentic Design uses your coding agent's own model access and can move between agents and vision-capable models.
 
-> **Status (`0.5.0`):** Workflows `W1` through `W7` translate decisions `D1–D96` into observable acceptance criteria (`AC01–AC72`). Releases `0.1.0` through `0.5.0` implement the local workflows, guided onboarding (`design init`), private central Studio, hybrid worker checkouts, and optional Docker preview builds on the server ([packaging/server.md](../packaging/server.md)). See [milestones](milestones.md) for the release validation criteria and remaining later-release goals (`LT2–LT4`).
+> **Status (`0.9.0`):** The workflows `W1` to `W7` are implemented for the first-release scope, together with the private central Studio, workers and server builds of `LT1`. This document states what the product should do. The acceptance checks (`AC01` to `AC72`) are the criteria and not a list of results. An automated test that covers a check has its number in the test name. The table below lists where the current release does less than this text or does it in another way. The remaining goals are `LT2` to `LT4` in the [milestones](milestones.md#later-releases).
 
 **Follow the core loop** · [W1 Explore](#w1--explore-a-real-feature) → [W2 Combine](#w2--combine-ideas-and-lock-a-direction) → [W3 Complete states](#w3--complete-the-states) → [W4 Review code](#w4--review-and-land-usable-code)
 
@@ -24,11 +24,21 @@ Start from an existing checkout or a brief alone. Work entirely on the canvas, e
 | --- | --- |
 | P1 · Product | Build an independent, open-source design workspace under [Apache-2.0](research/README.md#distribution). Use standalone Claude Design as the experience reference and incorporate useful newer capabilities. Use [existing projects](research/10-existing-projects.md) for research. Direct manipulation of design content is excluded. D1, D4, D67 |
 | P2 · First workflow | Explore live alternatives in a real checkout and deliver usable code. [Brain Kit](research/11-brain-kit.md) is the external pilot. Its own components, stories, tests and conventions determine whether the result fits. D2, D5 |
-| P3 · First-release commitments | The local web app and CLI run on **Linux, macOS and WSL2**. Support [remote development through an existing secure tunnel](architecture.md#remote-development). Support existing checkouts with [optional integration](architecture.md#progressive-repository-integration) and persistent [standalone projects](#w6--start-without-a-repository). Start with configurable starters, compatible framework and library combinations or Git templates. Adapt standalone designs to existing repositories. Use an existing coding agent for interactive and unattended work from either entry point. Offer persistent and temporary host connections. Test Codex in T3 Code and Pi independently. Ship the [framework-independent TypeScript SDK and embeddable full workspace](#embedding-agentic-design). Support React and Vue with **both** Storybook and Histoire. Include [structural reference capture](research/README.md#visual-inspiration), portable sessions, standalone Claude Design archive recovery, PNG and PDF exports and runnable HTML prototypes. D2–D6, D22, D27–D31, D33, D36, D48–D52, D69–D74, D83–D84, D90–D93 |
+| P3 · First-release commitments | The local web app and CLI run on **Linux, macOS and WSL2**. Support [remote development through an existing secure tunnel](architecture.md#remote-development). Support existing checkouts with [optional integration](automation.md#optional-repository-setup) and persistent [standalone projects](#w6--start-without-a-repository). Start with configurable starters, compatible framework and library combinations or Git templates. Adapt standalone designs to existing repositories. Use an existing coding agent for interactive and unattended work from either entry point. Offer persistent and temporary host connections. Test Codex in T3 Code and Pi independently. Ship the [framework-independent TypeScript SDK and embeddable full workspace](#embedding-agentic-design). Support React and Vue with **both** Storybook and Histoire. Include [structural reference capture](research/README.md#visual-inspiration), portable sessions, standalone Claude Design archive recovery, PNG and PDF exports and runnable HTML prototypes. D2–D6, D22, D27–D31, D33, D36, D48–D52, D69–D74, D83–D84, D90–D93 |
 | P4 · Later releases | Add optional direct model APIs with full authorized coding and Git delivery, self-hosted collaboration with local execution, individually embeddable design tools, presentation authoring and editable PowerPoint exports. D2–D3, D64, D68–D69, D71, D73, D83–D84 |
 | P5 · Further discovery | Full replacement includes broader design-system onboarding, additional import and export formats and sharing. Partner destinations and release placement for these capabilities remain open. See the [parity inventory](research/01-claude-design.md#parity-and-acceptance-matrix) and [output research](research/07-portability-and-outputs.md). |
 
 **Pilot success.** A reviewer can say “keep the footer of 1d” in either entry point and later trace that choice to the running Brain Kit app, its story and its test. The team can apply the proposed patch to the stated starting point, reproduce the behavior below and verify that unrelated work is untouched. The same task can finish unattended within its permissions. A scripted walkthrough or a passing baseline alone leaves this outcome unproven.
+
+## Where the current release differs
+
+| Ref | Specified | In the current release |
+| --- | --- | --- |
+| G1 · Automatic design | Every user-visible change invokes the workspace (W5) | Instructions in the project tell the agent to do this. The service cannot force an agent, and `integration.status` says so. A project mandate is enforced at delivery and in CI |
+| G2 · Git authority | A task can commit, push, open a pull request and merge (AC17, AC70) | The service prepares, verifies and applies patches. The connected agent does all Git work with its own tools and permissions. A task has the permissions `preview` and `review` only |
+| G3 · Refresh | A source change rebuilds the open alternatives (D96) | This happens while the task is open in Studio, or when `task.refresh` is called |
+| G4 · Spending ceiling | A capped task moves to a provider that can enforce the rest (AC44) | The service keeps the account and selects the provider. The built-in T3 Code and Pi connections cannot enforce a cap, so automatic delivery pauses on such a task |
+| G5 · Later releases | Direct model APIs, individual design tools, presentations and PowerPoint (P4) | Not built |
 
 ## What persists
 
@@ -39,6 +49,8 @@ Start from an existing checkout or a brief alone. Work entirely on the canvas, e
 | M3 · Coding task | A task brings its own brief, working snapshot, agent, permissions, limits and decision maker. It records how design decisions were delegated. Multiple tasks can contribute to one feature. They can inspect one another’s work and explore independently. |
 | M4 · Direction and revision | Each coding task starts at **1a** and keeps its numbering across agent changes and recovery. A short label such as **1b** refers to the current task. A refresh creates a new revision under the same label. Saved visual references preserve the original task, revision, comparison view, observed state and any named region or workflow step, even after reconciliation. Flag missing evidence and label replays. |
 | M5 · State and case | A functional state such as **handoff unavailable** can have many cases. A case combines that state with inputs such as theme, viewport and device mode. The same case keeps its place and history when the design changes. |
+
+**Designs stay until somebody deletes them.** Every revision keeps its source, live preview, captures, feedback and delivery record. There is no expiry date. A person can see how much space each design uses, remove what can be built again, or delete a design ([disk space](../packaging/README.md#see-and-free-disk-space)). Only build caches, diagnostic logs and old releases have fixed limits, which the [architecture](architecture.md#files-and-retention) lists.
 
 **Exploration adds rounds. Refinement updates states in place.** A lock selects a direction for refinement. On either spatial canvas, users can pan, zoom, try controls and select a region to clarify a reference. These actions leave the authored design unchanged. The agent makes design changes in response to the conversation.
 
@@ -52,7 +64,7 @@ Opening a checkout requires no Agentic Design configuration in the repository. D
 
 When browsing Storybook or Histoire, choose the optional [**Design this** action](architecture.md#launching-from-an-explorer) to open the dedicated workspace. Start with the selected story or variant, control values, theme, viewport and visible interaction state. If the picker was open and the workspace can only restore it closed, show that difference before comparing alternatives.
 
-In the running development app, activate [inspection](architecture.md#selecting-a-reference-in-the-application), select a component or region and choose **Design this**. The workspace opens with the selection and surrounding screen as a reference. The same selection is available inside the workspace’s live app preview. You can point to the picker footer without activating its controls or changing the design. Tell the agent what you want to explore.
+In the running development app, activate [inspection](architecture.md#launching-from-an-explorer), select a component or region and choose **Design this**. The workspace opens with the selection and surrounding screen as a reference. The same selection is available inside the workspace’s live app preview. You can point to the picker footer without activating its controls or changing the design. Tell the agent what you want to explore.
 
 For the [Brain Kit example](research/README.md#canvas-1--explore-directions), the current picker stays pinned beside the active row. **1a** emphasizes a compact list, **1b** separates the chat model from one-message effort, **1c** puts a reminder beside Send, **1d** explains the consequence of switching backends and **1e** separates model and effort into two steps. The count and designs follow this brief.
 
@@ -98,7 +110,7 @@ The header is a preference. The footer is a constraint. The agent resolves both 
 
 After a whole direction is locked, the agent always verifies the selected design visually in **Component** and **Screen**, even if one view was sufficient during exploration. Locking a single part keeps exploration open. Missing evidence stays visible as a verification gap.
 
-For a [library without a consuming application](architecture.md#libraries-without-a-consuming-application), generate a realistic screen using the library’s own components. Label it **Simulated screen** in the workspace and agent reports. Reviewing it satisfies the library’s Screen requirement. Keep the runnable example in the session unless the user asks to include it in the patch. Verify integration separately when a real application is available.
+For a [library without a consuming application](architecture.md#component-and-screen-views), generate a realistic screen using the library’s own components. Label it **Simulated screen** in the workspace and agent reports. Reviewing it satisfies the library’s Screen requirement. Keep the runnable example in the session unless the user asks to include it in the patch. Verify integration separately when a real application is available.
 
 The agent inventories existing stories, tests, product decisions and the app’s actual state transitions. It lays out the state canvas once. Each known case shows its current revision, inputs, evidence and gaps. Coverage includes relevant failures, recovery, keyboard paths, long content and cramped widths. Newly discovered cases join the board.
 
@@ -134,6 +146,8 @@ Use the [pinned public example](research/11-brain-kit.md) and its fictional fixt
 
 The coding task receives the selected revision and **one reviewable patch** covering the app or library, relevant stories and tests. The review identifies affected components and callers, assumptions, evidence, remaining gaps and any design-system changes. **Design changes** and **Full feature** describe the same result against different starting points. Changing views leaves staging and permissions untouched.
 
+**Prototype or implementation.** An approved design can become the patch as it is. For production code the reviewer can ask for a separate implementation of the same design. They choose what it may change: named stories, a package, or an area of the code. The approved design stays locked and unchanged, and the result is compared with it. A change outside the chosen area, or to code that others use, is shown to the reviewer before the patch can continue. The agent gets a limited number of attempts and a time limit.
+
 In the first release, the existing coding agent can deliver the changes whether the user starts on the canvas or in the coding conversation. A later release will also support the same workflow through a direct model API. In both modes the task determines which actions are authorized, and repository rules still apply.
 
 <p align="center">
@@ -163,7 +177,7 @@ Delegation grants no permission to run project code, write to the checkout, comm
 
 Personal and repository settings can enable automatic design by default. A task may override a default. A repository can also require a check for every user-visible change, even if the task asks to skip design. Show the effective setting and its source in both entry points.
 
-Repositories can add [CI verification](architecture.md#optional-ci-verification) of unsigned local design reviews. Use the same record format for evidence attached to the submitted commit and for a file committed with the changes. Prefer external delivery where supported and respect the repository’s choice. Reviewer identity is self-reported. The local agent remains responsible for inspecting the design.
+Repositories can add [CI verification](architecture.md#ci-verification) of unsigned local design reviews. Use the same record format for evidence attached to the submitted commit and for a file committed with the changes. Prefer external delivery where supported and respect the repository’s choice. Reviewer identity is self-reported. The local agent remains responsible for inspecting the design.
 
 **D95 · Check what would merge.** CI uses the protected target branch’s rules to determine which cases need evidence. It compares each case’s reviewed inputs with the proposed merge result, including changes on the target branch. Track exact dependencies where reliable. If coverage is uncertain, check the affected packages and shared inputs and explain why. Identify the cases that need another review and preserve valid results for unaffected cases.
 
@@ -246,7 +260,7 @@ The canvas, CLI and connected agents use one local service per OS user on each m
 
 For remote development, the service runs alongside the checkout and coding agent. Open the canvas from another machine through an existing secure tunnel. If the connection drops, the browser shows which feedback still awaits confirmation. Authorized work can continue on the development machine. Once the tunnel returns, reopen the same task and reconcile pending feedback without submitting a second design request.
 
-For automatic feedback, choose a [persistent or temporary connection](architecture.md#installation-scope). A persistent connection remembers the host setup across sessions. A temporary connection lasts for one coding session. Closing the canvas ends neither. Disconnecting preserves the design history and any undelivered feedback. Opening a checkout and using the CLI still work without connecting a host.
+For automatic feedback, choose a [persistent or temporary connection](architecture.md#connected-agents). A persistent connection remembers the host setup across sessions. A temporary connection lasts for one coding session. Closing the canvas ends neither. Disconnecting preserves the design history and any undelivered feedback. Opening a checkout and using the CLI still work without connecting a host.
 
 Trusted projects run natively by default. Users can select container isolation, and a project can require it. Show the effective mode in both entry points. A missing required runtime blocks execution for that project while keeping source inspection available.
 
@@ -323,4 +337,4 @@ These are proposed readings of the decisions. The remaining choices are listed s
 
 The first-release scope is recorded in [P3](#scope). The broader capabilities in P5 still need decisions on formats, integration partners and release timing.
 
-The [engineering choices](architecture.md#engineering-choices-for-planning) give the [milestone plan](milestones.md) concrete defaults for integration, canvas behavior, protocols, storage and execution. The first technical proof still needs to demonstrate automatic continuation with both hosts in both connection modes.
+The [engineering choices](research/17-architecture-plan.md#engineering-choices-for-planning) of December 2026 gave the [milestone plan](milestones.md) its defaults. The [architecture](architecture.md) describes what was built.

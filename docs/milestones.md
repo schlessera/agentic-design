@@ -1,16 +1,30 @@
 # Agentic Design · Implementation milestones
 
-**Validation plan and release roadmap · Updated for v0.5.0** · [README](../README.md) · [Product scope](product-spec.md#scope) · [Architecture](architecture.md#engineering-choices-for-planning) · [Private central Studio](../packaging/server.md) · [Evidence and risks](architecture.md#evidence-and-unresolved-risks)
+**Release roadmap and validation plan · Updated for 0.9.0** · [README](../README.md) · [Changelog](../CHANGELOG.md) · [Product scope](product-spec.md#scope) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Evidence and risks](research/17-architecture-plan.md#evidence-and-unresolved-risks)
 
-**Prove that a comment on a live design reaches the right coding task and produces one corrected alternative, even after a retry.** Then expand that path to five alternatives, a locked design, and a verified Brain Kit patch. The first demonstration exposes the hardest integration failure while the UI is still small.
-
-> **Current status (`0.5.0`):** Implementation covers `MS1–MS6`, dogfooding (`DG1`), `0.2.0` guided onboarding and agent skills, and `LT1` private central Studio with idle-aware updates, outbound worker checkouts, and optional Docker preview builds on the server (`0.3.0`–`0.5.0`, see [packaging/server.md](../packaging/server.md)). The milestone sections below preserve the full acceptance criteria (`AC01–AC72`) used to validate release readiness and track the remaining roadmap items (`LT2–LT4`).
+## Status
 
 <p align="center">
-  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Milestones and release roadmap: shipped foundation MS1 through MS6, DG1, and 0.3 to 0.5 Hybrid Studio (LT1), followed by upcoming roadmap items LT2 Direct model APIs, LT3 Individual embeddable tools, and LT4 Presentations and PowerPoint">
+  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Roadmap. Shipped in 0.1 to 0.9: milestones MS1 to MS6, dogfooding DG1, hybrid Studio LT1, diagnostics, scoped previews, verified implementation and warm builds. Later: LT2 direct model APIs, LT3 individual embeddable tools, LT4 presentations and PowerPoint">
 </p>
 
+| Release | What it added |
+| --- | --- |
+| 0.1 | The local workflow of `MS1` to `MS6`, and the workspace used on itself (`DG1`) |
+| 0.2 | Guided setup and agent skills |
+| 0.3 to 0.5 | `LT1`: private central Studio, updates when idle, worker checkouts, optional server builds |
+| 0.6 | Diagnostics across Studio, servers and hosts. Claude threads in T3 Code |
+| 0.7 | Scoped previews, faster review, feedback delivered to the original T3 Code thread, Docker images that update with the release |
+| 0.8 | [Implementation of an approved design](architecture.md#implementation-and-delivery) in a scoped and verified patch |
+| 0.9 | Build and render processes that stay warm |
+
+The [changelog](../CHANGELOG.md) has the details. Open work is tracked in the [GitHub issues](https://github.com/schlessera/agentic-design/issues) with the label `epic`, and the next goals are under [later releases](#later-releases).
+
+**The sections `MS1` to `MS6` below are the plan from before 0.1.0.** They define what each milestone has to demonstrate. They do not record which demonstrations were done. What is checked today are the [automated tests](../CONTRIBUTING.md#tests), the release checks for [macOS](../packaging/README.md#native-macos-release-check) and [WSL2](../packaging/README.md#native-wsl2-release-check), and the pilot with its results in [report 18](research/18-patch-plan.md).
+
 ## Sequence
+
+**Prove that a comment on a live design reaches the right coding task and produces one corrected alternative, even after a retry.** Then expand that path to five alternatives, a locked design, and a verified Brain Kit patch. The first demonstration exposes the hardest integration failure while the UI is still small.
 
 | Milestone | Outcome | Depends on |
 | --- | --- | --- |
@@ -29,13 +43,13 @@ Use the [Brain Kit picker](research/11-brain-kit.md#o1--composer-model-choice-an
 
 | Step | Demonstration | Evidence |
 | --- | --- | --- |
-| F1 · Bind | Start in the coding conversation, then repeat from the canvas. Use Codex in T3 Code and Pi independently. Exercise persistent and temporary connections for each combination. For a [temporary canvas start](architecture.md#installation-scope), select a session connected for this run and give the brief on the canvas. Start an unrelated task in the same checkout. | Eight runs. Each records the project, host session, connection mode, task, starting snapshot, delegation policy and source, next decision maker and separately authorized operations. |
+| F1 · Bind | Start in the coding conversation, then repeat from the canvas. Use Codex in T3 Code and Pi independently. Exercise persistent and temporary connections for each combination. For a [temporary canvas start](research/17-architecture-plan.md#installation-scope), select a session connected for this run and give the brief on the canvas. Start an unrelated task in the same checkout. | Eight runs. Each records the project, host session, connection mode, task, starting snapshot, delegation policy and source, next decision maker and separately authorized operations. |
 | F2 · Review | Ask for one alternative, **1a**. Change the actual picker source, render the handoff case and have the generating agent identify a visual detail omitted from the prompt. Interrupt one adapter attempt and retry. | Only the current attempt can reveal **1a**. Retain the source diff, exact image and agent observation. Withhold the image in a separate run and verify the alternative stays pending. |
 | F3 · Return | Reopen the canvas. Capture two different focused rows in the same revision and case of **1a**. Reference the first observation in “Keep the footer of 1a and shorten the heading. Show me one more variation.” Close the canvas and lose the first delivery acknowledgment. | The original task retrieves the first image and produces exactly one **2a**. Its footer matches the requested revision. Repeat without an original capture and verify a replay or missing evidence is labeled. No issue, pasted screenshot or manual agent prompt is needed. |
 | F4 · Recover | Repeat with an idle agent, a busy agent, an unrelated question awaiting an answer and a closed task. End a temporary session and restart a persistently connected host. Try an empty conversation carrying the expected ID. | Preserve the question. Reconnect persistent setup and verify task authority. After temporary access ends, queue feedback until reconnection. If identity cannot be verified, ask who should continue. The unrelated task receives nothing. |
 | F5 · Verify | Open the updated picker through the actual composer in the disposable copy. Compare the original checkout and index with their starting state. | The running app shows the correction. Original files and staging are unchanged. Link one feedback receipt to one resulting round and its reviewed revision. |
 
-**Additional exit checks** · Use the [engineering defaults](architecture.md#engineering-choices-for-planning) in the same picker workflow.
+**Additional exit checks** · Use the [engineering defaults](research/17-architecture-plan.md#engineering-choices-for-planning) in the same picker workflow.
 
 | Ref | Required result |
 | --- | --- |
@@ -51,7 +65,7 @@ Use the [Brain Kit picker](research/11-brain-kit.md#o1--composer-model-choice-an
 
 ## MS2 · A reviewable Brain Kit change
 
-Start a new task for the same feature with the current picker plus **1a–1e**. Reveal each option after review. Keep **1d** open and focused as a delayed **1c** appears. Compare the two canvas implementations and native preview strategies in [R2](architecture.md#evidence-and-unresolved-risks). Record cold and warm time to the first and sixth live tile, memory, disk, focus loss and interaction latency. Reject any path that changes native behavior.
+Start a new task for the same feature with the current picker plus **1a–1e**. Reveal each option after review. Keep **1d** open and focused as a delayed **1c** appears. Compare the two canvas implementations and native preview strategies in [R2](research/17-architecture-plan.md#evidence-and-unresolved-risks). Record cold and warm time to the first and sixth live tile, memory, disk, focus loss and interaction latency. Reject any path that changes native behavior.
 
 Combine the header of **1b** and footer of **1d** into a second round. Lock **2b**, review both views, inventory the states and revise the unavailable case in place. Reopen exploration without losing state work. Exercise the same references from a TypeScript script with no UI dependency.
 
@@ -75,13 +89,13 @@ Once MS2 can reliably produce and reproduce a verified external change, use the 
 
 Run the complete picker task from each host and from the canvas with each host, then unattended with the browser closed. Exercise project defaults, mandatory review, bounded spend, human takeover and delivery permissions. Give two tasks competing locks. Refresh the source mid-round, interrupt application and reconcile before retrying.
 
-**D94 · Combined delivery.** Give Codex and Pi separate checkouts and different permissions. Verify [one delivering task](architecture.md#one-delivering-task) owns the target snapshot, combined costs, verification and patch. Move the target before application and require fresh verification. Retry after a lost PR acknowledgment and attempt to deliver the superseded patch. Expect one PR. Repeat with conflicting restrictions and ambiguous ownership in separate runs. Both must pause before delivery.
+**D94 · Combined delivery.** Give Codex and Pi separate checkouts and different permissions. Verify [one delivering task](research/17-architecture-plan.md#one-delivering-task) owns the target snapshot, combined costs, verification and patch. Move the target before application and require fresh verification. Retry after a lost PR acknowledgment and attempt to deliver the superseded patch. Expect one PR. Repeat with conflicting restrictions and ambiguous ownership in separate runs. Both must pause before delivery.
 
-**D95 · CI review scope.** Exercise [both evidence paths](architecture.md#optional-ci-verification) with protected base rules. Require review for a catalog-only change, retain the mandate when a submission removes it and invalidate affected cases when a shared button changes on the target branch. Contrast an unrelated file change under precise tracking with the same change under package-wide coverage. Verify CI explains the difference and accepts updated evidence for the proposed merge.
+**D95 · CI review scope.** Exercise [both evidence paths](research/17-architecture-plan.md#optional-ci-verification) with protected base rules. Require review for a catalog-only change, retain the mandate when a submission removes it and invalidate affected cases when a shared button changes on the target branch. Contrast an unrelated file change under precise tracking with the same change under package-wide coverage. Verify CI explains the difference and accepts updated evidence for the proposed merge.
 
 **D96 · Review after refresh.** With the agent closed, change a shared button. Try the updated **2b** while it shows **Awaiting review**. Verify zero wake-ups and model calls from the refresh alone. Exercise review on task resumption and on a lock request in separate runs. Change the source again during review and verify the late result cannot lock or deliver the replacement.
 
-**Exit.** A reserved choice survives a late automatic decision. A compatible merge yields one accepted direction with both originals traceable. An incompatible merge waits. Demonstrate review-only, PR and merge behavior in authorized test repositories. Verify unsigned evidence through both CI paths, including stale inputs and the limits of [private fixture evidence](architecture.md#optional-ci-verification).
+**Exit.** A reserved choice survives a late automatic decision. A compatible merge yields one accepted direction with both originals traceable. An incompatible merge waits. Demonstrate review-only, PR and merge behavior in authorized test repositories. Verify unsigned evidence through both CI paths, including stale inputs and the limits of [private fixture evidence](research/17-architecture-plan.md#optional-ci-verification).
 
 **Checks** · AC17, AC19–AC21, AC29–AC32, AC44, AC51–AC54, AC64, AC68, AC70–AC72
 
@@ -117,7 +131,7 @@ Exercise the complete workflow with two eligible model providers and the browser
 
 | Scope | Dependency and evidence | Checks |
 | --- | --- | --- |
-| LT1 · Self-hosted collaboration *(shipped in 0.3.0–0.5.0)* | Implemented via private central Studio (`design server`), paired clients/browsers, outbound hybrid worker checkouts keeping code, Chromium, agents, and patch confirmation local, and optional server Docker preview builds ([server guide](../packaging/server.md)). | AC45 |
+| LT1 · Self-hosted collaboration *(shipped in 0.3 to 0.5)* | Private central Studio (`design server`), paired clients/browsers, outbound hybrid worker checkouts keeping code, Chromium, agents, and patch confirmation local, and optional server Docker preview builds ([server guide](../packaging/server.md)). | AC45 |
 | LT2 · Direct model APIs | Reuse the verified delivery path. Demonstrate full coding and delivery with the same authority checks and no external coding agent. | AC50 |
 | LT3 · Individual design tools | Extract the comparison viewer, gallery or feedback panel after testing the complete embed. Verify a host can use one tool independently. | AC60 |
 | LT4 · Presentations | Define editable presentation and PowerPoint fidelity checks before scheduling this work. | D71 has no dedicated acceptance check yet. |

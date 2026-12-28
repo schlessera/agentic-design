@@ -2,13 +2,13 @@
 
 **Founding research and decisions (`D1–D96`) · December 2026** · [README](../../README.md) · [Product specification](../product-spec.md) · [Architecture](../architecture.md) · [Milestones](../milestones.md) · [Interactive walkthrough](brain-kit-walkthrough.html)
 
-> **Looking to get started?** Jump straight to [README.md](../../README.md), [installation and onboarding](../../packaging/README.md), or [private central Studio](../../packaging/server.md). This directory preserves the founding product research, competitive survey, Brain Kit observations, and decision log (`D1–D96`) that shaped `0.1.0` through `0.5.0`.
+> **Looking to get started?** Jump straight to [README.md](../../README.md), [installation and onboarding](../../packaging/README.md), or [private central Studio](../../packaging/server.md). This directory preserves the founding product research, competitive survey, Brain Kit observations, and decision log (`D1–D96`) that shaped the first releases, together with the two plans that came before the code.
 
 [Decisions D1–D6](#what-you-chose) ·
 [Agent rules D7–D96](#how-the-design-agent-should-work) ·
 [Two-canvas walkthrough](#one-conversation-two-canvases) ·
 [What the research changed](#what-the-research-changed) ·
-[Report index (01–16)](#report-index)
+[Report index (01–18)](#report-index)
 
 <p align="center">
   <img src="../../assets/readme/hero.png" width="100%" alt="Agentic Design flow: source code and coding agent expand into live numbered UI alternatives (1a to 1d), combine selected parts into a locked direction (2b), and land as a verified Git patch">
@@ -18,7 +18,7 @@
 
 > **Try the offline concept walkthrough:** Open [brain-kit-walkthrough.html](brain-kit-walkthrough.html) to click through **Existing UI** or **From scratch**, follow the header of `1b` and footer of `1d` into round 2, lock `2b`, and refine `S4` in place. (This offline walkthrough uses scripted interactions and illustrative diffs; it connects to no agent, repository, or running Storybook.)
 
-For a short read, start with [Brain Kit observations](11-brain-kit.md#observed-in-a-disposable-public-snapshot) or browse the [16 research reports](#report-index).
+For a short read, start with [Brain Kit observations](11-brain-kit.md#observed-in-a-disposable-public-snapshot) or browse the [research reports](#report-index).
 
 ## What you chose
 
@@ -146,13 +146,13 @@ For example, the picker can put an effort choice under **Next message** and mark
 
 ### Canvas 1 · Explore directions
 
-**Q78 · O3 brings “Design this” to the [running application](../architecture.md#selecting-a-reference-in-the-application).** In a local Brain Kit development session, open the model picker, activate inspection and select the footer. The workspace opens with the footer in the context of the picker and composer. You can also select the same region inside the workspace’s live preview. Ask the agent to “make this consequence clearer” from either the canvas or the coding conversation.
+**Q78 · O3 brings “Design this” to the [running application](17-architecture-plan.md#selecting-a-reference-in-the-application).** In a local Brain Kit development session, open the model picker, activate inspection and select the footer. The workspace opens with the footer in the context of the picker and composer. You can also select the same region inside the workspace’s live preview. Ask the agent to “make this consequence clearer” from either the canvas or the coding conversation.
 
-**Q79 · O3 lets the agent choose the [initial comparison view](../architecture.md#component-and-screen-views).** For “make the picker rows easier to scan,” start with the isolated picker. For “make the override obvious before I send,” start with the composer. Say “show these in the other view” or switch on the canvas. **1b** stays **1b** and feedback still points to the view and revision you saw.
+**Q79 · O3 lets the agent choose the [initial comparison view](17-architecture-plan.md#component-and-screen-views).** For “make the picker rows easier to scan,” start with the isolated picker. For “make the override obvious before I send,” start with the composer. Say “show these in the other view” or switch on the canvas. **1b** stays **1b** and feedback still points to the view and revision you saw.
 
-**Q80 · O2 makes [visual review](../architecture.md#a8--review-and-reconciliation) depend on each alternative.** A change confined to the picker’s row spacing may need only the component view before reveal. A reminder beside Send depends on the surrounding composer, so the agent inspects both views before showing that alternative. Whichever direction wins, the agent verifies it in both views after lock.
+**Q80 · O2 makes [visual review](17-architecture-plan.md#a8--review-and-reconciliation) depend on each alternative.** A change confined to the picker’s row spacing may need only the component view before reveal. A reminder beside Send depends on the surrounding composer, so the agent inspects both views before showing that alternative. Whichever direction wins, the agent verifies it in both views after lock.
 
-**Q81 · O2 keeps a [generated example screen](../architecture.md#libraries-without-a-consuming-application) in the design session.** For a dropdown library with no consuming app, try the dropdown in its story and in a simulated settings form built with the library. Reopen the form during later rounds. Include it in a repository patch only on request. When a real app adopts the dropdown, check its actual layout and behavior there.
+**Q81 · O2 keeps a [generated example screen](17-architecture-plan.md#libraries-without-a-consuming-application) in the design session.** For a dropdown library with no consuming app, try the dropdown in its story and in a simulated settings form built with the library. Reopen the form during later rounds. Include it in a repository patch only on request. When a real app adopts the dropdown, check its actual layout and behavior there.
 
 **Q50 · Round 1 can start from scratch.** From either the canvas or the coding conversation, ask for a new design. The agent can use any available design system, libraries and constraints. For a [new project](#starting-a-new-project), it can explore visual identity alongside the first screen. The alternatives share a scenario and viewport, and none becomes the baseline by default. Combining ideas, locking a direction and refining states work the same way.
 
@@ -233,7 +233,7 @@ If you lock 3c, it becomes the single active direction. The agent carries all 24
 
 **Q71 · O3 lets each repository choose how evidence reaches CI.** Brain Kit could attach the picker review to the submitted commit through its hosting platform. A repository that prefers files can commit the same record with the picker changes. Neither path requires exporting the design conversation or canvases.
 
-**Q89 · O3 uses [exact dependencies with a package fallback](../architecture.md#optional-ci-verification).** A change to the model catalog alone can require a picker review. If the target branch changes a shared button after that review, CI checks the proposed merge again and flags the affected cases. An unrelated change leaves reliable evidence valid. When a dynamically selected theme makes the dependency list uncertain, CI covers the relevant packages and shared theme inputs and explains why.
+**Q89 · O3 uses [exact dependencies with a package fallback](17-architecture-plan.md#optional-ci-verification).** A change to the model catalog alone can require a picker review. If the target branch changes a shared button after that review, CI checks the proposed merge again and flags the affected cases. An unrelated change leaves reliable evidence valid. When a dynamically selected theme makes the dependency list uncertain, CI covers the relevant packages and shared theme inputs and explains why.
 
 **Q24 · O1 covers every user-visible change.** Suppose a coding task adds a model with a long name to Brain Kit’s picker. The agent can reuse the existing row, render the affected picker before and after the change, and inspect the label and selection mark at phone and desktop widths. If both remain clear, the agent can finish the visual check without generating alternatives. If the label crowds out the selection mark, it can compare ways to keep both legible. The check applies even if the only file changed was the model catalog.
 
@@ -266,7 +266,7 @@ If the header must also stay on one line and no treatment satisfies both require
 
 **Q58c · O1 makes the accepted revision the feature’s single active direction.** When the next task opens the picker, it starts with the combined design and the cases rechecked against it. The original task locks become historical references. The reviewer can still inspect either one and see why the combined design was accepted.
 
-**Q88 · O2 lets one eligible task [deliver the combined design](../architecture.md#one-delivering-task).** Codex owns the picker PR. Pi can contribute the footer to that PR but cannot publish it independently. If Codex has authority for both edits, it verifies the combination on its own checkout snapshot and opens one PR. Pi’s pending footer patch links to its replacement. If the user instead told Pi “keep the footer for review only,” Codex must wait for that restriction to be resolved before including it in a PR.
+**Q88 · O2 lets one eligible task [deliver the combined design](17-architecture-plan.md#one-delivering-task).** Codex owns the picker PR. Pi can contribute the footer to that PR but cannot publish it independently. If Codex has authority for both edits, it verifies the combination on its own checkout snapshot and opens one PR. Pi’s pending footer patch links to its replacement. If the user instead told Pi “keep the footer for review only,” Codex must wait for that restriction to be resolved before including it in a PR.
 
 ## Exploring a multi-screen workflow
 
@@ -286,7 +286,7 @@ The agent produces complete new rows. You can try each with the same sample imag
 
 **Q28 · O3 gives both explorers equal first-release support.** Brain Kit keeps its CSF Next stories. A Histoire project keeps its native stories and variants. In either project you can start with the coding agent or canvas, compare live directions, lock one, refine states in place and review a patch in the project’s own format. The [proposed parity checks](13-storybook-alternatives.md#how-to-check-first-release-parity) distinguish what the experiments verified from what still needs testing.
 
-**Q77 · O2 adds an optional “Design this” action to both explorers.** Open Brain Kit’s picker in Storybook, switch to Paper, set the preview to 390 px and choose **Design this**. The dedicated workspace opens on that example with those settings. A Histoire variant follows the same path. If an interaction changed what was visible, [compare the restored result with the observed state](../architecture.md#launching-from-an-explorer). Either explorer can still be used without installing the action.
+**Q77 · O2 adds an optional “Design this” action to both explorers.** Open Brain Kit’s picker in Storybook, switch to Paper, set the preview to 390 px and choose **Design this**. The dedicated workspace opens on that example with those settings. A Histoire variant follows the same path. If an interaction changed what was visible, [compare the restored result with the observed state](17-architecture-plan.md#launching-from-an-explorer). Either explorer can still be used without installing the action.
 
 **Q61 · O1 follows the component and package conventions when both explorers are present.** In a monorepo, the picker may already have Storybook stories while the settings package uses Histoire. Add a picker error state to Storybook and a new settings control’s empty state to Histoire without prompting. If a package is migrating and both catalogs contain the same component with no clear guidance, show the competing examples and ask where the new state belongs. Keep existing examples intact.
 
@@ -356,7 +356,7 @@ The [Pi experiment](04-agents-and-models.md#pi-feedback-and-images) verified tha
 
 ### Returning to a design
 
-**Q38 · O2 resumes the original task when possible.** You close Pi after round 1. The next morning you open the canvas and say “Keep the footer of 1d and show me three new directions.” With a [persistent connection](../architecture.md#installation-scope), the workspace saves your request, resumes the verified Pi conversation and delivers it once. If a temporary connection ended, the request waits for you to reconnect. Round 2 appears in the same design session.
+**Q38 · O2 resumes the original task when possible.** You close Pi after round 1. The next morning you open the canvas and say “Keep the footer of 1d and show me three new directions.” With a [persistent connection](17-architecture-plan.md#installation-scope), the workspace saves your request, resumes the verified Pi conversation and delivers it once. If a temporary connection ended, the request waits for you to reconnect. Round 2 appears in the same design session.
 
 If that conversation is gone, the workspace asks which agent should continue. You can choose a fresh Pi session or Codex in T3 Code. The chosen agent gets the brief, exact references and renders, constraints, decisions and pending request. Both canvases stay intact. The original task’s permission limits still apply. The [recovery experiment](04-agents-and-models.md#resuming-a-closed-task) shows why the workspace needs to verify the conversation before sending feedback.
 
@@ -448,15 +448,15 @@ For this hypothetical brief, the agent might answer “I’d choose 1b because y
 
 **Q75 · O4 selects Vue, TypeScript, Vite and Histoire for the workspace.** Once the external workflow works reliably, use Agentic Design on its own Vue components and Histoire variants. Keep Brain Kit as the independent React and Storybook pilot.
 
-**Q75b · O3 supports [three ways to integrate Agentic Design](../architecture.md#embedding-agentic-design).** A host can use the TypeScript SDK with its own UI, open the full workspace inside the host or embed just the comparison viewer beside a coding conversation. All three operate on the same task. The picker shown in that viewer is still Brain Kit’s React component, rendered through its own Storybook.
+**Q75b · O3 supports [three ways to integrate Agentic Design](17-architecture-plan.md#embedding-agentic-design).** A host can use the TypeScript SDK with its own UI, open the full workspace inside the host or embed just the comparison viewer beside a coding conversation. All three operate on the same task. The picker shown in that viewer is still Brain Kit’s React component, rendered through its own Storybook.
 
 **Q76 · O2 puts the SDK and full workspace embedding in the first release.** A coding environment can use the SDK to find the active picker task and open that task in the embedded workspace. The comparison viewer works inside the workspace from the start. Shipping it separately for hosts to embed follows later.
 
-**Q83 · O3 supports both [connection modes](../architecture.md#installation-scope) from the first release.** Connect Pi once for regular use or temporarily for one coding session. Either way, feedback can reach an idle task without a manual prompt. Closing the canvas keeps the connection active. Ending a temporary connection leaves no persistent host configuration.
+**Q83 · O3 supports both [connection modes](17-architecture-plan.md#installation-scope) from the first release.** Connect Pi once for regular use or temporarily for one coding session. Either way, feedback can reach an idle task without a manual prompt. Closing the canvas keeps the connection active. Ending a temporary connection leaves no persistent host configuration.
 
 **Q84 · Linux, macOS and WSL2 are first-release targets.** Run the same Brain Kit workflow on each. WSL2 needs its own installation and recovery checks, including access to the workspace and live previews from a Windows browser.
 
-**Q87 · O2 includes [remote development](../architecture.md#remote-development) in the first release.** Run T3 Code, Codex and Brain Kit on a VPS. From a laptop, open the canvas through an existing secure tunnel, try the picker alternatives and send feedback to that same task. Agentic Design keeps the session on the VPS. The existing environment establishes and restores the tunnel. Shared team sessions remain a later release under D68.
+**Q87 · O2 includes [remote development](17-architecture-plan.md#remote-development) in the first release.** Run T3 Code, Codex and Brain Kit on a VPS. From a laptop, open the canvas through an existing secure tunnel, try the picker alternatives and send feedback to that same task. Agentic Design keeps the session on the VPS. The existing environment establishes and restores the tunnel. Shared team sessions remain a later release under D68.
 
 **Q65 · O2 includes the complete project lifecycle in the first release.** Start a picker from a brief using a [configured stack or template](#starting-a-new-project). Keep it standalone or [adapt it to Brain Kit](#integrating-a-standalone-design) and continue the same session against the verified checkout. Whether the user starts on the canvas or in the coding conversation, the existing agent can deliver the approved changes within the task’s permissions. Direct model APIs follow later.
 
@@ -505,5 +505,7 @@ The first research round covers the product and Brain Kit. The follow-up on Stor
 | [14 · Component explorers](14-component-explorers.md) | How do Histoire, React Cosmos, Ladle and Preview.js compare for discovery, embedding and setup? |
 | [15 · Agent tooling](15-agent-tooling-alternatives.md) | What can DesignBench, Open Artifacts and Layout already do with project source and alternatives? |
 | [16 · Browser tests and app routes](16-browser-test-alternatives.md) | When can Playwright, Cypress or Vitest drive a workflow, and what does a live preview still need? |
+| [17 · Architecture plan](17-architecture-plan.md) | Which engineering choices and risks came before the code? The [current architecture](../architecture.md) describes what was built. |
+| [18 · Patch plan](18-patch-plan.md) | Why does an approved design get a separate implementation, and how did the four pilot exercises go? |
 
 Full replacement still includes design-system onboarding, references and capture, conversational design iteration, review and collaboration, standalone projects, presentations and exports. The Brain Kit exercise tests the most important workflow first. Authenticated Claude Design behavior, exact partner interoperability, design quality, canvas performance and full agent equivalence remain unverified.
