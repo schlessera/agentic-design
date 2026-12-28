@@ -519,13 +519,13 @@ impl Jobs {
             && adapter == "adapters/explorers/build.ts"
             && crate::policy::execution_for_source(store, &t.id, &snapshot)? == "native";
         let (result, execution) = if use_warm_pool {
+            let ticket = self.builds.ticket(attempt);
             self.verify_active(store, t, r, false)?;
             let req = crate::build_pool::BuildRequest {
                 home: &store.home,
                 checkout: &t.checkout,
                 task_id: &t.id,
                 revision_id: &r.id,
-                attempt,
                 snapshot: &snapshot,
                 scope: scope.as_ref(),
                 folder,
@@ -533,7 +533,7 @@ impl Jobs {
                 story: &t.story,
                 options: &options,
             };
-            (self.builds.build(&req)?, "native")
+            (self.builds.build(&req, &ticket)?, "native")
         } else {
             let work = folder.join("src");
             source::project(&snapshot, &work, scope.as_ref())?;
