@@ -21,6 +21,7 @@ mod render_pool;
 mod scope;
 mod server;
 mod source;
+mod storage;
 mod store;
 mod verification;
 mod workflow;
@@ -83,6 +84,9 @@ const HELP: &str = r#"Agentic Design
   design worker NAME builds CHECKOUT  Inspect where a project's previews build
   design serve [PORT]              Run the loopback service in the foreground
   design stop                      Stop this user's local service
+  design storage                   Show the disk space each design and cache uses
+  design prune                     Review and remove files that can be rebuilt
+  design delete TASK_ID            Review and delete a design with all of its files
 
 Operations
   task.bind, task.get, task.list, task.candidates, task.refresh, task.changes
@@ -101,7 +105,8 @@ Operations
   task.list defaults to the current Git checkout. Use {"all":true} for every project.
   patch.verify, patch.inspect, delivery.record, policy.get, policy.inspect, integration.preview
   artifact.export, session.export, session.import, archive.import
-  service.status, service.backup, logs.query
+  service.status, service.backup, logs.query, storage.report, storage.prune, task.delete
+  Without {"confirm":true}, storage.prune and task.delete only report what they remove.
 
 Set DESIGN_HOME for an isolated local store. Only trust checkouts whose code you
 authorize to run. Delivery requires separate approval."#;
@@ -775,6 +780,7 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
                 ensure!(status.success(), "Browser exited with {status}");
             }
         }
+        "storage" | "prune" | "delete" => storage::cli(&start(&home)?, command, &args[1..])?,
         "resume" => {
             ensure!(args.len() == 2, "Use design resume TASK_ID");
             resume(&start(&home)?, second()?)?;
@@ -816,6 +822,10 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
                 Some(text) => serde_json::from_str(text)?,
                 None => json!({}),
             };
+            ensure!(
+                op != "task.delete" || input["confirm"] != true,
+                "Use design delete TASK_ID to review and confirm the deletion"
+            );
             if op == "task.bind" {
                 input["checkout"] =
                     json!(Path::new(model::arg(&input, "checkout")?).canonicalize()?);

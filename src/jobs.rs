@@ -60,6 +60,11 @@ impl Jobs {
         }
     }
 
+    /// Only while no build is running.
+    pub(crate) fn stop_idle_workers(&self) {
+        self.builds.clear();
+    }
+
     pub fn cancel(
         &self,
         store: &Store,

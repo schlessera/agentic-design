@@ -11,6 +11,7 @@ use std::{
 // Reject arbitrary path components and CLI arguments even on failed calls.
 pub fn operation(op: &str) -> &str {
     const OPS:&str = "workspace.pair studio.url workspace.info service.status service.drain service.backup
+        storage.report storage.prune task.delete
         task.list task.bind task.get task.candidates task.resume task.refresh task.changes
         workspace.url workspace.embed archive.import session.import session.export
         project.create project.defaults project.discover project.adapt project.counterpart
@@ -40,7 +41,8 @@ pub fn cli(args: &[String], start: Instant, outcome: &str) {
         name @ ("serve" | "server" | "worker" | "client" | "mcp" | "studio" | "ci" | "discover"
         | "new" | "confirm" | "integrate" | "apply" | "undo" | "lock" | "open"
         | "compare" | "url" | "browser" | "resume" | "offer" | "stop" | "call"
-        | "connect" | "doctor" | "update" | "init" | "uninstall" | "setup") => name,
+        | "connect" | "storage" | "prune" | "delete" | "doctor" | "update" | "init"
+        | "uninstall" | "setup") => name,
         "logs" | "__preview_build" | "__preview_stop" | "__logs" => return,
         _ => "unknown",
     };

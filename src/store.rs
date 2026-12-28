@@ -104,6 +104,14 @@ fn assigned(db: &Connection, listener: &str) -> Result<Vec<Task>> {
         .collect()
 }
 
+fn others(db: &Connection, task: &str) -> Result<Vec<Task>> {
+    let mut query = db.prepare("SELECT state FROM tasks WHERE id<>?1 ORDER BY rowid")?;
+    query
+        .query_map([task], |row| row.get::<_, String>(0))?
+        .map(|raw| Ok(serde_json::from_str(&raw?)?))
+        .collect()
+}
+
 pub struct Store {
     pub home: PathBuf,
     db: Mutex<Connection>,
@@ -230,6 +238,43 @@ impl Store {
             save(&db, &current)?;
         }
         Ok(current)
+    }
+
+    /// Every task except this one.
+    pub fn others(&self, task: &str) -> Result<Vec<Task>> {
+        others(&self.db.lock().unwrap(), task)
+    }
+
+    /// Remove a task that no agent is working on. `unlink` clears what another
+    /// task stores about it and reports whether it changed anything.
+    pub fn delete(&self, key: &str, unlink: impl Fn(&mut Task) -> bool) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let task = load(&tx, key)?;
+        let mut links = self.links.lock().unwrap();
+        let mut cli = self.cli_work.lock().unwrap();
+        let mut busy = cli.get(key).is_some_and(|when| when.elapsed() < LEASE);
+        for listener in [key, task.listener()] {
+            if let Some(link) = links.get(listener).filter(|link| link.active()) {
+                busy |= link.busy(&task)
+                    || listener == key && assigned(&tx, key)?.iter().any(|t| link.busy(t));
+            }
+        }
+        ensure!(
+            !busy,
+            "An agent is working on this design. Wait for it to finish or stop it first."
+        );
+        for mut other in others(&tx, key)? {
+            if unlink(&mut other) {
+                crate::implementation::invalidate(&mut other);
+                save(&tx, &other)?;
+            }
+        }
+        tx.execute("DELETE FROM tasks WHERE id=?1", [key])?;
+        tx.commit()?;
+        links.remove(key);
+        cli.remove(key);
+        Ok(())
     }
 
     pub fn origin_tasks(&self) -> Result<Vec<String>> {

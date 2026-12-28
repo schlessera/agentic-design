@@ -232,3 +232,17 @@ test('AC70 · an exhausted owner cannot draw on the contributor budget', async t
     assert.ok(task.lockedId)
   }
 })
+
+test('A design in an accepted combination is deleted after the design that delivers it', async t=>{
+  const {a,b,right,build,call,p,proposal}=await parallel(t,'contributor')
+  const suggested=await call('reconciliation.propose',proposal)
+  const ref=await build(a.id,suggested.eventId,'compact<br>long provider')
+  await call('reconciliation.accept',{...ref,compatible:true,reason:'Both fit.'})
+  await assert.rejects(call('task.delete',{taskId:b.id}),/"Compact header" .*Delete that design first/)
+  const remove=(id:string)=>execFileSync(p.env.DESIGN_BIN,['delete',id],{env:p.env,input:'yes\n',encoding:'utf8'})
+  assert.match(remove(a.id),/Long provider name loses its link/)
+  const other=await call('task.get',{taskId:b.id})
+  assert.ok(!other.reconciliation)
+  await call('direction.lock',right)
+  assert.match(remove(b.id),/Deleted/)
+})
