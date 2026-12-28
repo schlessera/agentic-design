@@ -1,7 +1,7 @@
 //! Coding sessions that work on a task.
 use super::{Operation, Request};
 use crate::{
-    hosts::pi_models,
+    hosts::{self, pi_models},
     model::{Task, arg},
 };
 use anyhow::{Result, ensure};
@@ -28,7 +28,9 @@ pub(super) const OPERATIONS: &[Operation] = &[
     Operation::key("host.disconnect", |r, key| {
         r.store().disconnect(key, r.input)
     }),
-    Operation::key("host.next", |r, key| r.store().next_event(key, r.input)),
+    Operation::key("host.next", |r, key| {
+        hosts::next_event(r.store(), key, r.input)
+    }),
     Operation::key("host.received", |r, key| {
         r.store().receive_event(key, r.input)
     }),
@@ -54,7 +56,7 @@ fn confirmed(r: &Request) -> Result<()> {
 
 fn launch(r: &mut Request, task: &Task) -> Result<Value> {
     confirmed(r)?;
-    r.service.hosts.launch(r.store(), &task.id, r.input)
+    r.view(&r.service.hosts.launch(r.store(), &task.id, r.input)?)
 }
 
 fn stop(r: &mut Request, task: &Task) -> Result<Value> {

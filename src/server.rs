@@ -115,7 +115,7 @@ async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Respons
         .unwrap_or_default();
     let control = host == s.host;
     let base = if control {
-        crate::root().join("web/dist")
+        crate::runtime::root().join("web/dist")
     } else {
         let Some((key, suffix)) = host.split_once('.') else {
             return StatusCode::FORBIDDEN.into_response();
@@ -234,7 +234,7 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
     );
     println!("Workspace running at http://{}", service.host);
     for tid in service.store.origin_tasks()? {
-        crate::origin::wake(&service, &tid);
+        crate::dispatch::wake(&service, &tid);
     }
     let cloned = service.clone();
     let timings = tokio::spawn(async {

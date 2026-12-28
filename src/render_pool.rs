@@ -105,7 +105,7 @@ impl RenderPool {
             }
         }
         cmd.arg("--experimental-strip-types")
-            .arg(crate::worker("scripts/render.ts"))
+            .arg(crate::runtime::worker("scripts/render.ts"))
             .arg("--daemon")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -1,6 +1,6 @@
 //! Task-scoped lineage, decisions and verification. Every mutation here runs
 //! inside the same transaction as the event or review which caused it.
-use crate::model::{Case, Event, Task, arg, id};
+use super::{Case, Event, Task, arg, id};
 use crate::status::{CaseStatus, EventStatus, ReconciliationStatus, RefreshStatus, RevisionStatus};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -37,6 +37,16 @@ pub fn round_number(label: &str) -> Option<usize> {
 }
 
 impl Task {
+    /// Whether the most recent guidance about it limits this task to its stories.
+    pub fn story_only(&self) -> bool {
+        self.events
+            .iter()
+            .rev()
+            .filter(|e| matches!(e.kind.as_str(), "brief" | "feedback" | "refine"))
+            .find_map(|event| limits_to_stories(&event.text))
+            .unwrap_or(false)
+    }
+
     // The canvas gives an imported selection precedence over a previously
     // visited step until the reviewer clears it.
     pub fn comparison_step(&self) -> Option<&str> {
@@ -831,93 +841,76 @@ fn validate_display(input: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Captures retain the observation's settings and revision. A different live
-/// viewport is never inferred from the current state of the workspace.
-pub fn comparison(store: &crate::store::Store, t: &Task, input: &Value) -> Result<Value> {
-    let round = input["round"]
-        .as_u64()
-        .map(|n| n as usize)
-        .or_else(|| {
-            t.revisions
-                .iter()
-                .filter(|r| !r.superseded)
-                .filter_map(|r| round_number(&r.label))
-                .max()
-        })
-        .unwrap_or(1);
-    let view = input["view"].as_str().unwrap_or(&t.view);
-    ensure!(
-        matches!(view, "screen" | "component"),
-        "Choose Screen or Component"
-    );
-    let screen = view == "screen";
-    let mut tiles = Vec::new();
-    let mut focus = None;
-    let mut found = false;
-    for r in &t.revisions {
-        let baseline = r.label == "Current";
-        if r.role == "implementation"
-            || r.superseded
-            || (baseline && !t.baseline)
-            || (!baseline && round_number(&r.label) != Some(round))
-        {
-            continue;
-        }
-        found |= !baseline;
-        let mut tile = json!({"revisionId":r.id,"label":r.label,"title":r.title,"intent":r.intent,"status":r.status});
-        if r.visible() {
-            if !baseline {
-                focus.get_or_insert(&r.id);
-            }
-            let observed = if screen { &r.screen_review } else { &r.review };
-            let observation = r.observations.iter().rev().find(|o| {
-                Some(&o.attempt) == r.attempt.as_ref()
-                    && (o.context.get("view") == Some(&json!("screen"))) == screen
-                    && (observed.as_ref() == Some(&o.id)
-                        || observed.is_none()
-                            && o.kind == "render"
-                            && !o.context.contains_key("caseId"))
-            });
-            tile["reviewed"] = json!(observed.is_some());
-            if let Some(obs) = observation
-                && let Ok(path) = store.image(t, obs)
-            {
-                tile["imagePath"] = json!(path);
-                tile["observationId"] = json!(obs.id);
-                tile["context"] = json!(obs.context);
-                tile["kind"] = json!(obs.kind);
+/// Compare whole words, so "chat history only" never reads as "story only".
+fn limits_to_stories(text: &str) -> Option<bool> {
+    const LIMITS: [&str; 9] = [
+        "storybook only",
+        "only in storybook",
+        "only storybook",
+        "story only",
+        "stories only",
+        "only change stories",
+        "histoire only",
+        "only in histoire",
+        "only histoire",
+    ];
+    const LIFTS: [&str; 3] = ["not only stories", "not just stories", "not just storybook"];
+    let phrases = |list: &[&'static str]| -> Vec<Vec<&str>> {
+        list.iter().map(|p| p.split(' ').collect()).collect()
+    };
+    let (limits, lifts) = (phrases(&LIMITS), phrases(&LIFTS));
+    let text = text.to_lowercase();
+    let mut lifted = false;
+    for clause in text.split(|c: char| ",.;:!?()\n".contains(c)) {
+        let words: Vec<_> = clause
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        for at in 0..words.len() {
+            let starts = |list: &[Vec<&str>]| list.iter().any(|p| words[at..].starts_with(p));
+            if !starts(&limits) {
+                lifted |= starts(&lifts);
+            } else if at > 0 && matches!(words[at - 1], "not" | "longer") {
+                lifted = true;
             } else {
-                tile["kind"] = json!("unavailable");
-            }
-            let path = observation
-                .and_then(|o| o.context.get("path")?.as_str())
-                .or_else(|| r.route(view, None));
-            if let (Some(a), Some(path)) = (&r.attempt, path) {
-                tile["previewUrl"] = json!(store.preview_url(a, path));
+                return Some(true);
             }
         }
-        tiles.push(tile);
     }
-    ensure!(
-        found || round == 1 && t.revisions.len() == 1,
-        "Unknown round"
-    );
-    tiles.sort_by_key(|r| {
-        (
-            r["label"] != "Current",
-            r["label"].as_str().unwrap_or_default().to_owned(),
-        )
-    });
-    Ok(
-        json!({"taskId":t.id,"round":round,"view":view,"kind":"captures","tiles":tiles,"focus":focus,
-        "openCommand":format!("design compare {} {round}",t.id)}),
-    )
+    lifted.then_some(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Revision;
+
+    #[test]
+    fn story_limits_need_whole_words_and_can_be_lifted() {
+        for text in [
+            "Show the picker on a phone in Storybook only.",
+            "Storybook-only: add an unavailable example",
+            "Only change stories",
+            "Not a redesign. Stories only.",
+        ] {
+            assert_eq!(limits_to_stories(text), Some(true), "{text}");
+        }
+        for text in [
+            "Show chat history only on desktop",
+            "Keep the history-only view",
+            "Tell the story, only shorter",
+            "Make the button larger",
+        ] {
+            assert_eq!(limits_to_stories(text), None, "{text}");
+        }
+        for text in [
+            "Not Storybook only. Change the component too.",
+            "This is no longer story-only",
+            "Change the component, not just stories",
+        ] {
+            assert_eq!(limits_to_stories(text), Some(false), "{text}");
+        }
+    }
 
     #[test]
     fn feedback_keeps_parts_and_screen_from_an_earlier_observation() -> Result<()> {

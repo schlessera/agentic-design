@@ -1,29 +1,24 @@
 //! A delivery candidate belongs to a design task, but never becomes its design lock.
 //! The durable request owns the editor, case board and verification generation.
 use crate::status::{
-    CaseStatus, EventStatus, Flow, ImplementationStatus, OriginStatus, PatchStatus,
-    ReconciliationStatus, RefreshStatus, RevisionStatus,
+    EventStatus, Flow, ImplementationStatus, OriginStatus, PatchStatus, ReconciliationStatus,
+    RevisionStatus,
 };
 use crate::{
-    model::{Event, Revision, Task, WorkingCopy, arg, id},
+    model::{
+        Event, Revision, Task, WorkingCopy, arg,
+        candidate::{
+            active, block, check, check_deadline, check_repair_budget, current, design, event_mut,
+            failed_case, finish, gaps, hash, now, retire,
+        },
+        id,
+    },
+    rounds,
     store::Store,
     write_scope,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-fn hash(value: &Value) -> String {
-    format!("{:x}", Sha256::digest(value.to_string()))
-}
 
 fn source_identity(store: &Store, task: &Task) -> Result<Value> {
     let design = task.revision(task.locked_id.as_deref().context("Choose a design")?)?;
@@ -35,204 +30,8 @@ fn source_identity(store: &Store, task: &Task) -> Result<Value> {
     }))
 }
 
-// Pin the definition and accepted design observations, never the transient viewport
-// or the candidate's own case verdicts. Thus checking I cannot invalidate D.
-fn design(task: &Task) -> Result<String> {
-    let r = task.revision(task.locked_id.as_deref().context("Choose a design")?)?;
-    ensure!(
-        !r.superseded && r.role != "implementation",
-        "Review the current design"
-    );
-    Ok(hash(&json!([
-        task.revisions[0].id,
-        task.head,
-        task.index,
-        task.branch,
-        r.id,
-        r.attempt,
-        r.review,
-        r.screen_review,
-        task.options["writeScope"],
-        write_scope::story_only(task),
-        task.options["delivery"],
-        task.policy,
-        task.part_locks,
-        task.cases,
-        task.reconciliation["reconciliationId"],
-        task.reconciliation.status()
-    ])))
-}
-
 pub fn requires_candidate(task: &Task) -> bool {
     !task.standalone
-}
-
-fn active(task: &Task) -> bool {
-    task.implementation.is_object()
-        && !matches!(
-            task.implementation.status(),
-            Some(ImplementationStatus::Cancelled | ImplementationStatus::Stale)
-        )
-}
-
-pub fn current(task: &Task, rid: &str) -> bool {
-    active(task) && task.implementation["candidateId"] == rid
-}
-
-fn event_mut(t: &mut Task) -> Option<&mut Event> {
-    t.events
-        .iter_mut()
-        .find(|e| e.kind == "implement" && t.implementation["eventId"] == e.id)
-}
-
-fn finish(t: &mut Task, status: ImplementationStatus, note: &str) {
-    t.implementation.set_status(status);
-    t.implementation["updatedAtMs"] = json!(now());
-    if let Some(e) = event_mut(t) {
-        e.status = EventStatus::Acted;
-        e.origin_status = None;
-        e.status_note = Some(note.into());
-    }
-}
-
-fn retire(t: &mut Task, status: ImplementationStatus, reason: &str) {
-    if let Some(id) = t.implementation["candidateId"].as_str().map(str::to_owned)
-        && let Ok(r) = t.edit(&id)
-    {
-        r.superseded = true;
-        if r.status == RevisionStatus::Building {
-            r.status = RevisionStatus::Interrupted;
-        }
-    }
-    t.implementation["gaps"] = json!([reason]);
-    finish(t, status, reason);
-}
-
-pub fn invalidate(t: &mut Task) {
-    if active(t) && !design(t).is_ok_and(|digest| t.implementation["designDigest"] == digest) {
-        retire(
-            t,
-            ImplementationStatus::Stale,
-            "The approved design, constraints or baseline changed. Request a new implementation.",
-        );
-        crate::delivery::cancel_task(&t.id);
-    }
-}
-
-pub fn recover(t: &mut Task) {
-    if t.implementation.status() == Some(ImplementationStatus::Verifying) {
-        block(t, "Verification interrupted. Rerun the named checks.");
-    }
-}
-
-pub fn block(t: &mut Task, reason: &str) {
-    t.implementation["gaps"] = json!([reason]);
-    finish(t, ImplementationStatus::Blocked, reason);
-}
-
-fn check(t: &Task, request: &str) -> Result<()> {
-    ensure!(
-        t.implementation["requestId"] == request
-            && active(t)
-            && t.implementation["designDigest"] == design(t)?,
-        "Implementation request changed, cancelled or stale"
-    );
-    ensure!(
-        t.refresh.status() != Some(RefreshStatus::Building),
-        "Wait for the current refresh"
-    );
-    Ok(())
-}
-
-// Expiration pauses host work. Evidence already verified remains usable
-// independently of the time the agent was authorized to spend editing.
-pub fn expire(t: &mut Task) -> bool {
-    if matches!(
-        t.implementation.status(),
-        Some(
-            ImplementationStatus::Queued
-                | ImplementationStatus::Implementing
-                | ImplementationStatus::Candidate
-        )
-    ) && t.implementation["deadlineMs"]
-        .as_u64()
-        .is_some_and(|end| now() > end)
-    {
-        block(
-            t,
-            "Implementation time budget exhausted. Review the saved work or start a new request.",
-        );
-        return true;
-    }
-    false
-}
-
-pub(crate) fn check_deadline(t: &Task) -> Result<()> {
-    ensure!(
-        now() <= t.implementation["deadlineMs"].as_u64().unwrap_or_default(),
-        "Implementation time budget exhausted"
-    );
-    Ok(())
-}
-
-fn failed_case(info: &Flow<ImplementationStatus>) -> bool {
-    info["cases"].as_array().is_some_and(|rows| {
-        rows.iter()
-            .any(|c| c["required"] == true && c["status"] == CaseStatus::Failed)
-    })
-}
-
-fn check_repair_budget(t: &Task) -> Result<()> {
-    let info = &t.implementation;
-    let rejected = info["candidateId"].as_str().is_some_and(|id| {
-        t.revision(id)
-            .is_ok_and(|r| r.status == RevisionStatus::Rejected)
-    });
-    if rejected || failed_case(info) || info["review"]["passed"] == false {
-        ensure!(
-            info["attempts"].as_u64() < info["maxAttempts"].as_u64(),
-            "Implementation attempt budget exhausted"
-        );
-    }
-    Ok(())
-}
-
-pub fn allow_dispatch(t: &Task, event: &Event) -> Result<()> {
-    check(t, &event.request_id)?;
-    let imp = &t.implementation;
-    ensure!(
-        imp["eventId"] == event.id
-            && matches!(
-                imp.status(),
-                Some(
-                    ImplementationStatus::Queued
-                        | ImplementationStatus::Implementing
-                        | ImplementationStatus::Candidate
-                        | ImplementationStatus::Verifying
-                )
-            ),
-        "Implementation is no longer queued"
-    );
-    check_deadline(t)?;
-    if imp.status() == Some(ImplementationStatus::Queued) {
-        check_repair_budget(t)?;
-    }
-    Ok(())
-}
-
-pub fn gaps(t: &Task) -> Vec<String> {
-    let mut gaps = Vec::new();
-    let i = &t.implementation;
-    if i["review"]["required"] == true && i["review"]["passed"] != true {
-        gaps.push("Independent engineering review required for this candidate".to_string());
-    }
-    if i["review"]["passed"] == false {
-        gaps.push("Resolve the engineering review findings".to_string());
-    }
-    if i.is_object() && i["rationale"].as_str().is_none_or(|s| s.trim().is_empty()) {
-        gaps.push("Record the implementation rationale".into());
-    }
-    gaps
 }
 
 // This projection is only used for reading or updating candidate case results.
@@ -269,24 +68,6 @@ pub fn review_target(store: &Store, task: &Task, rid: &str) -> Result<Task> {
     } else {
         crate::reconcile::proposal_task(task, rid)
     }
-}
-
-pub fn reviewed(task: &mut Task, rid: &str) -> Result<()> {
-    if !current(task, rid) || task.implementation["attempt"].is_string() {
-        return Ok(());
-    }
-    let mut board = task.clone();
-    board.set_cases(rid)?;
-    for case in &mut board.cases {
-        case.history.clear();
-    }
-    task.implementation["cases"] = json!(board.cases);
-    board.locked_id = Some(rid.into());
-    task.implementation["gaps"] = json!(board.gaps());
-    task.implementation["attempt"] = json!(task.revision(rid)?.attempt);
-    task.implementation
-        .set_status(ImplementationStatus::Candidate);
-    Ok(())
 }
 
 pub fn review_cases(
@@ -410,7 +191,7 @@ pub fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Resu
         "Finish review of the current design first: {}",
         task.gaps().join(", ")
     );
-    crate::refresh::ensure_current(store, task)?;
+    crate::freshness::ensure_current(store, task)?;
     let pin = design(task)?;
     let source = source_identity(store, task)?;
     let base = store.snapshot(task, &task.revisions[0]);
@@ -506,7 +287,7 @@ pub fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Resul
     } else {
         None
     };
-    crate::refresh::ensure_current(store, task)?;
+    crate::freshness::ensure_current(store, task)?;
     let snapshot = store.claimed(&task.id, claim, None, |t| {
         check(t, req)?;
         check_deadline(t)?;
@@ -610,13 +391,13 @@ pub fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Resul
         Ok(t.clone())
     })?;
     let rid = arg(&snapshot.implementation, "candidateId")?.to_owned();
-    store.materialize(&snapshot, std::slice::from_ref(&rid))?;
-    let mut ready = store.replacements(&snapshot, std::slice::from_ref(&rid), claim)?;
+    rounds::materialize(store, &snapshot, std::slice::from_ref(&rid))?;
+    let mut ready = rounds::replacements(store, &snapshot, std::slice::from_ref(&rid), claim)?;
     store.claimed(&task.id, claim, None, |t| {
         check(t, req)?;
         check_deadline(t)?;
         ensure!(current(t, &rid), "Stale implementation editor");
-        let mut editor = store.resume_reserved(t, &rid, claim, &mut ready)?;
+        let mut editor = rounds::resume_reserved(store, t, &rid, claim, &mut ready)?;
         editor["requestId"] = json!(req);
         editor["scope"] = t.implementation["scope"].clone();
         Ok(editor)
@@ -688,7 +469,7 @@ fn change(
 }
 
 pub fn cancel(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
-    let _guard = crate::delivery::checkout_lock(store, task)?;
+    let _guard = crate::checkout::lock(&store.home, &task.checkout)?;
     let updated = change(store, task, input, private, |t, req| {
         if t.implementation.status() != Some(ImplementationStatus::Cancelled)
             || t.implementation["requestId"] != req
@@ -702,13 +483,13 @@ pub fn cancel(store: &Store, task: &Task, input: &Value, private: bool) -> Resul
         }
         Ok(())
     })?;
-    crate::delivery::cancel_task(&task.id);
+    crate::runs::cancel_task(&task.id);
     Ok(updated)
 }
 
 /// Record the reviewer's engineering verdict on the current candidate.
 pub fn review(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
-    let _guard = crate::delivery::checkout_lock(store, task)?;
+    let _guard = crate::checkout::lock(&store.home, &task.checkout)?;
     change(store, task, input, private, |t, req| {
         check(t, req)?;
         ensure!(
@@ -742,25 +523,11 @@ pub fn review(store: &Store, task: &Task, input: &Value, private: bool) -> Resul
 }
 
 pub fn resume(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
-    let _guard = crate::delivery::checkout_lock(store, task)?;
+    let _guard = crate::checkout::lock(&store.home, &task.checkout)?;
     change(store, task, input, private, |t, req| {
         check(t, req)?;
         requeue(store, t, input, private)
     })
-}
-
-// A verdict can be the last outstanding requirement. Re-read the same
-// delivery journal as Apply without running project code or issuing a write.
-pub fn refresh_readiness(store: &Store, task: &Task) -> Result<()> {
-    let info = &task.implementation;
-    if active(task)
-        && info.status() != Some(ImplementationStatus::Verifying)
-        && let Some(id) = info["patchId"].as_str()
-    {
-        let report = crate::delivery::status(store, task, id)?;
-        record(store, task, Progress::Reviewed, &report)?;
-    }
-    Ok(())
 }
 
 /// The delivery step that a report comes from.
@@ -924,16 +691,4 @@ pub fn record(store: &Store, task: &Task, step: Progress, report: &Value) -> Res
     } else {
         store.update(&task.id, update)
     }
-}
-
-#[cfg(test)]
-pub fn test_adopt(t: &mut Task, rid: &str) {
-    t.edit(rid).unwrap().role = "implementation".into();
-    t.implementation = Flow::start(
-        ImplementationStatus::Candidate,
-        json!({"requestId":id(),"revisionId":t.locked_id,"designDigest":design(t).unwrap(),
-        "baselineId":t.revisions[0].id,"candidateId":rid,
-        "attempt":t.revision(rid).unwrap().attempt,"requirements":[],"cases":t.cases,
-        "scope":{"kind":"feature","paths":["picker.js","picker.test.js","retired.md"]},"rationale":"Implement the reviewed picker layout"}),
-    );
 }

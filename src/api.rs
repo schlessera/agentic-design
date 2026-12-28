@@ -7,6 +7,7 @@ use crate::{
     model::{Task, arg},
     service::Service,
     store::Store,
+    view,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -69,7 +70,7 @@ impl<'a> Request<'a> {
     }
 
     fn view(&self, task: &Task) -> Result<Value> {
-        self.store().view(task, self.private)
+        view::full(self.store(), task, self.private)
     }
 }
 
@@ -341,9 +342,11 @@ mod tests {
         }
 
         fn task(&self) -> Result<Task> {
-            self.service
-                .store
-                .bind(&json!({"checkout":self.checkout,"trusted":true}))
+            crate::project::open(
+                &self.service.store,
+                &json!({"checkout":self.checkout,"trusted":true}),
+                None,
+            )
         }
 
         /// A browser session for one task, or for all of them with `*`.

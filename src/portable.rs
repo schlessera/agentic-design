@@ -138,7 +138,7 @@ fn render(request: &Value) -> Result<Value> {
         "portable",
         command
             .arg("--experimental-strip-types")
-            .arg(crate::worker("scripts/portable.ts"))
+            .arg(crate::runtime::worker("scripts/portable.ts"))
             .arg(file.path()),
     )?;
     Ok(serde_json::from_slice(&data)?)
@@ -302,7 +302,7 @@ fn tiles(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Vec
         add(r, None, path)?;
     }
     if !cases.is_empty() {
-        let view = store.view(task, true)?;
+        let view = crate::view::full(store, task, true)?;
         for key in cases {
             let c = task
                 .cases
@@ -896,10 +896,10 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
                 "Expected matching checkout {} with the same working files and index",
                 data.head
             );
-            task.input_scope = crate::scope::Scope::plan(task, &base);
+            task.input_scope = crate::packages::plan(task, &base);
             task.head = manifest.head;
             task.index = manifest.index;
-            task.branch = crate::delivery::branch(&task.checkout)?;
+            task.branch = crate::checkout::branch(&task.checkout)?;
             fs::write(root.join("manifest.json"), bytes)?;
         }
         task.execution = crate::policy::execution(&task.checkout, &task.execution)?.into();

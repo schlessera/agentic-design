@@ -1,8 +1,8 @@
 //! Captures of a design and the verdicts on them.
 use super::{Operation, Request, change};
 use crate::{
-    implementation,
-    model::{Task, arg},
+    delivery, implementation,
+    model::{Task, arg, candidate},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -85,8 +85,8 @@ fn review(r: &mut Request, task: &Task) -> Result<Value> {
         }
         t.review_case(r.input)
     })?;
-    if implementation::current(&updated, rid) {
-        implementation::refresh_readiness(store, &updated)?;
+    if candidate::current(&updated, rid) {
+        delivery::refresh_readiness(store, &updated)?;
         return r.view(&store.get(&task.id)?);
     }
     r.view(&updated)
@@ -118,8 +118,8 @@ fn review_batch(r: &mut Request, task: &Task) -> Result<Value> {
             t.review_cases(rid, &entries)
         }
     })?;
-    if implementation::current(task, rid) {
-        implementation::refresh_readiness(store, &store.get(&task.id)?)?;
+    if candidate::current(task, rid) {
+        delivery::refresh_readiness(store, &store.get(&task.id)?)?;
     }
     Ok(result)
 }

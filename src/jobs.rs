@@ -1,7 +1,7 @@
 use crate::logs::process::{JobOutput, ProcessLog};
 use crate::status::{CaseStatus, RefreshStatus, RevisionStatus};
 use crate::{
-    model::{Revision, Task, arg, id},
+    model::{Revision, Task, arg, candidate, id},
     source,
     store::Store,
 };
@@ -108,7 +108,7 @@ impl Jobs {
                         && if cases {
                             rev.status == RevisionStatus::Ready
                                 && (current.locked_id.as_ref() == Some(&r.id)
-                                    || crate::implementation::current(&current, &r.id))
+                                    || candidate::current(&current, &r.id))
                         } else {
                             rev.status == RevisionStatus::Building
                         }
@@ -164,7 +164,7 @@ impl Jobs {
                 }
             }
             cmd.arg("--experimental-strip-types")
-                .arg(crate::worker(script));
+                .arg(crate::runtime::worker(script));
             // Copies omit .git. Stop Storybook and Vue's TS service from
             // walking into an unrelated repo that contains DESIGN_HOME.
             // A tsconfig inside the copy still takes precedence.
@@ -280,10 +280,10 @@ impl Jobs {
             let editor = input["editorId"].as_str();
             if t.revision(rid)?.role == "implementation" {
                 ensure!(
-                    crate::implementation::current(t, rid) && t.revision(rid)?.editable(),
+                    candidate::current(t, rid) && t.revision(rid)?.editable(),
                     "Stale or sealed implementation"
                 );
-                crate::implementation::check_deadline(t)?;
+                candidate::check_deadline(t)?;
                 ensure!(editor.is_some(), "Provide the implementation editorId");
                 t.implementation["rationale"] = json!(arg(input, "rationale")?);
             }
@@ -340,10 +340,7 @@ impl Jobs {
                         task.view_settings["height"] = viewport["height"].clone();
                     }
                     if let Some(impact) = impact {
-                        ensure!(
-                            crate::implementation::current(task, rid),
-                            "Candidate is stale"
-                        );
+                        ensure!(candidate::current(task, rid), "Candidate is stale");
                         let info = &mut task.implementation;
                         if impact["reviewRequired"] == true {
                             info["review"]["required"] = json!(true);
@@ -495,7 +492,7 @@ impl Jobs {
             }
             diff = Some(path);
         }
-        let scope = crate::scope::Scope::plan(t, &snapshot);
+        let scope = crate::packages::plan(t, &snapshot);
         if target.is_some() {
             for previous in [
                 t.input_scope.as_ref(),
