@@ -10,7 +10,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { chromium } from 'playwright'
-import { brainKitBuild } from '../adapters/storybook/build.ts'
+import { brainKitBuild } from './brain-kit/build.ts'
 import { checkStory, parseModule, walk } from '../adapters/explorers/story-scope.ts'
 import { nativeTests } from './brain-kit-verify.ts'
 import { assertConsumers } from './implementation-consumers.ts'

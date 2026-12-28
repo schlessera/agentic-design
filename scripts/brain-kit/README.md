@@ -9,10 +9,10 @@ set -eu
 run=$(mktemp -d)
 mkdir "$run/source"
 git -C "$BRAIN_KIT" archive 211bacc269cc864a5d32c57a52d5d903e2f08c66 | tar -xf - -C "$run/source"
-git -C "$run/source" apply "$PWD/adapters/storybook/fixtures/1a.patch"
-git -C "$run/source" apply "$PWD/adapters/storybook/fixtures/2a.patch"
-node adapters/storybook/build.ts "$run/source" "$run/preview" chrome-modelpicker--temporary-handoff-with-effort
-node adapters/storybook/verify.ts "$run/preview" 'Chat model · locked' "$run/screenshots"
+git -C "$run/source" apply "$PWD/scripts/brain-kit/fixtures/1a.patch"
+git -C "$run/source" apply "$PWD/scripts/brain-kit/fixtures/2a.patch"
+node scripts/brain-kit/build.ts "$run/source" "$run/preview" chrome-modelpicker--temporary-handoff-with-effort
+node scripts/brain-kit/verify.ts "$run/preview" 'Chat model · locked' "$run/screenshots"
 ```
 
 Set `DESIGN_STORYBOOK_TESTS=1` for the worker to run the native ModelPicker and ComposerTheme Vitest suites in both Storybook projects before building. Those suites also need the Chromium revision for Brain Kit's pinned Playwright version. Diagnostics go to stderr. On success stdout contains one JSON result with the preview path.

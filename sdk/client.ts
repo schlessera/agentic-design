@@ -188,7 +188,7 @@ export interface Task {
   previewBuild?: { server: string; profile: string }
   previewBuildError?: string
   inputScope?: {
-    kind: 'static' | 'package' | 'workspace' | 'brain-kit'
+    kind: 'static' | 'package' | 'workspace'
     roots: string[]
     omitted?: string[]
     filters: string[]

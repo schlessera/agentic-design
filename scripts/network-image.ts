@@ -39,6 +39,8 @@ function context(runtime:string, destination:string) {
   // The adapters only need module mode. Package version and host dependencies
   // must not invalidate an otherwise identical image.
   copy('package.json',Buffer.from('{"type":"module"}\n'))
+  // A released updater checks the next release with its own copy of this rule.
+  // An input that needs a wider rule would stop that upgrade.
   for (const rule of rules) {
     if (!/^!adapters\/(?:explorers|storybook)\/(?:fixtures\/)?[\w-]+(?:\.stories)?\.(?:[jt]sx?|html)$/.test(rule))
       throw new Error('Unexpected packaged preview image input')

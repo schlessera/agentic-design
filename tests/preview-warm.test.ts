@@ -53,7 +53,7 @@ async function project(t: TestContext, files: Files, modules?: string) {
       return (await Promise.all(scripts.map(name => readFile(join(site, name), 'utf8')))).join('\n')
     }
     const built: Built = reply.result
-    return { site, code: await code(), titles: built.catalog.map(row => row.title).sort() }
+    return { site, built, code: await code(), titles: built.catalog.map(row => row.title).sort() }
   }
   return { source, build }
 }
@@ -114,6 +114,24 @@ if (process.env.DESIGN_EXPLORER_TESTS === '1') {
     const second = await build({ explorer: 'storybook' }, { '.storybook/Second.stories.jsx': button('Second') }, ['src/Button.stories.jsx'])
     assert.deepEqual(second.titles, ['Intro / Primary', 'Nested/Deep / Primary', 'Second / Primary'])
     assert.deepEqual((await readdir(source)).filter(name => name.startsWith('.design')), [])
+  })
+
+  test('Preview settings choose the first story, the stories to build and the screens', { timeout: 300000 }, async t => {
+    const { build } = await project(t, {
+      'package.json': { name: 'settings-storybook', private: true, type: 'module',
+        dependencies: { react: '19.3.1', 'react-dom': '19.3.1' },
+        devDependencies: { storybook: '11.0.5', '@storybook/react-vite': '11.0.5', vite: '8.4.3', typescript: '5.9.3' } },
+      '.storybook/main.js': "export default { stories: ['../src/*.stories.jsx'], framework: '@storybook/react-vite' }\n",
+      'src/Button.stories.jsx': "export default { title: 'Button' }\nexport const Primary = { render: () => <button>Buy</button> }\n",
+      'src/Checkout.stories.jsx': "export default { title: 'Screens/Checkout' }\nexport const Desk = { render: () => <main>Desk</main> }\nexport const Phone = { render: () => <main>Phone</main> }\n",
+    })
+    const { built, titles } = await build({ previewSettings: { package: '.', story: 'screens-checkout--phone', stories: 'requested',
+      screens: { title: 'Screens', width: 448, height: 912 } } })
+    assert.deepEqual(titles, ['Screens/Checkout / Desk', 'Screens/Checkout / Phone'])
+    assert.match(built.path, /id=screens-checkout--phone/)
+    assert.equal(built.screenPath, built.path)
+    assert.equal(built.simulated, false)
+    assert.deepEqual(built.viewport, { width: 448, height: 912 })
   })
 
   test('A warm Vue Storybook uses an imported props type that changed on its own', { timeout: 300000 }, async t => {

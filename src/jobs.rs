@@ -508,10 +508,22 @@ impl Jobs {
             }
         }
         let mut options = Value::Object(t.options.as_object().cloned().unwrap_or_default());
-        options.as_object_mut().unwrap().remove("writeScope");
-        options.as_object_mut().unwrap().remove("workspaceFilters");
-        options.as_object_mut().unwrap().remove("staticPackage");
-        if scope.as_ref().is_some_and(|s| s.kind == "static") {
+        for name in [
+            "writeScope",
+            "workspaceFilters",
+            "staticPackage",
+            "previewSettings",
+        ] {
+            options.as_object_mut().unwrap().remove(name);
+        }
+        let settings = crate::packages::preview(&snapshot)?;
+        if !settings.is_null() {
+            options["previewSettings"] = settings;
+        }
+        if scope
+            .as_ref()
+            .is_some_and(|s| s.kind == crate::scope::Kind::Static)
+        {
             options["staticPackage"] = json!(true);
         }
         if let Some(s) = &scope
