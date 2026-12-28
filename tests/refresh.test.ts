@@ -360,7 +360,7 @@ test('open a checkout during a merge conflict and read its files again only afte
 case "$*" in *--others*) echo >> '${scans}';; esac
 exec '${real}' "$@"
 `, { mode: 0o755 })
-  env.PATH = join(state, 'bin') + delimiter + env.PATH
+  Object.assign(env, { PATH: join(state, 'bin') + delimiter + process.env.PATH })
 
   const task = await call('task.bind', { checkout, trusted: true, brief: 'A compact control' })
   const taskId = task.id

@@ -1,4 +1,5 @@
 mod build_pool;
+mod catalog;
 mod ci;
 mod container;
 mod delivery;

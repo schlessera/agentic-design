@@ -799,6 +799,10 @@ async fn call(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default()
         .to_owned();
+    // Clients from before this option need all stories in every revision.
+    let compact = headers
+        .get("x-design-catalogs")
+        .is_some_and(|v| v == "compact");
     let input = match Json::<Value>::from_request(request, &s).await {
         Ok(Json(value)) => value,
         Err(err) => {
@@ -816,7 +820,10 @@ async fn call(
                 "role":if token==s.secret {"private"} else {"workspace"}
             });
             let run = Instant::now();
-            let reply = s.call(&name, &input, &token, &mut trace);
+            let mut reply = s.call(&name, &input, &token, &mut trace);
+            if !compact && let Ok(data) = &mut reply {
+                crate::catalog::expand(data);
+            }
             trace["handlerMs"] = json!(logs::millis(run));
             let encode = Instant::now();
             let response = match &reply {

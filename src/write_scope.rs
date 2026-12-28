@@ -649,7 +649,7 @@ mod tests {
             }],
             story: "picker--default".into(),
             revisions: vec![Revision {
-                catalog: vec![json!({"id":"picker--default","source":file})],
+                catalog: vec![json!({"id":"picker--default","source":file})].into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -658,11 +658,11 @@ mod tests {
         assert_eq!(approved["paths"], json!([file]));
         task.story = "auto".into();
         task.revisions[0].preview = Some("/picker".into());
-        task.revisions[0].catalog[0]["path"] = json!("/picker");
-        task.revisions[0].catalog.insert(
-            0,
+        task.revisions[0].catalog = vec![
             json!({"id":"other","path":"/other","source":"Other.stories.ts"}),
-        );
+            json!({"id":"picker--default","path":"/picker","source":file}),
+        ]
+        .into();
         assert_eq!(exploration(&before, &task)?.unwrap(), approved);
         let feature = json!({"kind":"feature","paths":["Picker.tsx"]});
         assert!(resolve(&before, &task, &feature).is_err());

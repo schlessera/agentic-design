@@ -117,7 +117,7 @@ fn assigned(db: &Connection, listener: &str) -> Result<Vec<Task>> {
     )?;
     query
         .query_map([listener], |row| row.get::<_, String>(0))?
-        .map(|raw| Ok(serde_json::from_str(&raw?)?))
+        .map(|raw| Ok(Task::parse(&raw?)?))
         .collect()
 }
 
@@ -125,7 +125,7 @@ fn others(db: &Connection, task: &str) -> Result<Vec<Task>> {
     let mut query = db.prepare("SELECT state FROM tasks WHERE id<>?1 ORDER BY rowid")?;
     query
         .query_map([task], |row| row.get::<_, String>(0))?
-        .map(|raw| Ok(serde_json::from_str(&raw?)?))
+        .map(|raw| Ok(Task::parse(&raw?)?))
         .collect()
 }
 
@@ -144,14 +144,14 @@ fn load(db: &Connection, id: &str) -> Result<Task> {
             row.get(0)
         })
         .context("Unknown task")?;
-    Ok(serde_json::from_str(&raw)?)
+    Ok(Task::parse(&raw)?)
 }
 
 fn save(db: &Connection, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks(id,state) VALUES(?1,?2)
         ON CONFLICT(id) DO UPDATE SET state=excluded.state",
-        [&task.id, &serde_json::to_string(task)?],
+        [&task.id, &serde_json::to_string(&task.compact(|_| true))?],
     )?;
     Ok(())
 }
@@ -235,7 +235,7 @@ impl Store {
         );
         self.db.lock().unwrap().execute(
             "INSERT INTO tasks(id,state) VALUES(?1,?2)",
-            [&t.id, &serde_json::to_string(t)?],
+            [&t.id, &serde_json::to_string(&t.compact(|_| true))?],
         )?;
         Ok(())
     }
@@ -1004,7 +1004,15 @@ impl Store {
         let auto = crate::origin::active(&self.home, t);
         serde_json::to_writer(
             &mut hash,
-            &(&self.boot, t, private, connected, offers, activity, auto),
+            &(
+                &self.boot,
+                t.compact(|_| true),
+                private,
+                connected,
+                offers,
+                activity,
+                auto,
+            ),
         )?;
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -1033,8 +1041,12 @@ impl Store {
         Ok(row)
     }
 
+    /// Each story list is there once. The service puts all of them back for a
+    /// client that needs that, see `catalog::expand`.
     pub fn view(&self, t: &Task, private: bool) -> Result<Value> {
-        let mut v = json!(t);
+        let shown = |r: &Revision| private || t.baseline || r.label != "Current";
+        let short = t.compact(shown);
+        let mut v = json!(short);
         v["implementationVersion"] = json!(1);
         v.as_object_mut().unwrap().remove("implementationHistory");
         if t.implementation.is_object() {
@@ -1140,7 +1152,11 @@ impl Store {
                     .find(|r| r.role != "implementation" && r.visible() && !r.superseded)
             });
         if let Some(r) = current {
-            v["catalog"] = json!(r.catalog);
+            v["catalog"] = json!(if shown(r) {
+                short.revision(&r.id)?.catalog.link(&r.id)
+            } else {
+                r.catalog.clone()
+            });
             v["framework"] = json!(r.framework);
             v["explorer"] = json!(r.explorer);
             v["simulated"] = json!(r.simulated);
@@ -1161,12 +1177,11 @@ impl Store {
                 row["url"] = json!(self.preview_url(a, path));
             }
         }
-        if !private && !t.baseline {
-            v["revisions"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|r| r["label"] != "Current");
-        }
+        let mut keep = t.revisions.iter().map(shown);
+        v["revisions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|_| keep.next().unwrap_or_default());
         v["gaps"] = if t.options["archive"].is_object() {
             t.options["archive"]["gaps"].clone()
         } else {

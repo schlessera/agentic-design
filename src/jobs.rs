@@ -744,7 +744,7 @@ impl Jobs {
                 reply["imagePath"] = json!(store.image(t, obs)?);
             }
         }
-        rev.catalog = catalog;
+        rev.catalog = catalog.into();
         reply["coverage"] = t.coverage(&rev);
         rev.describe_review(&mut reply);
         Ok((rev, reply))

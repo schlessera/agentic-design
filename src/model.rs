@@ -129,7 +129,7 @@ pub struct Revision {
     pub screen_preview: Option<String>,
     pub screen_review: Option<String>,
     pub screen_note: Option<String>,
-    pub catalog: Vec<Value>,
+    pub catalog: crate::catalog::Catalog,
     pub explorer: Option<String>,
     pub framework: Option<String>,
     pub simulated: bool,
