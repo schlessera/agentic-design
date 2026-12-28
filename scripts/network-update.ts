@@ -7,7 +7,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import metadata from '../package.json' with {type:'json'}
 import { Devices, type Device, type Profile } from './network-auth.ts'
 import { prepareImage, verifyImage } from './network-image.ts'
-import { latest, newer, stage } from './network-install.ts'
+import { latest, newer, retire, stage } from './network-install.ts'
 import { failure, record } from './network-logs.ts'
 import { ReleaseFeed, type ReleaseInfo } from './network-release.ts'
 import { HttpError, rpc, run } from './network-transport.ts'
@@ -332,10 +332,17 @@ async function switchIdle(home:string, target:string, permitted?:()=>Promise<boo
     if (!lock.valid()) return 'The update window expired'
     await run(binary,['stop'],{timeout:15_000})
     if (!lock.valid()) throw new Error('The update window expired')
+    if (previous && previous !== target) write(join(home,'network','previous'),previous)
     write(path,target)
   } finally {
     lock.release()
   }
+}
+
+// A release that cannot be removed must not fail the update that replaced it.
+async function clean(home:string) {
+  try { await retire(home) }
+  catch (error) { console.error('Could not remove old releases.',(error as Error).message) }
 }
 
 function restart(port?:string,workerSession?:string) {
@@ -367,6 +374,7 @@ export async function action(home:string, command:string, apply:boolean, profile
     if (await needsImage(home)) await verifyPreview(home,target,await preparePreview(home,target))
     const busy = await switchIdle(home,target)
     if (busy) throw new Error(busy + '. Finish active work before updating this client.')
+    await clean(home)
     return {installed:target,restart:'Reopen any running Studio or MCP clients'}
   }
   // Request one local sync even when this node has not opted into future rollouts.
@@ -383,7 +391,7 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
   const id = fleet ? 'server' : profile.device.id
   const identity = fleet ? {source:'server'} : {source:'worker',deviceId:id}
   let phase:Phase = 'current'
-  let preparing = false, initialized = false, retryAfter = 0, disconnected = false
+  let preparing = false, initialized = false, cleaned = false, retryAfter = 0, disconnected = false
   let staged:{target:string,image?:Image}|undefined
   let image:true|undefined
   let reason:string|undefined
@@ -452,7 +460,14 @@ export async function follow(home:string,automatic:boolean,signal:AbortSignal,so
         // Keep sending heartbeats throughout builds and backoff.
       } else if (!updating) {
         if (!initialized || fleet && pendingPreview(home) && previewHost(home,fleet)) await bootstrap()
-        else phase = newer(target,version) ? 'available' : 'current'
+        else {
+          phase = newer(target,version) ? 'available' : 'current'
+          // This release has started and reached its server, so the update succeeded.
+          if (!cleaned && read(join(home,'network','active')) === version) {
+            cleaned = true
+            void clean(home)
+          }
+        }
       } else if (staged?.target === target && (staged.image || !previewHost(home,fleet))) {
         if (staged.image) {
           // A prune during the idle wait must not stop a working service.

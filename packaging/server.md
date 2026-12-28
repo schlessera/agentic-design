@@ -354,6 +354,7 @@ You can upgrade directly from 0.3.0 through 0.7.0. Those updaters switch the bin
 - **No interrupted work:** Each machine stages the verified npm pair (checked with SHA-512) under `DESIGN_HOME/network/releases` without overwriting global npm installs. Activation waits for active requests, preview builds, refreshes, and agent work to settle. Close direct local tabs opened with `design studio` (their polling keeps the local service busy for 30 seconds after the last request), and stop any Studio-managed Pi session when ready. CLI edits have a 30-second grace period while keeping draft files on disk.
 - **Zero-disruption Studio tabs:** Network Studio tabs can stay open. Recent editing pauses server activation for 15 seconds, and once the server restarts, open tabs reconnect automatically with open projects, previews, and unsent drafts intact.
 - **Instant fallback:** If an upgrade ever needs recovery, stop managed processes and run commands with `DESIGN_SKIP_UPGRADE=1` (for example `DESIGN_SKIP_UPGRADE=1 design --version`) to bypass staged releases and fall back to the original installation. Keep your base installation in place, and run `design update` separately to refresh project skills.
+- **Bounded disk use:** Once an updated machine has started and reached its server, it keeps the active release and the one it replaced, and removes older releases. A release that a running MCP server, host listener or other process still uses stays until a later update or restart. Clients clean up when `sync --yes` finishes.
 
 ---
 

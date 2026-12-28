@@ -182,12 +182,15 @@ export async function frameworks(root: string) {
 }
 
 export function mcpServer() {
+  // A managed release has no launcher of its own and is removed after later updates.
+  // Register the original installation, which starts the active release.
+  const root = process.env.DESIGN_LAUNCHER_ROOT || runtime
   // A cached npx installation can disappear. Register a pinned launcher instead.
-  if (runtime.split('/').includes('_npx'))
+  if (root.split('/').includes('_npx'))
     return { command: 'npx', args: ['--yes', '@schlessera/agentic-design@' + version, 'mcp'] }
-  const wrapper = join(runtime, 'design.mjs')
+  const wrapper = join(root, 'design.mjs')
   if (existsSync(wrapper)) return { command: process.execPath, args: [wrapper, 'mcp'] }
-  return { command: binary, args: ['mcp'] }
+  return { command: process.env.DESIGN_LAUNCHER || binary, args: ['mcp'] }
 }
 
 export function hasChromium() {
