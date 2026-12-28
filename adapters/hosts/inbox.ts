@@ -84,6 +84,7 @@ export function message(task: Task, event: Notice) {
   const taskId = event.taskId ?? task.id;
   const reservation = { taskId, eventId: event.id, claimId: event.claimId };
   const reply = `Send your answer to the canvas using ${cli} call feedback.reply with one JSON argument containing taskId, eventId, claimId and text. Explain tradeoffs and recommend a direction when asked. Stop without generating or locking a design.`;
+  const report = `If you have a question or stop before the work is complete, say why on the canvas using ${cli} call feedback.reply with one JSON argument containing taskId, eventId, claimId and text. The reviewer may not see this conversation. The request stays open and a later report replaces this one.`;
   return [
     `[${deliveryKey(task, event)}]`,
     "Design work for the bound checkout. Follow the original task permissions. Keep the checkout and index unchanged during exploration and verification.",
@@ -101,9 +102,10 @@ export function message(task: Task, event: Notice) {
       "Continue the saved implementation using agentic-design-deliver. Keep the approved design, checkout and index unchanged.",
       `${cli} call implementation.inspect ${quote(JSON.stringify({ taskId, requestId:event.requestId }))}`,
       "Check the assignment is current before editing. Inspect the locked source, evidence, project instructions, neighboring implementations, package boundaries and real callers. Identify a native assertion for each changed behavior.",
-      "For a new or interrupted draft use the same request and claim. For a requested repair of a sealed candidate use implementation.repair with a stable retryId and findings.",
+      "For a new or interrupted draft use the same request and claim. For a requested repair of a sealed candidate use implementation.repair with a stable retryId and findings. A statusNote in the request is the reviewer's answer or repair note.",
       `${cli} call implementation.reserve ${quote(JSON.stringify({ taskId, requestId:event.requestId, claimId:event.claimId }))}`,
       "Edit only the returned dir within the write scope. For story-only work use the existing component API and native examples. If scope is insufficient, report the smallest required expansion and stop.",
+      report,
       "Use the candidate id for preview.build (include editorId and rationale), review.record and state captures and reviews. Inspect both views and compare matching states with the approved design. Escalate material differences.",
       "Register real project checks with verification.plan in the trusted CLI. Include the active claimId on verification.plan, patch.verify and patch.cancel. Use the locked revisionId and separate candidateId for patch.prepare and patch.verify with the plan's checkIds. Inspect failures and report gaps. A replay alone cannot verify behavior.",
       "Stop at the patch for review-only tasks. Never apply or publish through this request.",
@@ -129,6 +131,7 @@ export function message(task: Task, event: Notice) {
       "Record state.reviewBatch with taskId, revisionId, claimId and reviews containing each caseId, fresh observationId, note and explicit boolean passed. Unchanged images still need a verdict for each case. Report failed and missing cases. Check integration in the actual screen and label simulations.",
       "For changes to an existing app, verify the real caller using its source and a screen or integration test. If the change only works with story-only props, mark the affected case failed even when the story tests pass.",
       "Finish the design review and report outstanding cases. Implementation requires a separate request.",
+      report,
     ]),
   ].join("\n");
 }

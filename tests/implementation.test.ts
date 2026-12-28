@@ -241,6 +241,50 @@ test('A rejected render is immutable. A scope expansion requires a reason and a 
   await assert.rejects(call('implementation.reserve',request),/stale/)
 })
 
+test('An agent that stops leaves its question on the open implementation, and the reviewer answers it or widens the scope',async t=>{
+  const {call,connect,inspect,taskId,request,original,editor,sdk} = await approved(t,'component',true)
+  const saved = async () => (await sdk.get(taskId)).events.filter(e=>e.kind==='implement')
+  const report = {taskId,eventId:original.eventId,text:'The project has no test.'}
+  await call('feedback.reply',report)
+  const text = 'The project has no test. May I add picker.test.mjs?'
+  const receipt = await call('feedback.reply',{...report,text})
+  assert.equal(receipt.status,'received')
+  assert.deepEqual((await saved())[0].reply,{host:'pi',text})
+  assert.equal((await inspect()).status,'implementing')
+  await assert.rejects(sdk.call('feedback.reply',{...report,text:'Not the agent'}))
+
+  // The answer starts a new turn on the same request and draft.
+  const note = 'Not yet. Check the label in the browser first.'
+  const answered = await sdk.resumeImplementation(taskId,request.requestId,note)
+  assert.equal(answered.status,'queued')
+  assert.equal(answered.candidateId,editor.id)
+  await sdk.resumeImplementation(taskId,request.requestId,note)
+  const [first,second,...more] = await saved()
+  assert.equal(more.length,0)
+  assert.equal(first.status,'acted')
+  assert.equal(first.reply?.text,text)
+  assert.equal(second.status,'saved')
+  assert.equal(second.reply,undefined)
+  const {claimId,connectionId} = await connect()
+  const {event} = await call('host.next',{taskId,connectionId})
+  assert.equal(event.id,second.id)
+  assert.equal(event.statusNote,note)
+  await assert.rejects(call('feedback.reply',{...report,claimId}),/replaced/)
+  const again = await call('implementation.reserve',{...request,claimId})
+  assert.equal(again.id,editor.id)
+
+  // More files need a new request. The question stays with the old one.
+  const stopped = {taskId,claimId,eventId:second.id,text:'The browser check passed. I still need picker.test.mjs.'}
+  await call('feedback.reply',stopped)
+  await sdk.cancelImplementation(taskId,request.requestId)
+  await assert.rejects(call('feedback.reply',{...stopped,text:'Too late'}),/cancelled/)
+  await sdk.requestImplementation(taskId,{revisionId:request.revisionId,requestId:'with-test',
+    scope:{kind:'component',paths:['picker.txt','picker.test.mjs']},scopeReason:'The label needs a test'})
+  const events = await saved()
+  assert.deepEqual(events.map(e=>[e.status,e.reply?.text]),[['acted',text],['acted',stopped.text],['saved',undefined]])
+  assert.equal((await call('host.next',{taskId,connectionId})).event.id,events[2].id)
+})
+
 test('A later story-only restriction retires a verified production patch, a discussion does not',async t=>{
   const {call,taskId,editor,request,inspect,seal,prepare,sdk} = await approved(t)
   await seal()

@@ -86,7 +86,7 @@ tool('feedback.submit', 'Save a brief or feedback. Set ask=true for discussion w
   redirect:z.boolean().optional(), reserveChoice:z.boolean().optional(),
   repeat:z.boolean().optional(), reusePending:z.boolean().optional(),
 })
-tool('feedback.reply', 'Answer a design question or recommend a direction without generating or locking a design.', {
+tool('feedback.reply', 'Answer a design question or recommend a direction without generating or locking a design. For an implementation or a state check, report a question or why you stopped. That request stays open and a later report replaces the last one.', {
   ...task, ...claim, eventId:text, text,
 })
 tool('round.reserve', 'Reserve one draft directory per slot for this event. Retry to recover the same slots.', {

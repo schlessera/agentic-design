@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { ArrowRight, Check, CircleAlert, CodeXml, FolderGit2, LoaderCircle, Square } from '@lucide/vue'
+import { ArrowRight, Check, CircleAlert, CodeXml, FolderGit2, LoaderCircle, Sparkles, Square } from '@lucide/vue'
 import type { DesignClient, Implementation, ImplementationRequest, Revision, Task, WriteScope } from '../sdk/client'
 import { hostNames, message } from './labels'
 
@@ -36,7 +36,12 @@ const paths = (list: string) => list.split('\n').map(s => s.trim()).filter(Boole
 const owners = (packages:string[]) => packages.map(p => p === '.' ? 'Project root' : p).join(', ')
 const host = computed(() => props.task.autoDelivery ? 'T3 Code' : hostNames[props.task.host])
 const repair = computed(() => request.value?.status === 'blocked' && !!request.value.candidateId)
-const canResume = computed(() => request.value?.status === 'blocked' && (!repair.value || request.value.attempts < request.value.maxAttempts))
+const event = computed(() => props.task.events.findLast(e => e.kind === 'implement' && e.requestId === request.value?.requestId))
+const report = computed(() => event.value?.reply)
+// The agent stopped with a question before anything failed.
+const answering = computed(() => !!report.value && ['queued','implementing','candidate'].includes(request.value!.status))
+const canResume = computed(() => answering.value ||
+  request.value?.status === 'blocked' && (!repair.value || request.value.attempts < request.value.maxAttempts))
 const canReview = computed(() => request.value?.review?.required && candidate.value?.status === 'ready' &&
   !finished.value && request.value.status !== 'verifying' && request.value.review.passed !== true)
 const selected = ref('')
@@ -64,7 +69,7 @@ watch([() => original.value?.observationId, () => current.value?.observationId, 
     } catch (reason) { if (!cancelled) imageError.value = message(reason) }
   }, {immediate:true})
 
-watch([() => request.value?.requestId,() => request.value?.candidateId,() => request.value?.status], () => {
+watch([() => request.value?.requestId,() => request.value?.candidateId,() => request.value?.status,() => event.value?.id], () => {
   note.value = ''
   waiting.value = false
 })
@@ -121,6 +126,10 @@ function review(passed:boolean) {
       <template v-else>
         <p v-if="spend?.hostReason || spend?.reason" class="warning">{{ spend.hostReason || spend.reason }}</p>
         <p v-else-if="spend?.remainingCents != null">Remaining budget · {{ (spend.remainingCents/100).toFixed(2) }} USD</p>
+        <div v-if="report" class="report">
+          <h3><Sparkles /> {{ hostNames[report.host] }}</h3>
+          <p>{{ report.text }}</p>
+        </div>
         <form v-if="!request || finished" @submit.prevent="start">
           <h3>Changes allowed</h3>
           <p>Work starts from the captured checkout in a separate copy. The approved design and working files stay unchanged.</p>
@@ -176,28 +185,29 @@ function review(passed:boolean) {
           <p v-for="path in request.scope.paths" :key="path"><code>{{ path }}</code></p>
           <p v-if="request.scope.story">Story or variant · {{ request.scope.story }}</p>
           <p v-if="request.scope.exclude?.length">Excluded · {{ request.scope.exclude.join(', ') }}</p>
-          <p v-if="request.repairNote">Repair requested · {{ request.repairNote }}</p>
+          <p v-if="request.repairNote">Note to the agent · {{ request.repairNote }}</p>
           <p v-if="request.rationale">{{ request.rationale }}</p>
           <p v-if="request.status === 'queued' && task.host === 'cli' && !task.autoDelivery">
             Pick up this request on the checkout machine.
             <code class="pickup">design call implementation.inspect '{{ JSON.stringify({taskId:checkoutId}) }}'</code>
           </p>
           <p v-else-if="request.status === 'queued' && !task.connected && !task.autoDelivery">Waiting for the bound agent to reconnect.</p>
-          <p v-else-if="request.status === 'implementing'"><LoaderCircle class="spin" /> Preparing the candidate in a separate copy.</p>
+          <p v-else-if="request.status === 'implementing' && !report"><LoaderCircle class="spin" /> Preparing the candidate in a separate copy.</p>
           <p v-if="request.checkIds?.length">Project checks · {{ request.checkIds.join(', ') }}</p>
           <p v-else>Waiting for named project checks.</p>
           <p v-for="gap in request.gaps" :key="gap" class="warning"><CircleAlert /> {{ gap }}</p>
           <p v-if="request.review?.note">Engineering review · {{ request.review.note }}</p>
           <p v-else-if="request.review?.required">An independent engineering review is required before delivery.</p>
-          <label v-if="canReview || canResume">Review or repair notes
-            <textarea v-model="note" rows="2" placeholder="Cite affected files, behavior and evidence" />
+          <label v-if="canReview || canResume">{{ answering ? 'Your answer or notes' : 'Review or repair notes' }}
+            <textarea v-model="note" rows="2" :placeholder="answering ? 'Answer the agent or say how to continue' : 'Cite affected files, behavior and evidence'" />
           </label>
+          <small v-if="answering">To allow more files, cancel this request and start one with a wider scope.</small>
           <footer>
             <button v-if="request.patchId" class="primary" @click="emit('review')">Review patch <ArrowRight /></button>
             <button v-if="canReview" class="secondary" :disabled="!note.trim() || busy || waiting" @click="review(true)"><Check /> Pass review</button>
             <button v-if="canReview" class="secondary" :disabled="!note.trim() || busy || waiting" @click="review(false)">Record issue</button>
-            <button v-if="canResume" class="secondary" :disabled="busy || waiting" @click="run(() => client.resumeImplementation(task.id,request!.requestId,note.trim() || undefined))">
-              {{ repair ? 'Request repair' : 'Resume implementation' }}
+            <button v-if="canResume" class="secondary" :disabled="busy || waiting || answering && !note.trim()" @click="run(() => client.resumeImplementation(task.id,request!.requestId,note.trim() || undefined))">
+              {{ answering ? 'Send answer' : repair ? 'Request repair' : 'Resume implementation' }}
             </button>
             <button v-if="request.status !== 'verified'" class="secondary" :disabled="busy || waiting" @click="run(() => client.cancelImplementation(task.id,request!.requestId))"><Square /> Cancel implementation</button>
           </footer>
@@ -235,6 +245,9 @@ form h3:not(:first-child) { margin-top: 20px }
 .stage { padding: 3px 8px; border-radius: 6px; background: var(--pale); color: var(--blue); font-weight: 580 }
 .verified { color: #15654b; background: #ddf5eb }
 .blocked, .stale, .cancelled { color: #984b0e; background: #fff3e3 }
+.report { margin-top: 16px; padding: 12px 18px; border-radius: 12px; background: var(--pale) }
+.report p { color: inherit; white-space: pre-wrap }
+.report svg { vertical-align: middle; color: var(--blue) }
 form, article { background: white; border: 1px solid var(--line); margin-top: 16px; border-radius: 12px; padding: 18px }
 p, small { display: block; margin-top: 7px; color: var(--muted) }
 .warning { color: #984b0e }

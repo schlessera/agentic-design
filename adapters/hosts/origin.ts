@@ -79,7 +79,7 @@ async function deliver({ profile, task, event, queued, cursor }: Request) {
     `Studio feedback on task ${task.id}, event ${event.id}. Read task.get and policy.get for this saved request. Use the existing event without submitting it again. No claimId is needed.`,
     "Keep the original permissions and reviewer choices. Design feedback cannot authorize checkout writes.",
     event.kind === "implement"
-      ? "Use agentic-design-deliver. Read the saved event's requestId and implementation.inspect. Continue that implementation in its reserved editor. Preserve the design lock, checkout and index. Report verification and gaps in Studio."
+      ? "Use agentic-design-deliver. Read the saved event's requestId and implementation.inspect. Continue that implementation in its reserved editor. Preserve the design lock, checkout and index. Report verification and gaps in Studio. If you have a question or stop early, say why through feedback.reply. The request stays open."
       : event.kind === "question" ? "Discuss only. Answer through feedback.reply." : "Use the Agentic Design workflow and report back in Studio.",
   ].join("\n");
   const result = await tools<{ threadId: string; delivery: string }>("t3_thread_send", {

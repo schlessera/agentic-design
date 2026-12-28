@@ -20,6 +20,7 @@ test('Studio retries one implementation, repairs it and discards late patch appr
     revisions:[{id:'design',label:'1a',status:'ready',observations:[]}],
   }
   const requests:ImplementationRequest[] = []
+  const notes:string[] = []
   const unexpected:string[] = []
   page.on('pageerror',error => unexpected.push(error.message))
   let release!: () => void
@@ -43,9 +44,10 @@ test('Studio retries one implementation, repairs it and discards late patch appr
         return send(task.implementation)
       case '/api/implementation.resume':
         assert.equal(input.requestId,requests[0].requestId)
-        assert.equal(input.note,'Check selection')
+        notes.push(input.note)
         task.implementation!.status = 'queued'
         task.implementation!.repairNote = input.note
+        task.events.push({id:'event-' + notes.length,requestId:input.requestId,kind:'implement',text:'Implement',status:'saved'})
         return send(task.implementation)
       case '/api/implementation.cancel':
         task.implementation!.status = 'cancelled'
@@ -84,9 +86,32 @@ test('Studio retries one implementation, repairs it and discards late patch appr
   await page.getByLabel('Review or repair notes').fill('Check selection')
   await button('Request repair').click()
   await page.getByText('Queued',{exact:true}).waitFor()
-  await page.getByText('Repair requested · Check selection').waitFor()
+  await page.getByText('Note to the agent · Check selection').waitFor()
+  assert.deepEqual(notes,['Check selection'])
+
+  // The agent stopped before anything failed. The question and the answer
+  // belong in the same place.
+  const panel = page.locator('.implementation')
+  const question = 'The project has no test.\nMay I add picker.test.mjs?'
+  task.implementation!.status = 'candidate'
+  task.events[0].status = 'received'
+  task.events[0].reply = {host:'t3',text:question}
+  await refresh()
+  await panel.getByText(question).waitFor()
+  assert.equal(await button('Send answer').isDisabled(),true)
+  await panel.getByText('start one with a wider scope').waitFor()
+  await page.getByLabel('Your answer or notes').fill('Use the browser check')
+  await button('Send answer').click()
+  await page.getByText('Note to the agent · Use the browser check').waitFor()
+  assert.deepEqual(notes,['Check selection','Use the browser check'])
+  assert.equal(await panel.getByText(question).count(),0)
+  assert.equal(await button('Send answer').count(),0)
+  // The scope form keeps the question that asks for more files.
+  task.events[1].reply = {host:'t3',text:'I need picker.test.mjs.'}
+  await refresh()
   await button('Cancel implementation').click()
   await page.getByText('Cancelled',{exact:true}).waitFor()
+  await panel.getByText('I need picker.test.mjs.').waitFor()
   await page.getByLabel('Scope',{exact:true}).selectOption('feature')
   await page.getByLabel('Allowed files or directories').fill('kit')
   await page.getByLabel('Reason for widening scope').fill('Update the actual control')

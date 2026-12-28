@@ -15,6 +15,7 @@ Changes that users can notice, per release. Downloads and full lists of commits 
 - A project can describe its previews in `.agentic-design/project.json`: package, first story, files to include, a command that generates files, and stories that are complete screens.
 - A **Reset** button for a preview that was used.
 - A host page can embed only the comparison or only the feedback panel, and pass the selected design between them ([guide](packaging/README.md#embed-the-comparison-or-the-feedback-panel-alone)).
+- An agent that stops an implementation or a state check can leave its question or reason in Studio. You can answer it there, and the agent continues with the same draft.
 - Repositories with submodules can be opened. Designs can read a submodule but not change it.
 
 **Changed**
