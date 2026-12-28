@@ -594,11 +594,12 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
     })?;
     let rid = arg(&snapshot.implementation, "candidateId")?.to_owned();
     store.materialize(&snapshot, std::slice::from_ref(&rid))?;
+    let mut ready = store.replacements(&snapshot, std::slice::from_ref(&rid), claim)?;
     store.claimed(&task.id, claim, None, |t| {
         check(t, req)?;
         check_deadline(t)?;
         ensure!(current(t, &rid), "Stale implementation editor");
-        let mut editor = store.resume_reserved(t, &rid, claim)?;
+        let mut editor = store.resume_reserved(t, &rid, claim, &mut ready)?;
         editor["requestId"] = json!(req);
         editor["scope"] = t.implementation["scope"].clone();
         Ok(editor)

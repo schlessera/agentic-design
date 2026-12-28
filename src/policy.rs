@@ -463,7 +463,20 @@ fn current_policy(store: &Store, task: &Task) -> Result<Value> {
     Ok(policy)
 }
 
-fn evidence(store: &Store, task: &Task, revision_id: &str, observation_id: &str) -> Result<()> {
+/// The checkout as it is now, if a review of this revision depends on it.
+fn observed(task: &Task, revision_id: &str) -> Result<Option<source::Manifest>> {
+    (task.revision(revision_id)?.label == "Current" && !task.standalone)
+        .then(|| source::inspect(&task.checkout))
+        .transpose()
+}
+
+fn evidence(
+    store: &Store,
+    task: &Task,
+    revision_id: &str,
+    observation_id: &str,
+    checkout: impl FnOnce() -> Result<Option<source::Manifest>>,
+) -> Result<()> {
     let r = task.revision(revision_id)?;
     ensure!(
         r.status == "ready" && !r.superseded && task.refresh["blocked"] != true,
@@ -480,10 +493,10 @@ fn evidence(store: &Store, task: &Task, revision_id: &str, observation_id: &str)
         })
         .context("Inspection requires the current build's render")?;
     store.image(task, obs)?;
-    if r.label == "Current" && !task.standalone {
+    if let Some(found) = checkout()? {
         let manifest: Value = serde_json::from_slice(&fs::read(store.manifest(task))?)?;
         ensure!(
-            manifest == serde_json::to_value(source::inspect(&task.checkout)?)?,
+            manifest == serde_json::to_value(found)?,
             "Checkout changed since the inspected build. Refresh before reviewing."
         );
     }
@@ -499,7 +512,9 @@ fn checked(store: &Store, task: &Task, policy: &Value, revision_id: &str) -> Res
     } else {
         r.review.as_deref().context("Inspection is outstanding")?
     };
-    evidence(store, task, revision_id, obs)
+    evidence(store, task, revision_id, obs, || {
+        observed(task, revision_id)
+    })
 }
 
 // Delivery also validates the locked revision, source digest and required
@@ -551,10 +566,15 @@ pub fn view(store: &Store, task: &Task) -> Result<Value> {
     Ok(p)
 }
 
-fn inspect(store: &Store, task: &mut Task, input: &Value) -> Result<()> {
+fn inspect(
+    store: &Store,
+    task: &mut Task,
+    input: &Value,
+    checkout: Option<source::Manifest>,
+) -> Result<()> {
     let rid = arg(input, "revisionId")?;
     let oid = arg(input, "observationId")?;
-    evidence(store, task, rid, oid)?;
+    evidence(store, task, rid, oid, || Ok(checkout))?;
     let passed = boolean(input, "passed")?.unwrap_or(true);
     let mut p = current_policy(store, task)?;
     p["inspections"][rid] = json!({
@@ -824,8 +844,10 @@ pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) 
     match op {
         "policy.get" => view(store, task),
         "policy.inspect" if private => {
+            // Read a large checkout before other requests have to wait.
+            let checkout = observed(task, arg(input, "revisionId")?)?;
             let current = store.claimed(&task.id, input["claimId"].as_str(), None, |t| {
-                inspect(store, t, input)?;
+                inspect(store, t, input, checkout)?;
                 Ok(t.clone())
             })?;
             view(store, &current)

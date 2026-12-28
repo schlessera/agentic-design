@@ -345,6 +345,9 @@ impl Service {
                 "service.backup" if private => {
                     let dest = PathBuf::from(arg(input, "path")?);
                     ensure!(dest.is_absolute(), "Use an absolute backup path");
+                    // A review accepted during the copy must not remove the
+                    // draft that the copied database still names.
+                    let _drafts = self.editor_cleanup.blocking_write();
                     store.backup(&dest)?;
                     return Ok(json!({"path":dest}));
                 }
@@ -694,10 +697,11 @@ impl Service {
                 }
                 self.evidence(&task, input, true)?;
                 let rid = arg(input, "revisionId")?;
+                let mut ready = store.correction(&task, input, claim);
                 let (reply, released) = store.claimed(tid, claim, Some(rid), |t| {
                     ensure!(t.refresh["status"] != "building", "Refresh is in progress");
                     let pending = t.revision(rid)?.status == "pending";
-                    let review = store.record_review(t, input, claim)?;
+                    let review = store.record_review(t, input, claim, &mut ready)?;
                     if review["status"] == "ready" {
                         crate::implementation::reviewed(t, rid)?;
                     }
