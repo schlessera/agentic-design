@@ -1,3 +1,4 @@
+use crate::status::{EventStatus, OriginStatus, RevisionStatus};
 use crate::{
     logs::process::ProcessLog,
     model::{Event, Task, arg, id},
@@ -45,13 +46,12 @@ fn available(task: &Task) -> Result<()> {
     );
     policy::can_dispatch(&task.automation)?;
     ensure!(
-        !task
-            .events
-            .iter()
-            .any(|e| e.status == "saved" && e.origin_status.as_deref() == Some("queued")),
+        !task.events.iter().any(
+            |e| e.status == EventStatus::Saved && e.origin_status == Some(OriginStatus::Queued)
+        ),
         "Feedback is already queued in T3. Wait for the original thread to receive it."
     );
-    if let Some(event) = task.events.iter().find(|e| e.status != "acted") {
+    if let Some(event) = task.events.iter().find(|e| e.status != EventStatus::Acted) {
         check_dispatch(task, event)?;
     }
     Ok(())
@@ -72,14 +72,14 @@ pub fn recover(task: &mut Task) {
     task.marker = id();
     task.listener_key = None;
     for event in &mut task.events {
-        if event.status == "received" {
-            event.status = "saved".into();
+        if event.status == EventStatus::Received {
+            event.status = EventStatus::Saved;
             event.received_by = None;
         }
     }
     for revision in task.revisions.iter_mut().skip(1) {
-        if revision.status == "building" {
-            revision.status = "interrupted".into();
+        if revision.status == RevisionStatus::Building {
+            revision.status = RevisionStatus::Interrupted;
             revision.error = Some("Pi disconnected. Retry this preview.".into());
         }
     }

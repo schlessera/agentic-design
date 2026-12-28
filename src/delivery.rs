@@ -2,6 +2,9 @@
 //! captured working tree, never from the user's index. Only the reviewer can
 //! write the checkout. The coding agent can also take the patch to its host.
 use crate::logs::process::LoggedCommand;
+use crate::status::{
+    CaseStatus, CheckStatus, EvidenceStatus, ImplementationStatus, PatchStatus, RevisionStatus,
+};
 use crate::verification::{self, Lease, Receipt, Registry, Requirement, check};
 use crate::{
     model::{Revision, Task, arg, id},
@@ -187,7 +190,7 @@ struct Plan {
     before: String,
     after: String,
     files: Vec<Change>,
-    status: String,
+    status: PatchStatus,
     // Kept for historical inspection only. Legacy checks cannot authorize a write.
     checks: Vec<Value>,
     #[serde(default)]
@@ -363,7 +366,7 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
         "Lock the current design before preparing a patch"
     );
     ensure!(
-        r.status == "ready" && r.id != task.revisions[0].id,
+        r.status == RevisionStatus::Ready && r.id != task.revisions[0].id,
         "This revision is not ready"
     );
     let obs = r
@@ -383,7 +386,7 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
     for case in task
         .cases
         .iter()
-        .filter(|case| case.required && case.status == "ready")
+        .filter(|case| case.required && case.status == CaseStatus::Ready)
     {
         let obs = r
             .observations
@@ -524,7 +527,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         before: tree_hash(&before)?,
         after: tree_hash(&after)?,
         files,
-        status: "prepared".into(),
+        status: PatchStatus::Prepared,
         checks: vec![],
         verification_scope: None,
         operation_id: None,
@@ -913,7 +916,7 @@ pub(crate) fn start_verification(
     plan.run_id = Some(lease.id.clone());
     plan.verification_scope = Some(if destination { "destination" } else { "replay" }.into());
     if !destination {
-        plan.status = "prepared".into();
+        plan.status = PatchStatus::Prepared;
         // A reversion followed by another application is a new destination.
         plan.destination_checks = Receipt::default();
     }
@@ -988,22 +991,21 @@ impl Run {
                     plan.run_id = None;
                     if !self.destination {
                         plan.status = if plan.replay.passed(registry.as_ref()) {
-                            "verified"
+                            PatchStatus::Verified
                         } else if plan
                             .replay
                             .rows(registry.as_ref(), false)
                             .iter()
-                            .any(|c| c["status"] == "failed")
+                            .any(|c| c["status"] == CheckStatus::Failed)
                         {
-                            "failed"
+                            PatchStatus::Failed
                         } else {
-                            "prepared"
-                        }
-                        .into();
+                            PatchStatus::Prepared
+                        };
                     }
                 } else if task.implementation["runId"] == self.lease.id
                     && task.implementation["patchId"] == plan.patch_id
-                    && task.implementation["status"] == "verifying"
+                    && task.implementation.status() == Some(ImplementationStatus::Verifying)
                 {
                     task.implementation["checks"] = json!(
                         plan.receipt()
@@ -1052,10 +1054,16 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
         "Patch replay"
     };
     let base = match result {
-        Ok(()) => check(name, "passed", "Matches the entire reviewed source copy"),
-        Err(e) => check(name, "failed", &e.to_string()),
+        Ok(()) => check(
+            name,
+            CheckStatus::Passed,
+            "Matches the entire reviewed source copy",
+        ),
+        Err(e) => check(name, CheckStatus::Failed, &e.to_string()),
     };
-    if base["status"] == "failed" || (run.checks.is_empty() && run.diagnostics.is_empty()) {
+    if base["status"] == CheckStatus::Failed
+        || (run.checks.is_empty() && run.diagnostics.is_empty())
+    {
         return run
             .publish(store, |receipt| receipt.replay = Some(base), true)?
             .context("Missing verification report");
@@ -1090,10 +1098,10 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
             if entry(&work.join(path))?.as_ref() != expected {
                 issue = Some(check(
                     "Source integrity",
-                    "failed",
+                    CheckStatus::Failed,
                     &format!("Project checks modified {path}"),
                 ));
-                item["status"] = json!("failed");
+                item["status"] = json!(CheckStatus::Failed);
                 item["detail"] = json!("The check modified the source");
                 break;
             }
@@ -1203,7 +1211,7 @@ fn recovery_diff(plan: &Plan, paths: &Inputs) -> Result<String> {
     let scratch = tempfile::tempdir()?;
     let current = scratch.path().join("current");
     let expected = scratch.path().join("expected");
-    let undo = matches!(plan.status.as_str(), "undoing" | "undone");
+    let undo = matches!(plan.status, PatchStatus::Undoing | PatchStatus::Undone);
     let target = if undo { &paths.base } else { &paths.result };
     fs::create_dir(&current)?;
     fs::create_dir(&expected)?;
@@ -1237,21 +1245,21 @@ fn recovery_diff(plan: &Plan, paths: &Inputs) -> Result<String> {
     Ok(fs::read_to_string(patch)?)
 }
 
-fn observed_status(plan: &Plan, pos: &Position) -> &'static str {
-    match (plan.status.as_str(), pos) {
-        ("applying" | "applied", Position::After) => "applied",
-        ("undoing" | "undone", Position::Before) => "undone",
-        ("applying", Position::Before) => "verified",
-        ("undoing", Position::After) => "applied",
-        ("applied", Position::Before) => "reverted",
-        (_, Position::Mixed) => "recovery",
-        (_, Position::Changed) | ("undone", Position::After) => "drifted",
+fn observed_status(plan: &Plan, pos: &Position) -> PatchStatus {
+    match (&plan.status, pos) {
+        (PatchStatus::Applying | PatchStatus::Applied, Position::After) => PatchStatus::Applied,
+        (PatchStatus::Undoing | PatchStatus::Undone, Position::Before) => PatchStatus::Undone,
+        (PatchStatus::Applying, Position::Before) => PatchStatus::Verified,
+        (PatchStatus::Undoing, Position::After) => PatchStatus::Applied,
+        (PatchStatus::Applied, Position::Before) => PatchStatus::Reverted,
+        (_, Position::Mixed) => PatchStatus::Recovery,
+        (_, Position::Changed) | (PatchStatus::Undone, Position::After) => PatchStatus::Drifted,
         // An external agent may have applied the patch using its own tools.
         // Verify its destination, but never claim authority to undo its work.
-        (_, Position::After) => "present",
-        ("verified", _) => "verified",
-        ("failed", _) => "failed",
-        _ => "prepared",
+        (_, Position::After) => PatchStatus::Present,
+        (PatchStatus::Verified, _) => PatchStatus::Verified,
+        (PatchStatus::Failed, _) => PatchStatus::Failed,
+        _ => PatchStatus::Prepared,
     }
 }
 
@@ -1342,20 +1350,24 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
     );
     let (pos, _) = position(plan)?;
     let status = observed_status(plan, &pos);
-    let expected = if undo { "undone" } else { "applied" };
+    let expected = if undo {
+        PatchStatus::Undone
+    } else {
+        PatchStatus::Applied
+    };
     if status == expected {
-        plan.status = status.into();
+        plan.status = status;
         return paths.save(plan);
     }
     if undo {
         ensure!(
-            status == "applied",
+            status == PatchStatus::Applied,
             "Only a verified application from this task can be undone. Inspect changes."
         );
     } else {
         crate::reconcile::can_deliver(store, task)?;
         ensure!(
-            plan.run_id.is_none() && status == "verified" && pos == Position::Before,
+            plan.run_id.is_none() && status == PatchStatus::Verified && pos == Position::Before,
             "Verify the patch against the current destination first. Inspect changes."
         );
         let required = plan.requirements(store, task)?;
@@ -1392,7 +1404,11 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
         }
         plan.destination_checks = Receipt::default();
         plan.operation_id = Some(id());
-        plan.status = if undo { "undoing" } else { "applying" }.into();
+        plan.status = if undo {
+            PatchStatus::Undoing
+        } else {
+            PatchStatus::Applying
+        };
         paths.save(plan)
     })?;
     for edit in &plan.files {
@@ -1402,7 +1418,7 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
         position(plan)?.0 == end,
         "The checkout needs inspection after writing. Do not retry blindly."
     );
-    plan.status = expected.into();
+    plan.status = expected;
     paths.save(plan)
 }
 
@@ -1427,8 +1443,8 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
     let replay_passed = plan.run_id.is_none() && plan.replay.passed(registry);
     let destination_verified =
         pos == Position::After && plan.run_id.is_none() && plan.destination_checks.passed(registry);
-    if status == "verified" && !replay_passed {
-        status = "prepared";
+    if status == PatchStatus::Verified && !replay_passed {
+        status = PatchStatus::Prepared;
     }
     let visible;
     let checks_plan = if registry.is_some() {
@@ -1446,27 +1462,30 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
         checks.extend(plan.checks.clone());
     }
     if active {
-        if matches!(status, "prepared" | "verified" | "failed") {
-            status = "verifying";
+        if matches!(
+            status,
+            PatchStatus::Prepared | PatchStatus::Verified | PatchStatus::Failed
+        ) {
+            status = PatchStatus::Verifying;
         }
     } else if plan.run_id.is_some() {
         if pos == Position::Before {
-            status = "interrupted";
+            status = PatchStatus::Interrupted;
         }
         gaps.push("Verification was interrupted. Rerun the selected checks.".into());
     } else if !replay_passed
-        && status == "prepared"
+        && status == PatchStatus::Prepared
         && plan
             .replay
             .replay
             .as_ref()
-            .is_some_and(|r| r["status"] == "passed")
+            .is_some_and(|r| r["status"] == CheckStatus::Passed)
     {
-        status = "replayed";
+        status = PatchStatus::Replayed;
     }
     if registry.is_some() {
         for row in &checks {
-            if row["status"] != "passed" {
+            if row["status"] != CheckStatus::Passed {
                 gaps.push(format!(
                     "{}: {}",
                     row["name"].as_str().unwrap_or("Check"),
@@ -1486,7 +1505,7 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
     }
     let can_apply = gaps.is_empty()
         && replay_passed
-        && status == "verified"
+        && status == PatchStatus::Verified
         && pos == Position::Before
         && !active;
     let patch = paths.dir.join("design.patch");
@@ -1511,7 +1530,7 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
             if item["id"].is_null() && item["command"].is_array() {
                 item["name"] = json!("Diagnostic");
             }
-            if item["command"].is_array() && item["status"] == "failed" {
+            if item["command"].is_array() && item["status"] == CheckStatus::Failed {
                 item["detail"] = json!("Check failed. Inspect its log on the checkout machine.");
             }
             item.as_object_mut().unwrap().remove("cwd");
@@ -1532,7 +1551,7 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
         "featureDiff":feature,"disputed":disputed,"attributionDiff":unfinished,
         "verificationScope":plan.verification_scope,"destinationVerified":destination_verified,
         "checks":checks,"gaps":gaps,"drift":drift,"canApply":can_apply,
-        "canUndo":status=="applied","destination":plan.destination,
+        "canUndo":status==PatchStatus::Applied,"destination":plan.destination,
     });
     if let Some(replacement) = task.reconciliation["supersededBy"].as_str() {
         v["supersededBy"] = json!(replacement);
@@ -1800,7 +1819,7 @@ fn review_record(
             cases.extend(
                 task.cases
                     .iter()
-                    .filter(|c| c.status == "ready")
+                    .filter(|c| c.status == CaseStatus::Ready)
                     .map(|c| (c.id.clone(), c.id.clone())),
             );
         }
@@ -1816,7 +1835,7 @@ fn review_record(
         let mut app = name == task.story;
         if let Some(case) = task.cases.iter().find(|c| !current && c.id == name) {
             ensure!(
-                case.revision_id.as_ref() == Some(&r.id) && case.status == "ready",
+                case.revision_id.as_ref() == Some(&r.id) && case.status == CaseStatus::Ready,
                 "Case {name} has no passing review on this revision"
             );
             let view = case.view.as_deref().unwrap_or("component");
@@ -1833,8 +1852,7 @@ fn review_record(
         } else {
             "component"
         };
-        results[&id] =
-            json!({"context":context,"status":"passed","checks":passed,"fixtureDigest":fixture});
+        results[&id] = json!({"context":context,"status":EvidenceStatus::Passed,"checks":passed,"fixtureDigest":fixture});
     }
     crate::ci::from_review(
         &json!({
@@ -1857,7 +1875,10 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         );
         let r = &task.revisions[0];
         ensure!(
-            task.baseline && r.status == "ready" && !r.superseded && r.review.is_some(),
+            task.baseline
+                && r.status == RevisionStatus::Ready
+                && !r.superseded
+                && r.review.is_some(),
             "Review Current first"
         );
         r
@@ -2048,7 +2069,7 @@ mod tests {
                 revision.review = Some(oid);
             }
         }
-        revision.status = "ready".into();
+        revision.status = RevisionStatus::Ready;
         let mut candidate = revision.clone();
         let cid = id();
         candidate.id = cid.clone();
@@ -2100,7 +2121,7 @@ mod tests {
         )?;
         let legacy = json!({"patchId":inspection["patchId"],"confirm":true});
         let (paths, mut journal) = Inputs::load(&store, &task, &legacy)?;
-        journal.status = "applying".into();
+        journal.status = PatchStatus::Applying;
         journal
             .checks
             .push(json!({"command":["node","--version"],"status":"passed"}));
@@ -2386,7 +2407,7 @@ printf 'token\0/\0'
         fs::write(&picker, unfinished)?;
         let (paths, mut plan) = Inputs::load(&store, &task, &input)?;
         store_before(&paths, &plan)?;
-        plan.status = "applying".into();
+        plan.status = PatchStatus::Applying;
         paths.save(&plan)?;
         install_one(&plan, &plan.files[0], &paths.result, false)?;
         let recovery = call(&store, &task, "patch.inspect", &input, false)?;

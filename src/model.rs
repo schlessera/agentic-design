@@ -1,3 +1,7 @@
+use crate::status::{
+    CaseStatus, EventStatus, Flow, ImplementationStatus, OriginStatus, ReconciliationStatus,
+    RefreshStatus, RevisionStatus,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,10 +33,10 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_scope: Option<crate::scope::Scope>,
     pub automation: Value,
-    #[serde(skip_serializing_if = "Value::is_null")]
-    pub implementation: Value,
+    #[serde(skip_serializing_if = "Flow::is_null")]
+    pub implementation: Flow<ImplementationStatus>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub implementation_history: Vec<Value>,
+    pub implementation_history: Vec<Flow<ImplementationStatus>>,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub prepared_patch: Value,
     pub locked_id: Option<String>,
@@ -41,11 +45,11 @@ pub struct Task {
     pub cases: Vec<Case>,
     pub view: String,
     pub view_settings: Value,
-    pub reconciliation: Value,
+    pub reconciliation: Flow<ReconciliationStatus>,
     pub integration: Value,
     pub pending_lock: Value,
     pub materials: Vec<Value>,
-    pub refresh: Value,
+    pub refresh: Flow<RefreshStatus>,
     pub id: String,
     pub checkout: PathBuf,
     // Standalone prototypes have an independent working directory. Retain the
@@ -94,7 +98,7 @@ pub struct Case {
     pub view: Option<String>,
     #[serde(default = "yes")]
     pub required: bool,
-    pub status: String,
+    pub status: CaseStatus,
     pub revision_id: Option<String>,
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,7 +142,7 @@ pub struct Revision {
     pub base_id: Option<String>,
     pub id: String,
     pub label: String,
-    pub status: String,
+    pub status: RevisionStatus,
     pub parent: Option<String>,
     pub attempt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,7 +190,7 @@ pub struct Event {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub request_aliases: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub origin_status: Option<String>,
+    pub origin_status: Option<OriginStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -204,7 +208,7 @@ pub struct Event {
     pub revision_id: Option<String>,
     pub region: Option<String>,
     pub observation_id: Option<String>,
-    pub status: String,
+    pub status: EventStatus,
     pub result_id: Option<String>,
     #[serde(default)]
     pub received_by: Option<String>,
@@ -249,7 +253,7 @@ impl Event {
 impl Revision {
     // A pending render needs the agent to act. It will never advance by polling.
     pub fn describe_review(&self, reply: &mut Value) {
-        if self.status == "pending" {
+        if self.status == RevisionStatus::Pending {
             reply["buildComplete"] = json!(true);
             reply["nextAction"] = json!("review.record");
             let evidence = |screen: bool| {
@@ -277,7 +281,7 @@ impl Revision {
         Self {
             id: id(),
             label,
-            status: "draft".into(),
+            status: RevisionStatus::Draft,
             parent,
             attempt: None,
             preview: None,
@@ -292,7 +296,10 @@ impl Revision {
     }
 
     pub fn editable(&self) -> bool {
-        matches!(self.status.as_str(), "draft" | "interrupted" | "failed")
+        matches!(
+            self.status,
+            RevisionStatus::Draft | RevisionStatus::Interrupted | RevisionStatus::Failed
+        )
     }
 
     pub fn observe(&mut self, kind: &str, hash: Option<String>) -> Result<Observation> {
@@ -407,7 +414,7 @@ impl Task {
     }
 
     pub fn unfinished(&self) -> bool {
-        self.events.iter().any(|e| e.status != "acted")
+        self.events.iter().any(|e| e.status != EventStatus::Acted)
     }
 
     pub fn transfer(&mut self, to: &Task) -> Result<()> {
@@ -417,8 +424,8 @@ impl Task {
             }
         }
         for event in &mut self.events {
-            if event.status == "received" {
-                event.status = "saved".into();
+            if event.status == EventStatus::Received {
+                event.status = EventStatus::Saved;
                 event.received_by = None;
             }
         }
@@ -606,7 +613,7 @@ impl Task {
             && input["repeat"] != true
             && !redirect
             && let Some(event) = self.events.iter_mut().rev().find(|e| {
-                matches!(e.status.as_str(), "saved" | "received")
+                matches!(e.status, EventStatus::Saved | EventStatus::Received)
                     && e.request_hash.as_ref() == Some(&request_hash)
                     && ask == (e.kind == "question")
                     && e.view.as_ref() == Some(&view)
@@ -651,7 +658,7 @@ impl Task {
             revision_id: revision.map(String::from),
             region: region.map(String::from),
             observation_id: observation.map(String::from),
-            status: "saved".into(),
+            status: EventStatus::Saved,
             result_id: None,
             received_by: None,
             ..Default::default()
@@ -685,7 +692,7 @@ impl Task {
         }
         ensure!(
             matches!(event.kind.as_str(), "question" | "feedback" | "brief")
-                && event.status != "acted"
+                && event.status != EventStatus::Acted
                 && event.count.is_none()
                 && event.slots().is_empty(),
             "This request needs its design work completed"
@@ -694,7 +701,7 @@ impl Task {
             host: self.host.clone(),
             text: text.into(),
         });
-        event.status = "acted".into();
+        event.status = EventStatus::Acted;
         Ok(event.receipt())
     }
 
@@ -704,24 +711,24 @@ impl Task {
             .iter_mut()
             .find(|e| e.id == event_id)
             .context("Unknown event in task")?;
-        if event.status == "acted" {
-            return Ok(json!({"status":"acted"}));
+        if event.status == EventStatus::Acted {
+            return Ok(json!({"status":EventStatus::Acted}));
         }
         let changed = event.received_by.as_deref() != claim;
-        event.status = "received".into();
+        event.status = EventStatus::Received;
         event.origin_status = None;
         event.received_by = claim.map(String::from);
         let slots = event.slots();
         if changed {
             for rid in slots {
                 let revision = self.edit(&rid)?;
-                if revision.status == "building" {
-                    revision.status = "interrupted".into();
+                if revision.status == RevisionStatus::Building {
+                    revision.status = RevisionStatus::Interrupted;
                     revision.error = Some("The host changed. Retry with this session.".into());
                 }
             }
         }
-        Ok(json!({"status":"received"}))
+        Ok(json!({"status":EventStatus::Received}))
     }
 }
 
@@ -771,7 +778,8 @@ fn suggested_count(text: &str) -> Option<usize> {
 
 impl Revision {
     pub fn visible(&self) -> bool {
-        self.status == "ready" || self.refreshed && self.status == "pending"
+        self.status == RevisionStatus::Ready
+            || self.refreshed && self.status == RevisionStatus::Pending
     }
     pub fn route(&self, view: &str, story: Option<&str>) -> Option<&str> {
         if let Some(id) = story {

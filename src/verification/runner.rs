@@ -1,4 +1,5 @@
 use super::{Evidence, Requirement, check, evidence};
+use crate::status::CheckStatus;
 use crate::{
     logs::process::{JobOutput, ProcessLog},
     model::id,
@@ -133,8 +134,8 @@ impl Lease {
             }
         }
         let mut row = match result {
-            Ok(()) => check(name, "passed", "Ran in an isolated copy."),
-            Err(error) => check(name, "failed", &error.to_string()),
+            Ok(()) => check(name, CheckStatus::Passed, "Ran in an isolated copy."),
+            Err(error) => check(name, CheckStatus::Failed, &error.to_string()),
         };
         if let Some(tests) = tests {
             row["tests"] = json!(tests);

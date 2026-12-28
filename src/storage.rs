@@ -1,6 +1,7 @@
 //! Show what uses disk space, remove what can be rebuilt, and delete a design.
 //! Every change runs while no request, build or refresh can use the same files.
 //! Trees move to a trash folder first, so nothing waits for slow deletion.
+use crate::status::{PatchStatus, ReconciliationStatus, RevisionStatus};
 use crate::{
     Endpoint,
     model::{Revision, Task, arg, id},
@@ -379,7 +380,9 @@ impl Plan {
                     continue;
                 }
                 Some(r) if store.working_copy(task, r) == editor => {
-                    if r.preview.is_none() || !matches!(r.status.as_str(), "ready" | "superseded") {
+                    if r.preview.is_none()
+                        || !matches!(r.status, RevisionStatus::Ready | RevisionStatus::Superseded)
+                    {
                         continue;
                     }
                     vec![(store.snapshot(task, r), copy_scope(r))]
@@ -571,17 +574,17 @@ pub fn delete(service: &Service, input: &Value, confirm: bool) -> Result<Value> 
         }
         let plan: Value = serde_json::from_slice(&fs::read(record)?)?;
         ensure!(
-            !matches!(plan["status"].as_str(), Some("applying" | "undoing")),
+            plan["status"] != PatchStatus::Applying && plan["status"] != PatchStatus::Undoing,
             "Patch {} did not finish writing to {}. Inspect it before deleting this design.",
             name(&dir),
             plan["destination"]
         );
-        applied += u64::from(plan["status"] == "applied");
+        applied += u64::from(plan["status"] == PatchStatus::Applied);
     }
     let mut linked = vec![];
     for other in &others {
         ensure!(
-            other.reconciliation["status"] != "accepted"
+            other.reconciliation.status() != Some(ReconciliationStatus::Accepted)
                 || other.reconciliation["ownerId"] != other.id
                 || other.reconciliation["contributorId"] != key,
             "\"{}\" ({}) delivers a combination that includes this design. Delete that design first.",
@@ -608,7 +611,7 @@ pub fn delete(service: &Service, input: &Value, confirm: bool) -> Result<Value> 
             other.integration = Value::Null;
         }
         if combination {
-            other.reconciliation = Value::Null;
+            other.reconciliation = Default::default();
         }
         project || combination
     })?;

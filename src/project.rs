@@ -1,4 +1,5 @@
 use crate::logs::process::LoggedCommand;
+use crate::status::{CheckStatus, ImplementationStatus, PatchStatus};
 use crate::{
     model::{arg, id},
     store::Store,
@@ -278,13 +279,14 @@ pub fn delivered(store: &Store, task: &Task, patch: &Value, verified: bool) -> R
     let Some(source) = task.integration["sourceTaskId"].as_str() else {
         return Ok(());
     };
-    let present = matches!(patch["status"].as_str(), Some("applied" | "present"));
-    let missing = matches!(patch["status"].as_str(), Some("undone" | "reverted"));
+    let status = |any: [PatchStatus; 2]| any.iter().any(|s| patch["status"] == *s);
+    let present = status([PatchStatus::Applied, PatchStatus::Present]);
+    let missing = status([PatchStatus::Undone, PatchStatus::Reverted]);
     let success = verified
         && patch["destinationVerified"] == true
         && present
         && patch["checks"].as_array().is_some_and(|checks| {
-            !checks.is_empty() && checks.iter().all(|c| c["status"] == "passed")
+            !checks.is_empty() && checks.iter().all(|c| c["status"] == CheckStatus::Passed)
         });
     let patch_id = arg(patch, "patchId")?;
     store.update_pair(source, &task.id, |a, b| {
@@ -301,7 +303,7 @@ pub fn delivered(store: &Store, task: &Task, patch: &Value, verified: bool) -> R
                     && b.implementation["candidateId"] == patch["candidateId"]
                     && b.implementation["planId"] == patch["planId"]
                     && b.implementation["patchId"] == patch_id
-                    && b.implementation["status"] == "verified",
+                    && b.implementation.status() == Some(ImplementationStatus::Verified),
                 "The chosen direction changed. Review again"
             );
         }

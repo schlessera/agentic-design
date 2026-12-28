@@ -2,6 +2,7 @@
 //! A combined design is a normal owner-built revision. Its state board is
 //! provisional until both tasks are advanced in the same transaction.
 use crate::logs::process::LoggedCommand;
+use crate::status::{CaseStatus, EventStatus, Flow, ReconciliationStatus, RevisionStatus};
 use crate::{
     delivery,
     model::{Case, Event, Revision, Task, arg, id},
@@ -78,7 +79,7 @@ pub fn can_deliver(store: &Store, task: &Task) -> Result<()> {
     if let Some(replacement) = task.reconciliation["supersededBy"].as_str() {
         bail!("This patch was superseded by {replacement}.")
     }
-    if task.reconciliation["status"] == "accepted" {
+    if task.reconciliation.status() == Some(ReconciliationStatus::Accepted) {
         let other = store.get(arg(&task.reconciliation, "contributorId")?)?;
         ensure!(
             task.reconciliation["ownerId"] == task.id
@@ -244,7 +245,7 @@ fn borrow(store: &Store, t: &Task, input: &Value) -> Result<Value> {
             kind: "feedback".into(),
             request_id: request.into(),
             text: text.into(),
-            status: "saved".into(),
+            status: EventStatus::Saved,
             revision_id: Some(base),
             references,
             ..Default::default()
@@ -262,7 +263,10 @@ fn original(t: &Task) -> Result<Value> {
         .context("Both tasks need a locked direction")?;
     let r = t.revision(key)?;
     ensure!(
-        r.status == "ready" && r.review.is_some() && !r.superseded && t.pending_lock.is_null(),
+        r.status == RevisionStatus::Ready
+            && r.review.is_some()
+            && !r.superseded
+            && t.pending_lock.is_null(),
         "Finish reviewing both locks before reconciliation"
     );
     let shape = t.cases.iter().map(case_key).collect::<Vec<_>>();
@@ -299,7 +303,7 @@ fn combined_cases(a: &Task, b: &Task) -> Vec<Case> {
         if let Some(key) = case.revision_id.take() {
             case.history.push(key);
         }
-        case.status = "pending".into();
+        case.status = CaseStatus::Pending;
         case.required = true;
         case.note = None;
         case.error = None;
@@ -335,10 +339,12 @@ fn proposal_id(task: &Task) -> Option<&str> {
 
 pub fn proposal_task(task: &Task, revision_id: &str) -> Result<Task> {
     let mut board = task.clone();
-    if task.reconciliation["status"] == "proposed" && proposal_id(task) == Some(revision_id) {
+    if task.reconciliation.status() == Some(ReconciliationStatus::Proposed)
+        && proposal_id(task) == Some(revision_id)
+    {
         let r = board.revision(revision_id)?;
         ensure!(
-            r.status == "ready" && !r.superseded,
+            r.status == RevisionStatus::Ready && !r.superseded,
             "Review the combined revision first"
         );
         board.cases = serde_json::from_value(task.reconciliation["cases"].clone())?;
@@ -410,11 +416,11 @@ fn prepare_proposal(
                 && a.reconciliation["requestedOwner"] == input["ownerId"],
             "Request ID already in use"
         );
-        return Ok(a.reconciliation.clone());
+        return Ok(a.reconciliation.clone().into_value());
     }
     for t in [&*a, &*b] {
         ensure!(
-            t.reconciliation["status"] != "proposed",
+            t.reconciliation.status() != Some(ReconciliationStatus::Proposed),
             "Finish reviewing the current proposal"
         );
         ensure!(
@@ -423,8 +429,11 @@ fn prepare_proposal(
         );
     }
     let proposal_id = id();
-    let mut proposal = json!({"id":proposal_id,"requestId":request,"requestedOwner":input["ownerId"],
-        "status":"proposed","locks":[original(a)?,original(b)?]});
+    let mut proposal = Flow::start(
+        ReconciliationStatus::Proposed,
+        json!({"id":proposal_id,"requestId":request,"requestedOwner":input["ownerId"],
+        "locks":[original(a)?,original(b)?]}),
+    );
     let owner_choice = choose_owner(a, b, desired, private).and_then(|first| {
         // Check before a wake-up. The eventual round reservation charges
         // exactly once and checks again if the budget changed meanwhile.
@@ -435,11 +444,11 @@ fn prepare_proposal(
     let first = match owner_choice {
         Ok(choice) => choice,
         Err(reason) => {
-            proposal["status"] = json!("conflict");
+            proposal.set_status(ReconciliationStatus::Conflict);
             proposal["reason"] = json!(reason.to_string());
             a.reconciliation = proposal.clone();
             b.reconciliation = proposal.clone();
-            return Ok(proposal);
+            return Ok(proposal.into_value());
         }
     };
     let (owner, contributor) = if first { (a, b) } else { (b, a) };
@@ -454,7 +463,7 @@ fn prepare_proposal(
             owner.feature
         ),
         kind: "reconcile".into(),
-        status: "saved".into(),
+        status: EventStatus::Saved,
         revision_id: owner.locked_id.clone(),
         references: originals.clone(),
         ..Default::default()
@@ -473,11 +482,11 @@ fn prepare_proposal(
     owner.events.push(event);
     owner.reconciliation = proposal.clone();
     contributor.reconciliation = proposal.clone();
-    Ok(proposal)
+    Ok(proposal.into_value())
 }
 
 fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
-    let mut entry = t.reconciliation.clone();
+    let mut entry = t.reconciliation.clone().into_value();
     let Some(owner_id) = entry["ownerId"].as_str() else {
         return Ok(entry);
     };
@@ -496,7 +505,7 @@ fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
         let r = owner.revision(&key)?;
         if r.visible() {
             comparison.push(reference(store, &owner, r, private));
-            if entry["status"] == "proposed" {
+            if entry["status"] == ReconciliationStatus::Proposed {
                 if r.superseded || check_proposal(&owner, &contributor, &key).is_err() {
                     // Keep the historical comparison available so the
                     // reviewer can reject a now-stale proposal and retry.
@@ -520,7 +529,7 @@ fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
 
 fn check_proposal(a: &Task, b: &Task, key: &str) -> Result<()> {
     ensure!(
-        a.reconciliation["status"] == "proposed"
+        a.reconciliation.status() == Some(ReconciliationStatus::Proposed)
             && b.reconciliation == a.reconciliation
             && proposal_id(a) == Some(key),
         "This proposal is no longer current"
@@ -547,7 +556,7 @@ fn review(store: &Store, a: &mut Task, b: &mut Task, input: &Value) -> Result<Va
     store.image(a, obs)?;
     a.reconciliation["cases"] = json!(board.cases);
     b.reconciliation = a.reconciliation.clone();
-    Ok(a.reconciliation.clone())
+    Ok(a.reconciliation.clone().into_value())
 }
 
 fn accept(
@@ -559,7 +568,7 @@ fn accept(
 ) -> Result<Value> {
     let key = arg(input, "revisionId")?;
     let reason = arg(input, "reason")?;
-    if a.reconciliation["status"] == "accepted"
+    if a.reconciliation.status() == Some(ReconciliationStatus::Accepted)
         && a.reconciliation["revisionId"] == key
         && b.reconciliation["id"] == a.reconciliation["id"]
     {
@@ -567,7 +576,7 @@ fn accept(
             input["compatible"] == true && a.reconciliation["reason"] == reason,
             "This revision is already accepted with a different decision"
         );
-        return Ok(a.reconciliation.clone());
+        return Ok(a.reconciliation.clone().into_value());
     }
     let mut choice = a.reconciliation.clone();
     choice["revisionId"] = json!(key);
@@ -576,15 +585,15 @@ fn accept(
         // A refresh or changed inventory can invalidate acceptance. Still
         // allow a rejection of this exact proposal so both locks can move.
         ensure!(
-            a.reconciliation["status"] == "proposed"
+            a.reconciliation.status() == Some(ReconciliationStatus::Proposed)
                 && b.reconciliation == a.reconciliation
                 && proposal_id(a) == Some(key),
             "This proposal is no longer current"
         );
-        choice["status"] = json!("conflict");
+        choice.set_status(ReconciliationStatus::Conflict);
         a.reconciliation = choice.clone();
         b.reconciliation = choice.clone();
-        return Ok(choice);
+        return Ok(choice.into_value());
     }
     check_proposal(a, b, key)?;
     let mut board = proposal_task(a, key)?;
@@ -603,7 +612,7 @@ fn accept(
         snapshot(store, a)? == choice["base"],
         "Refresh the changed destination and verify again"
     );
-    choice["status"] = json!("accepted");
+    choice.set_status(ReconciliationStatus::Accepted);
     choice["by"] = json!(if private { "agent" } else { "reviewer" });
     board.reconciliation = choice.clone();
     ensure!(
@@ -626,7 +635,7 @@ fn accept(
     a.cases = board.cases;
     b.locked_id = None;
     b.reconciliation["supersededBy"] = json!(reconciliation_id);
-    Ok(choice)
+    Ok(choice.into_value())
 }
 
 pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) -> Result<Value> {

@@ -1,6 +1,7 @@
 //! Export only reviewed static previews to a paired workspace. Session ZIPs
 //! additionally contain feedback, evidence and source changes and stay private.
 use crate::logs::process::LoggedCommand;
+use crate::status::{CaseStatus, EventStatus, RevisionStatus};
 use crate::{
     model::{Case, Event, Revision, Task, arg, id},
     source,
@@ -192,7 +193,7 @@ fn tiles(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Vec
             task.revisions
                 .iter()
                 .rev()
-                .find(|r| r.status == "ready" && !r.superseded)
+                .find(|r| r.status == RevisionStatus::Ready && !r.superseded)
                 .map(|r| r.id.as_str())
         });
         revisions.push(default.context("Select a reviewed preview")?);
@@ -214,7 +215,7 @@ fn tiles(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Vec
     let mut result = vec![];
     let mut add = |r: &Revision, case: Option<&Case>, path: &str| -> Result<()> {
         ensure!(
-            r.status == "ready" && (private || task.baseline || r.label != "Current"),
+            r.status == RevisionStatus::Ready && (private || task.baseline || r.label != "Current"),
             "Select reviewed previews only"
         );
         let dim = |key: &str, value: Option<u32>, default: u64| -> Result<u64> {
@@ -245,7 +246,7 @@ fn tiles(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Vec
             _ => r.label.clone(),
         };
         if let Some(c) = case
-            && c.status != "ready"
+            && c.status != CaseStatus::Ready
         {
             label.push_str(&format!(" · {}", c.status));
         }
@@ -309,7 +310,7 @@ fn tiles(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Vec
                 .find(|c| c.id == key)
                 .context("Unknown case in task")?;
             ensure!(
-                c.status != "missing",
+                c.status != CaseStatus::Missing,
                 "No preview for {}. Supply its missing example first.",
                 c.title
             );
@@ -340,7 +341,7 @@ fn project_source(store: &Store, task: &Task, input: &Value, output: &Path) -> R
     ensure!(
         ids(input, "revisionIds")? == [key]
             && ids(input, "caseIds")?.is_empty()
-            && revision.status == "ready"
+            && revision.status == RevisionStatus::Ready
             && !revision.superseded
             && revision.label != "Current"
             && revision.review.is_some(),
@@ -540,13 +541,12 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
     for event in &mut data.events {
         event.received_by = None;
         event.origin_status = None;
-        if event.status == "received" {
-            event.status = "saved".into();
+        if event.status == EventStatus::Received {
+            event.status = EventStatus::Saved;
         }
     }
     let mut warnings = vec!["Private archive includes feedback, reference captures, images, static assets and source changes. Review before sharing.".to_owned()];
-    if task.reconciliation["status"].is_string() || task.reconciliation["supersededBy"].is_string()
-    {
+    if task.reconciliation.status().is_some() || task.reconciliation["supersededBy"].is_string() {
         data.options["delivery"] = json!("review-only");
         warnings.push("Delivery depends on another task. This copy is for review only.".into());
     }
@@ -585,20 +585,21 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
     }
     for (n, r) in data.revisions.iter_mut().enumerate() {
         ensure!(
-            r.status != "building",
+            r.status != RevisionStatus::Building,
             "Wait for builds to finish or cancel them before exporting"
         );
         let folder = dir.join(n.to_string());
         fs::create_dir(&folder)?;
         if n > 0 {
-            let mut from = if r.editable() || r.status == "superseded" && r.preview.is_none() {
-                store.working_copy(task, r)
-            } else {
-                store.snapshot(task, r)
-            };
+            let mut from =
+                if r.editable() || r.status == RevisionStatus::Superseded && r.preview.is_none() {
+                    store.working_copy(task, r)
+                } else {
+                    store.snapshot(task, r)
+                };
             // A redirected slot may exist before its first reservation copies
             // the parent. Its source is still the parent's sealed snapshot.
-            if r.status == "draft"
+            if r.status == RevisionStatus::Draft
                 && !from.try_exists()?
                 && let Some(parent) = &r.parent
             {
@@ -677,7 +678,7 @@ fn check_references(task: &Task) -> Result<()> {
     };
     if let Some(key) = &task.locked_id {
         ensure!(
-            revision(key)?.status == "ready",
+            revision(key)?.status == RevisionStatus::Ready,
             "Missing reviewed direction"
         );
     }
@@ -707,7 +708,7 @@ fn check_references(task: &Task) -> Result<()> {
         ensure!(
             hex(&e.id, 32)
                 && e.received_by.is_none()
-                && matches!(e.status.as_str(), "saved" | "acted")
+                && matches!(e.status, EventStatus::Saved | EventStatus::Acted)
                 && e.count.is_none_or(|n| (1..=26).contains(&n)),
             "Invalid feedback record"
         );
@@ -853,7 +854,12 @@ fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
                 && r.working_copy.is_none()
                 && r.rejected_digest.as_ref().is_none_or(|d| hex(d, 64))
                 && (r.editable()
-                    || matches!(r.status.as_str(), "ready" | "pending" | "superseded")),
+                    || matches!(
+                        r.status,
+                        RevisionStatus::Ready
+                            | RevisionStatus::Pending
+                            | RevisionStatus::Superseded
+                    )),
             "Invalid revision record"
         );
         for path in r.preview.iter().chain(&r.screen_preview) {
@@ -912,7 +918,7 @@ fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
                 r.attempt = Some(key);
             } else {
                 ensure!(
-                    r.editable() || r.status == "superseded",
+                    r.editable() || r.status == RevisionStatus::Superseded,
                     "Missing static preview"
                 );
             }
@@ -1059,7 +1065,7 @@ fn import_archive(store: &Store, path: &Path, input: &Value) -> Result<Task> {
             };
             revision.title = Some(name);
             revision.explorer = Some("archive".into());
-            revision.status = "ready".into();
+            revision.status = RevisionStatus::Ready;
             revision.attempt = Some(attempt);
             revision.preview = Some(route(path)?.into());
             page["revisionId"] = json!(revision.id);
@@ -1067,7 +1073,7 @@ fn import_archive(store: &Store, path: &Path, input: &Value) -> Result<Task> {
         if first {
             let reason = "No supported HTML pages. The original archive is preserved.";
             gaps.push(reason.into());
-            task.revisions[0].status = "failed".into();
+            task.revisions[0].status = RevisionStatus::Failed;
             task.revisions[0].error = Some(reason.into());
         }
         task.options = json!({"archive":{"original":original,"pages":pages,"gaps":gaps}});

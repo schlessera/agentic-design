@@ -3,6 +3,7 @@
 //! policy file are trusted to choose what needs review.
 use crate::logs::process::LoggedCommand;
 use crate::model::arg;
+use crate::status::EvidenceStatus;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -455,7 +456,7 @@ fn verify(input: &Value, snapshot: Option<&Path>) -> Result<Value> {
             .filter_map(|p| after.get(p).map(|id| (p.clone(), id.clone())))
             .collect();
         if changed.is_empty() {
-            row["status"] = json!("unaffected");
+            row["status"] = json!(EvidenceStatus::Unaffected);
         } else {
             let result = (|| -> Result<()> {
                 for p in rule.roots.iter().chain(&rule.shared) {
@@ -505,7 +506,10 @@ fn verify(input: &Value, snapshot: Option<&Path>) -> Result<Value> {
                 ensure!(item.is_object(), "Missing case");
                 row["reviewer"] = json!(arg(&item, "reviewer")?);
                 row["context"] = item["context"].clone();
-                ensure!(item["status"] == "passed", "Missing or failed review");
+                ensure!(
+                    item["status"] == EvidenceStatus::Passed,
+                    "Missing or failed review"
+                );
                 if let Some(checks) = item.get("checks") {
                     ensure!(
                         checks["component"] == "passed"
@@ -548,14 +552,14 @@ fn verify(input: &Value, snapshot: Option<&Path>) -> Result<Value> {
             })();
             if let Err(e) = result {
                 report["passed"] = json!(false);
-                row["status"] = json!("blocked");
+                row["status"] = json!(EvidenceStatus::Blocked);
                 row["error"] = json!(e.to_string());
                 report["errors"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!(format!("{}: {e}", rule.id)));
             } else {
-                row["status"] = json!("passed");
+                row["status"] = json!(EvidenceStatus::Passed);
             }
         }
         report["cases"].as_array_mut().unwrap().push(row);

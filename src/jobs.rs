@@ -1,4 +1,5 @@
 use crate::logs::process::{JobOutput, ProcessLog};
+use crate::status::{CaseStatus, RefreshStatus, RevisionStatus};
 use crate::{
     model::{Revision, Task, arg, id},
     source,
@@ -74,13 +75,13 @@ impl Jobs {
     ) -> Result<Value> {
         let attempt = store.claimed(task, claim, Some(rid), |t| {
             let r = t.edit(rid)?;
-            ensure!(r.status == "building", "No build to cancel");
-            r.status = "interrupted".into();
+            ensure!(r.status == RevisionStatus::Building, "No build to cancel");
+            r.status = RevisionStatus::Interrupted;
             r.error = Some("Preview canceled. Retry when ready.".into());
             r.attempt.clone().context("Missing attempt")
         })?;
         self.stop_attempt(&attempt);
-        Ok(json!({"status":"interrupted","attempt":attempt}))
+        Ok(json!({"status":RevisionStatus::Interrupted,"attempt":attempt}))
     }
 
     pub(crate) fn stop_attempt(&self, attempt: &str) {
@@ -105,11 +106,11 @@ impl Jobs {
                     rev.attempt == r.attempt
                         && !rev.superseded
                         && if cases {
-                            rev.status == "ready"
+                            rev.status == RevisionStatus::Ready
                                 && (current.locked_id.as_ref() == Some(&r.id)
                                     || crate::implementation::current(&current, &r.id))
                         } else {
-                            rev.status == "building"
+                            rev.status == RevisionStatus::Building
                         }
                 }),
             "Build superseded"
@@ -299,7 +300,7 @@ impl Jobs {
             // An editor retry can contain new work, even after a failed
             // automatic replay. Only a source refresh can reveal before review.
             r.refreshed = false;
-            r.status = "building".into();
+            r.status = RevisionStatus::Building;
             r.error = None;
             r.attempt = Some(attempt.clone());
             Ok(t.clone())
@@ -327,7 +328,7 @@ impl Jobs {
                     if built.build_server.is_some() {
                         ensure!(
                             task.revisions[0].id == t.revisions[0].id
-                                && task.refresh["status"] != "building",
+                                && task.refresh.status() != Some(RefreshStatus::Building),
                             "Server preview is stale. The baseline changed during this build."
                         );
                     }
@@ -353,7 +354,9 @@ impl Jobs {
                     }
                     let rev = task.edit(rid)?;
                     ensure!(
-                        !rev.superseded && rev.attempt == r.attempt && rev.status == "building",
+                        !rev.superseded
+                            && rev.attempt == r.attempt
+                            && rev.status == RevisionStatus::Building,
                         "Obsolete attempt"
                     );
                     *rev = built;
@@ -364,7 +367,7 @@ impl Jobs {
             store.update(task, |t| {
                 let container = t.execution == "container";
                 let r = t.edit(rid)?;
-                if r.attempt.as_ref() == Some(&attempt) && r.status == "building" {
+                if r.attempt.as_ref() == Some(&attempt) && r.status == RevisionStatus::Building {
                     Self::record_failure(r, container, e);
                 }
                 Ok(())
@@ -384,11 +387,10 @@ impl Jobs {
                     .starts_with("Container preview unavailable")
                     || error.to_string().starts_with("Docker could not start")))
         {
-            "interrupted"
+            RevisionStatus::Interrupted
         } else {
-            "failed"
-        }
-        .into();
+            RevisionStatus::Failed
+        };
         r.error = Some(format!("{error:#}"));
     }
 
@@ -400,7 +402,7 @@ impl Jobs {
         target: Option<&crate::offload::Target>,
     ) -> Result<()> {
         revision.attempt = Some(id());
-        revision.status = "building".into();
+        revision.status = RevisionStatus::Building;
         *revision = self.render(store, t, revision, target)?.0;
         Ok(())
     }
@@ -704,11 +706,10 @@ impl Jobs {
         rev.framework = result["framework"].as_str().map(String::from);
         rev.simulated = result["simulated"] == true;
         rev.status = if r.label == "Current" {
-            "ready"
+            RevisionStatus::Ready
         } else {
-            "pending"
-        }
-        .into();
+            RevisionStatus::Pending
+        };
         let mut reply = json!({"revisionId":rev.id,"attempt":attempt,"status":rev.status,"diffPath":diff,"execution":execution});
         if let Some(s) = &scope {
             reply["inputScope"] = json!(s);
@@ -964,7 +965,7 @@ impl Jobs {
 fn case_target(store: &Store, t: &Task, rid: &str, key: &str) -> Result<Value> {
     let r = t.revision(rid)?;
     ensure!(
-        t.locked_id.as_deref() == Some(rid) && !r.superseded && r.status == "ready",
+        t.locked_id.as_deref() == Some(rid) && !r.superseded && r.status == RevisionStatus::Ready,
         "Select the current locked revision"
     );
     let attempt = r.attempt.as_deref().context("No active preview")?;
@@ -991,9 +992,9 @@ fn previous_render<'a>(
     context: &serde_json::Map<String, Value>,
 ) -> Option<&'a crate::model::Observation> {
     let case = task.cases.iter().find(|case| case.id == key)?;
-    let id = match case.status.as_str() {
-        "ready" => case.observation_id.as_ref()?,
-        "pending" => case.previous_observation_id.as_ref()?,
+    let id = match case.status {
+        CaseStatus::Ready => case.observation_id.as_ref()?,
+        CaseStatus::Pending => case.previous_observation_id.as_ref()?,
         _ => return None,
     };
     task.revisions
