@@ -471,6 +471,9 @@ impl Jobs {
         store.seal(t, r, &snapshot)?;
         let mut diff = None;
         if r.id != current.id {
+            if !t.standalone {
+                source::check_submodules(&store.root(t).join("manifest.json"), &base, &snapshot)?;
+            }
             let writable = if r.role == "implementation" {
                 Some(t.implementation["scope"].clone())
             } else {

@@ -2,10 +2,10 @@
 //! original index as a staging area. A build gets its own disposable copy.
 use crate::logs::process::LoggedCommand;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
@@ -33,6 +33,10 @@ pub struct Manifest {
     pub head: String,
     pub index: String,
     files: BTreeMap<PathBuf, String>,
+    /// Folders that belong to another repository. The preview reads their
+    /// files. A design must not change them.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    submodules: BTreeSet<PathBuf>,
 }
 
 impl Manifest {
@@ -87,10 +91,76 @@ impl Manifest {
     }
 }
 
-fn stamp(root: &Path) -> Result<(String, String)> {
+fn stamp(root: &Path) -> Result<(String, String, BTreeSet<PathBuf>)> {
     let head = String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?;
     let staged = git(root, &["ls-files", "--stage", "-z"])?;
-    Ok((head.trim().into(), format!("{:x}", Sha256::digest(staged))))
+    let submodules = staged
+        .split(|&b| b == 0)
+        .filter(|row| row.starts_with(b"160000 "))
+        .map(|row| {
+            let (_, path) = std::str::from_utf8(row)
+                .context("Non-UTF8 path in checkout")?
+                .split_once('\t')
+                .context("Invalid Git index")?;
+            Ok(path.into())
+        })
+        .collect::<Result<_>>()?;
+    let index = format!("{:x}", Sha256::digest(&staged));
+    Ok((head.trim().into(), index, submodules))
+}
+
+pub fn submodules(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    Ok(stamp(root)?.2)
+}
+
+/// Add the files to capture below `dir`, including those of submodules.
+/// Another repository that Git reports as one untracked folder is left out.
+fn list(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let names = git(
+        &root.join(dir),
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    for raw in names.split(|&v| v == 0).filter(|v| !v.is_empty()) {
+        let path = dir.join(std::str::from_utf8(raw).context("Non-UTF8 path in checkout")?);
+        match fs::symlink_metadata(root.join(&path)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {} // unstaged deletion
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => files.push(path),
+            Ok(_) if raw.ends_with(b"/") || !root.join(&path).join(".git").exists() => {}
+            Ok(_) => list(root, &path, files)
+                .with_context(|| format!("Reading submodule {}", path.display()))?,
+        }
+    }
+    Ok(())
+}
+
+/// Reject a design that changes a submodule. `manifest` is the stored record
+/// of the source that the design started from.
+pub fn check_submodules(manifest: &Path, base: &Path, result: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(default)]
+        submodules: BTreeSet<PathBuf>,
+    }
+    let stored: Stored = serde_json::from_slice(&fs::read(manifest)?)?;
+    for path in stored.submodules {
+        let mut changed = Vec::new();
+        diff_paths(base, result, &path, &mut changed)?;
+        ensure!(
+            changed.is_empty()
+                && base.join(&path).symlink_metadata().is_ok()
+                    == result.join(&path).symlink_metadata().is_ok(),
+            "{} is a Git submodule, so this design cannot change it. Restore its files. Make the change in that repository and refresh the design.",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 pub fn digest(path: &Path) -> Result<String> {
@@ -185,37 +255,25 @@ fn copy_entry(root: &Path, path: &Path, to: Option<&Path>, fingerprint: bool) ->
 }
 
 pub fn scan(root: &Path, dest: Option<&Path>) -> Result<Manifest> {
-    let (head, index) = stamp(root)?;
-    let files = git(
-        root,
-        &[
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
-    let mut entries = BTreeMap::new();
-    for raw in files.split(|&v| v == 0).filter(|v| !v.is_empty()) {
-        let path = Path::new(std::str::from_utf8(raw).context("Non-UTF8 path in checkout")?);
-        match fs::symlink_metadata(root.join(path)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // unstaged deletion
-            Err(e) => return Err(e.into()),
-            Ok(_) => {}
-        }
-        let hash = copy_entry(root, path, dest, true)
+    let before = stamp(root)?;
+    let mut paths = Vec::new();
+    list(root, Path::new(""), &mut paths)?;
+    let mut files = BTreeMap::new();
+    for path in paths {
+        let hash = copy_entry(root, &path, dest, true)
             .with_context(|| format!("Capturing {}", path.display()))?;
-        entries.insert(path.to_owned(), hash);
+        files.insert(path, hash);
     }
     ensure!(
-        (head.clone(), index.clone()) == stamp(root)?,
+        before == stamp(root)?,
         "Git base or index moved during capture. Retry."
     );
+    let (head, index, submodules) = before;
     Ok(Manifest {
         head,
         index,
-        files: entries,
+        files,
+        submodules,
     })
 }
 
@@ -321,7 +379,7 @@ pub fn seal(
         rel: &Path,
         scope: Option<&crate::scope::Scope>,
     ) -> Result<()> {
-        let names = |dir: &Path| -> Result<std::collections::BTreeSet<_>> {
+        let names = |dir: &Path| -> Result<BTreeSet<_>> {
             if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 return Ok(Default::default());
             }
@@ -410,7 +468,7 @@ pub fn verify_projection(
         let names = |path: &Path| {
             fs::read_dir(path.join(relative))?
                 .map(|entry| entry.map(|e| e.file_name()))
-                .collect::<io::Result<std::collections::BTreeSet<_>>>()
+                .collect::<io::Result<BTreeSet<_>>>()
         };
         let mut files = names(snapshot)?;
         if let Some(s) = scope {
@@ -484,7 +542,7 @@ fn collect_tree_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result
 }
 
 fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let mut names = std::collections::BTreeSet::new();
+    let mut names = BTreeSet::new();
     for dir in [base.join(rel), candidate.join(rel)] {
         if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             for entry in fs::read_dir(&dir)? {

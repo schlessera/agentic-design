@@ -117,6 +117,12 @@ design new react-ui-sdk --trust
 
 > **Trust boundary:** Only authorize checkouts you trust. Native execution uses your OS permissions and the project's package manager. On WSL2, open `design url TASK_ID` in a Windows browser with localhost forwarding enabled (note that live pixel capture requires managed Chromium via `design browser TASK_ID`).
 
+### Git submodules and nested repositories
+
+- **Submodules:** Previews can read the files of every submodule that is present in your checkout, including your uncommitted changes there. Run `git submodule update --init --recursive` first if a preview needs one that is not downloaded yet.
+- **Designs never change a submodule:** Its files belong to another repository. A build that changes one stops and names the submodule, and patches never contain such a change. Edit the submodule in its own repository, and open designs refresh.
+- **Other repositories inside the checkout** that Git does not track, such as extra worktrees, are left out of previews.
+
 ### Optional Docker build isolation
 
 To run project dependency installs, preview builds, and verification commands inside a local Linux Docker container while keeping Chromium and your coding agent on the host, build the preview image once:

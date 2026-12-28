@@ -457,6 +457,10 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         }
         return Ok((paths, plan));
     }
+    if !task.standalone {
+        let manifest = store.root(task).join("manifest.json");
+        source::check_submodules(&manifest, &paths.base, &paths.result)?;
+    }
     let before = tree(&paths.base)?;
     let after = tree(&paths.result)?;
     if candidate.is_some() {
@@ -564,11 +568,22 @@ fn dirty_paths(plan: &Plan, base: &Path) -> Result<BTreeSet<String>> {
         "-z",
     ])?;
     names.extend_from_slice(&run(&["ls-files", "--others", "-z"])?);
+    // A submodule belongs to another repository, so it has no edits to attribute.
+    let mut submodules = source::submodules(&plan.destination)?;
+    for row in run(&["ls-files", "--stage", "-z"])?.split(|&v| v == 0) {
+        if row.starts_with(b"160000 ")
+            && let Some((_, path)) = std::str::from_utf8(row)?.split_once('\t')
+        {
+            submodules.insert(path.into());
+        }
+    }
     let mut result = BTreeSet::new();
     for path in names.split(|&v| v == 0).filter(|v| !v.is_empty()) {
         let p = std::str::from_utf8(path)?;
         validate_path(p)?;
-        result.insert(p.to_owned());
+        if !Path::new(p).ancestors().any(|dir| submodules.contains(dir)) {
+            result.insert(p.to_owned());
+        }
     }
     Ok(result)
 }
