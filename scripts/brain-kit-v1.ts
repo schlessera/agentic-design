@@ -16,7 +16,6 @@ if (!target || trust !== '--trust') throw new Error('Usage: node scripts/brain-k
 const checkout = realpathSync(target)
 const binary = resolve('target/debug/design')
 assert.match(execFileSync(binary, ['--help'], {encoding:'utf8'}), /design lock/, 'Build the v1 CLI first')
-assert.ok(existsSync('adapters/explorers/build.ts'), 'Missing native explorer adapter')
 
 const git = (...args:string[]) => execFileSync('git',['--no-optional-locks','-C',checkout,...args])
 const head = git('rev-parse','HEAD').toString().trim()
@@ -36,7 +35,7 @@ const tools = resolve('.local-tools')
 mkdirSync(tools,{recursive:true})
 const home = mkdtempSync(join(tools,'native-v1-'))
 const env: NodeJS.ProcessEnv = { ...process.env, DESIGN_HOME:home, DESIGN_BIN:binary }
-delete env.DESIGN_STORYBOOK_ADAPTER
+env.DESIGN_STORYBOOK_ADAPTER = 'scripts/brain-kit/build.ts'
 delete env.DESIGN_STORYBOOK_TESTS
 function call(op:string, input:object = {}) {
   return JSON.parse(execFileSync(binary,['call',op,'-'],{env,input:JSON.stringify(input),encoding:'utf8',maxBuffer:8<<20}))
@@ -74,7 +73,7 @@ function edit(slot:Slot) {
   const cwd = realpathSync(slot.dir)
   assert.ok(cwd.startsWith(home+sep) && !existsSync(join(cwd,'.git')), 'Expected a private service reservation')
   for (const patch of directions[slot.label].slice(2)) {
-    const file = resolve('adapters/storybook/v1-fixtures',patch+'.patch')
+    const file = resolve('scripts/brain-kit/v1-fixtures',patch+'.patch')
     execFileSync('git',['apply','--no-index',file],{cwd,env:{...env,GIT_CEILING_DIRECTORIES:dirname(cwd)}})
   }
 }

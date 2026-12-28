@@ -61,10 +61,11 @@ function compileWorkers(npm = false) {
         'onboard.ts','onboard-files.ts','onboard-config.ts'].includes(file.name)) continue
       if (path.startsWith('adapters/hosts/fixtures/') || path.endsWith('.test.ts') ||
           path.split('/').includes('node_modules')) continue
-      if (!/\.(?:ts|tsx|js|mjs|md|patch|jsx|vue|css|svg)$/.test(path) && path !== 'adapters/explorers/histoire-controls.html') continue
+      if (!/\.(?:ts|tsx|js|mjs|md|patch|jsx|vue|css|svg)$/.test(path) && path !== 'adapters/explorers/histoire-controls.html' &&
+          !path.startsWith('adapters/projects/')) continue
       const target = join(runtime,path)
       mkdirSync(dirname(target), {recursive:true})
-      if (!path.endsWith('.ts') || path === 'adapters/storybook/fixtures/handoff.ts') {
+      if (!path.endsWith('.ts')) {
         if (!npm) cpSync(path,target)
         continue
       }

@@ -28,10 +28,10 @@ export type WarmHistoire = {
 }
 
 export type WarmState = {
+  prepared?: boolean
   appWorker?: AppBuildWorker
   sbCore?: any
   sbPkg?: any
-  sbConfigDir?: string
   viteMod?: any
   viteEntry?: string
   histoire?: WarmHistoire
@@ -753,6 +753,5 @@ export async function buildTemporaryStorybookFast(
 export async function cleanupWarmState(state: WarmState) {
   if (state.appWorker) await state.appWorker.close()
   if (state.histoire) await destroyWarmHistoire(state.histoire)
-  if (state.sbConfigDir) await rm(state.sbConfigDir, { recursive: true, force: true }).catch(() => {})
   if (state.tempConfigDir) await rm(state.tempConfigDir, { recursive: true, force: true }).catch(() => {})
 }

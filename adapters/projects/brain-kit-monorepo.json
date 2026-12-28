@@ -1,0 +1,24 @@
+{
+  "preview": {
+    "package": "packages/ui-kit",
+    "story": "chrome-modelpicker--pinned-handoff-unavailable",
+    "stories": "requested",
+    "include": [
+      "packages/ui-react",
+      "scripts",
+      "tsconfig",
+      "tsconfig.json",
+      "tsconfig.build.json",
+      "tsconfig.check.json"
+    ],
+    "exclude": [
+      "packages/ui-kit/tests/visual/__screenshots__",
+      "packages/ui-react/tests/browser/__screenshots__"
+    ],
+    "prepare": {
+      "command": ["bun", "scripts/build.ts", "--for", "ui-kit,ui-sdk,ui-react", "--jobs=2"],
+      "ignore": ["packages/ui-kit/stories"]
+    },
+    "screens": { "title": "Screens", "width": 448, "height": 912 }
+  }
+}

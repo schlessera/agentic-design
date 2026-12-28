@@ -1,6 +1,12 @@
 //! Choose the packages that a build needs. Narrow only known build boundaries.
 //! Anything else gets the complete project.
-use crate::{logs::process::LoggedCommand, model::Task, scope::Scope};
+use crate::{
+    logs::process::LoggedCommand,
+    model::Task,
+    policy, runtime,
+    scope::{Kind, Scope},
+};
+use anyhow::Result;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,21 +22,61 @@ fn manifest(path: &Path) -> Option<Value> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-// Let the explorer resolve an unambiguous checkout exactly once. Bind
-// that result only when the package can actually be built in isolation.
+/// What only the project knows about its previews: the `preview` part of its
+/// settings, or the ones that ship for a project without them. A build gets
+/// them as an option. adapters/explorers/settings.ts reports mistakes.
+pub fn preview(root: &Path) -> Result<Value> {
+    let mut own = policy::settings(root, policy::PROJECT)?;
+    if own.get("preview").is_some() {
+        return Ok(own["preview"].take());
+    }
+    let shipped = || {
+        let pkg = manifest(root)?;
+        let name = pkg["name"].as_str()?;
+        if !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+        {
+            return None;
+        }
+        let path = runtime::root().join(format!("adapters/projects/{name}.json"));
+        let mut file: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        Some(file["preview"].take())
+    };
+    Ok(shipped().unwrap_or_default())
+}
+
+// A named component can belong to another package. Discovery finds its owner.
+fn default_package(task: &Task, root: &Path) -> Option<String> {
+    if !task.options["component"].is_null() {
+        return None;
+    }
+    preview(root).ok()?["package"].as_str().map(str::to_owned)
+}
+
+// Let the project or the explorer select a package exactly once. Bind that
+// result only when the package can actually be built in isolation.
 pub fn initial(task: &mut Task, root: &Path, files: &crate::source::Manifest) -> Option<Scope> {
     if task.options.get("package").is_some()
         || task.options["fullProject"] == true
-        || !files.has_nested_packages()
-        || manifest(&root.join("packages/ui-kit"))
-            .is_some_and(|p| p["name"] == "@schlessera/brain-ui-kit")
         || custom_adapter()
     {
         return plan(task, root);
     }
+    let selected = match default_package(task, root) {
+        Some(package) => package,
+        None if files.has_nested_packages() => discover(task, root)?,
+        None => return None,
+    };
+    let scope = plan_at(task, root, &selected)?;
+    task.options["package"] = Value::String(selected);
+    Some(scope)
+}
+
+fn discover(task: &Task, root: &Path) -> Option<String> {
     let output = std::process::Command::new("node")
         .arg("--experimental-strip-types")
-        .arg(crate::runtime::worker("adapters/explorers/discover.ts"))
+        .arg(runtime::worker("adapters/explorers/discover.ts"))
         .arg(root)
         .arg("--select")
         .arg(serde_json::json!({"explorer":task.options["explorer"],"component":task.options["component"]}).to_string())
@@ -38,39 +84,27 @@ pub fn initial(task: &mut Task, root: &Path, files: &crate::source::Manifest) ->
     if !output.status.success() {
         return None;
     }
-    let selected = serde_json::from_slice::<String>(&output.stdout).ok()?;
-    let plan = plan_at(task, root, Some(&selected))?;
-    task.options["package"] = Value::String(selected);
-    Some(plan)
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 pub fn plan(task: &Task, root: &Path) -> Option<Scope> {
-    plan_at(task, root, task.options["package"].as_str())
+    match task.options["package"].as_str() {
+        Some(package) => plan_at(task, root, package),
+        None => plan_at(task, root, &default_package(task, root)?),
+    }
 }
 
-fn plan_at(task: &Task, root: &Path, package: Option<&str>) -> Option<Scope> {
+fn plan_at(task: &Task, root: &Path, package: &str) -> Option<Scope> {
     if task.standalone || task.options["fullProject"] == true || custom_adapter() {
         return None;
     }
-    if package.is_none_or(|p| p == "packages/ui-kit")
-        && task.options["explorer"]
-            .as_str()
-            .is_none_or(|e| e == "storybook")
-        && (package.is_some()
-            || task.story == "auto"
-            || task.story.starts_with("chrome-modelpicker--")
-            || task.story.starts_with("agentic-composer--")
-            || task.story.starts_with("screens-"))
-        && manifest(root).is_some_and(|v| {
-            v["name"] == "brain-kit-monorepo"
-                && v["workspaces"] == serde_json::json!(["packages/*"])
-        })
-    {
-        return kit(root);
+    let settings = preview(root).unwrap_or_default();
+    if settings["package"] == package && settings.get("include").is_some() {
+        return configured(root, Path::new(package), &settings);
     }
     // A selected nested static site needs no root install. A standalone
     // JS package needs its own lock, with no inherited workspace/config.
-    let path = Path::new(package?);
+    let path = Path::new(package);
     if path
         .components()
         .any(|c| !matches!(c, std::path::Component::Normal(_)))
@@ -154,7 +188,11 @@ fn plan_at(task: &Task, root: &Path, package: Option<&str>) -> Option<Scope> {
         return None;
     }
     Some(Scope {
-        kind: if static_app { "static" } else { "package" }.into(),
+        kind: if static_app {
+            Kind::Static
+        } else {
+            Kind::Package
+        },
         roots: BTreeSet::from([path.into()]),
         omitted: BTreeSet::new(),
         filters: BTreeSet::new(),
@@ -182,38 +220,7 @@ fn workspace(root: &Path, selected: &Path, outer: &Value) -> Option<Scope> {
     {
         return None;
     }
-    let mut packages = BTreeMap::new();
-    for pattern in outer["workspaces"].as_array()? {
-        let pattern = pattern.as_str()?;
-        let group = pattern.strip_suffix("/*")?;
-        if !simple_name(group) || group.contains('/') {
-            return None;
-        }
-        let folder = root.join(group);
-        if folder.canonicalize().ok()? != folder {
-            return None;
-        }
-        for entry in fs::read_dir(folder).ok()? {
-            let item = entry.ok()?;
-            if !item.file_type().ok()?.is_dir() {
-                return None;
-            }
-            let pkg = manifest(&item.path())?;
-            let name = pkg["name"].as_str()?;
-            if !simple_name(name) || pkg.get("workspaces").is_some() {
-                return None;
-            }
-            if packages
-                .insert(
-                    name.to_owned(),
-                    (Path::new(group).join(item.file_name()), pkg),
-                )
-                .is_some()
-            {
-                return None;
-            }
-        }
-    }
+    let packages = members(root, outer)?;
     for item in fs::read_dir(root).ok()? {
         let item = item.ok()?;
         let name = item.file_name();
@@ -254,86 +261,127 @@ fn workspace(root: &Path, selected: &Path, outer: &Value) -> Option<Scope> {
         }
     }
     if bun {
-        let name = outer["name"].as_str()?;
-        if !simple_name(name) || packages.contains_key(name) {
-            return None;
-        }
-        filters.insert(name.to_owned());
+        filters.insert(root_filter(outer, &packages)?);
     }
     Some(Scope {
-        kind: "workspace".into(),
+        kind: Kind::Workspace,
         roots,
         filters,
         omitted: BTreeSet::new(),
     })
 }
 
-fn kit(root: &Path) -> Option<Scope> {
-    if !root.join("bun.lock").is_file()
-        || !root.join("scripts/build.ts").is_file()
-        || manifest(&root.join("packages/ui-kit"))?["name"] != "@schlessera/brain-ui-kit"
+// The project lists what its preview needs besides the workspace dependencies.
+// Trust that list instead of inspecting scripts and shared configuration.
+fn configured(root: &Path, selected: &Path, settings: &Value) -> Option<Scope> {
+    let outer = manifest(root)?;
+    let packages = members(root, &outer)?;
+    let mut roots = BTreeSet::new();
+    for item in fs::read_dir(root).ok()? {
+        let name = item.ok()?.file_name();
+        if name.to_str().is_some_and(is_deps_file) {
+            roots.insert(PathBuf::from(name));
+        }
+    }
+    if root.join(policy::PROJECT).is_file() {
+        roots.insert(policy::PROJECT.into());
+    }
+    let mut pending = Vec::new();
+    dependencies(&outer, &packages, &mut pending)?;
+    for path in [selected.to_owned()]
+        .into_iter()
+        .chain(paths(&settings["include"])?)
     {
-        return None;
-    }
-    let mut packages = BTreeMap::new();
-    for entry in fs::read_dir(root.join("packages")).ok()? {
-        let item = entry.ok()?;
-        if !item.file_type().ok()?.is_dir() {
-            return None;
-        }
-        let row = manifest(&item.path())?;
-        if packages
-            .insert(
-                row["name"].as_str()?.to_owned(),
-                (Path::new("packages").join(item.file_name()), row),
-            )
-            .is_some()
-        {
-            return None;
+        match packages.iter().find(|(_, (dir, _))| *dir == path) {
+            Some((name, _)) => pending.push(name.clone()),
+            None if path == selected => return None,
+            None => {
+                roots.insert(path);
+            }
         }
     }
-    let mut filters = BTreeSet::from(["brain-kit-monorepo".to_owned()]);
-    let mut roots = BTreeSet::from(
-        [
-            "scripts",
-            "tsconfig",
-            "tsconfig.json",
-            "tsconfig.build.json",
-            "tsconfig.check.json",
-            "package.json",
-            "bunfig.toml",
-            "bun.lock",
-        ]
-        .map(PathBuf::from),
-    );
-    let mut pending = ["ui-kit", "ui-sdk", "ui-react"]
-        .map(|p| format!("@schlessera/brain-{p}"))
-        .to_vec();
+    let mut filters = BTreeSet::new();
     closure(&packages, &mut pending, &mut roots, &mut filters)?;
-    // Preserve the frozen lock and the build script's package graph.
-    // Exclude the two visual test suites' golden PNGs, not their fixtures.
+    // A frozen lockfile needs the manifest of every package.
     for (dir, _) in packages.values() {
         if !roots.contains(dir) {
             roots.insert(dir.join("package.json"));
         }
     }
-    let omitted = [
-        "packages/ui-kit/tests/visual/__screenshots__",
-        "packages/ui-react/tests/browser/__screenshots__",
-    ]
-    .map(PathBuf::from)
-    .into_iter()
-    .filter(|dir| root.join(dir).is_dir())
-    .collect();
+    if root.join("bun.lock").is_file() {
+        filters.insert(root_filter(&outer, &packages)?);
+    }
+    let omitted = match settings.get("exclude") {
+        Some(list) => paths(list)?,
+        None => vec![],
+    };
     Some(Scope {
-        kind: "brain-kit".into(),
+        kind: Kind::Workspace,
         roots,
         filters,
-        omitted,
+        omitted: omitted
+            .into_iter()
+            .filter(|dir| root.join(dir).is_dir())
+            .collect(),
     })
 }
 
+fn paths(list: &Value) -> Option<Vec<PathBuf>> {
+    let inside = |path: &Path| {
+        path.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            && !path.as_os_str().is_empty()
+    };
+    list.as_array()?
+        .iter()
+        .map(|v| v.as_str().map(PathBuf::from).filter(|p| inside(p)))
+        .collect()
+}
+
 type Packages = BTreeMap<String, (PathBuf, Value)>;
+
+// Read the packages of a workspace that only uses patterns such as packages/*.
+fn members(root: &Path, outer: &Value) -> Option<Packages> {
+    let mut packages = Packages::new();
+    for pattern in outer["workspaces"].as_array()? {
+        let pattern = pattern.as_str()?;
+        let group = pattern.strip_suffix("/*")?;
+        if !simple_name(group) || group.contains('/') {
+            return None;
+        }
+        let folder = root.join(group);
+        if folder.canonicalize().ok()? != folder {
+            return None;
+        }
+        for entry in fs::read_dir(folder).ok()? {
+            let item = entry.ok()?;
+            if !item.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let pkg = manifest(&item.path())?;
+            let name = pkg["name"].as_str()?;
+            if !simple_name(name) || pkg.get("workspaces").is_some() {
+                return None;
+            }
+            if packages
+                .insert(
+                    name.to_owned(),
+                    (Path::new(group).join(item.file_name()), pkg),
+                )
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    Some(packages)
+}
+
+// Bun installs the root's own tools only when a filter names the root.
+fn root_filter(outer: &Value, packages: &Packages) -> Option<String> {
+    let name = outer["name"].as_str()?;
+    (simple_name(name) && !packages.contains_key(name)).then(|| name.to_owned())
+}
 
 fn custom_adapter() -> bool {
     std::env::var("DESIGN_STORYBOOK_ADAPTER").is_ok_and(|s| s != "adapters/explorers/build.ts")
@@ -348,6 +396,25 @@ fn inherited_config(name: &str) -> bool {
             name,
             "jsconfig.json" | ".storybook" | ".browserslistrc" | "browserslist"
         )
+}
+
+/// Files that decide which dependencies an installation gets.
+pub fn is_deps_file(name: &str) -> bool {
+    matches!(
+        name,
+        "package.json"
+            | "package-lock.json"
+            | "bun.lock"
+            | "bun.lockb"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "npm-shrinkwrap.json"
+            | ".npmrc"
+            | "bunfig.toml"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+            | "pnpm-workspace.yaml"
+    )
 }
 
 fn simple_name(name: &str) -> bool {

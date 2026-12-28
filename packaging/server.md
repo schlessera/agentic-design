@@ -185,7 +185,7 @@ For a first installation, build the initial image under the account running `des
 
 ```sh
 APP="$(design runtime)"
-docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:2 "$APP"
+docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:3 "$APP"
 design server invite worker laptop --builds --share
 ```
 

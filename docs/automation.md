@@ -34,6 +34,8 @@ Settings are plain JSON objects stored in two optional files:
 | `execution` | Build environment: `native` (default) or `container` (requires Docker for installs, preview builds, and verification commands; Chromium and the agent remain on the host). |
 | `limits` | Nonnegative integer overrides merged per field from personal to project to task (`rounds`, `alternatives`, `minutes`, `ceilingCents`). Recorded at bind time. |
 
+The same file can hold [preview settings](../packaging/README.md#preview-settings-for-a-project).
+
 **Key boundary:** An automatic or mandatory check never delegates a design decision and never grants execution, checkout write, or Git publish permission. Under `verified`, an agent report leaves the reviewer in charge until confirmed in Studio. Saying *"Let me choose"* or *"Show me another round"* always reserves the next choice for the reviewer; simply opening Studio leaves delegation untouched.
 
 Example `.agentic-design/project.json`:

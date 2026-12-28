@@ -9,6 +9,8 @@ export type Options = {
   fullProject?: boolean
   workspaceFilters?: string[]
   staticPackage?: boolean
+  /** The project's settings, sent by the service. Checked before use. */
+  previewSettings?: unknown
   component?: string
   exportName?: string
   theme?: 'light'|'dark'|'system'
@@ -26,7 +28,6 @@ export type Built = {
   explorer:Explorer
   simulated?:boolean
 }
-export const picker = 'chrome-modelpicker--temporary-handoff-with-effort'
 
 export function storyArgs(args?: Options['args']) {
   return Object.entries(args ?? {}).map(([key,value]) => {
@@ -67,7 +68,7 @@ export function selectExample(catalog: Example[], story: string, variant?: strin
   const entries = variant ? catalog.filter(e => e.variantId === variant) : catalog
   const requested = entries.filter(e => [e.id,e.storyId,e.title].includes(story))
   if (requested.length > 1 && !variant) throw new Error('Choose a variant for ' + story)
-  const example = requested[0] ?? (story === 'auto' || story === picker || !story ? entries[0] : undefined)
+  const example = requested[0] ?? (story === 'auto' || !story ? entries[0] : undefined)
   if (!example) throw new Error('Native example not found: ' + story + (variant ? ' / ' + variant : ''))
   return example
 }

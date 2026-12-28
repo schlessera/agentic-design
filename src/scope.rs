@@ -6,9 +6,28 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "camelCase", from = "String")]
+pub enum Kind {
+    Static,
+    Package,
+    Workspace,
+}
+
+impl From<String> for Kind {
+    fn from(name: String) -> Self {
+        match name.as_str() {
+            "static" => Self::Static,
+            "package" => Self::Package,
+            // Older tasks named one project's workspace here.
+            _ => Self::Workspace,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Scope {
-    pub kind: String,
+    pub kind: Kind,
     pub roots: BTreeSet<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub omitted: BTreeSet<PathBuf>,

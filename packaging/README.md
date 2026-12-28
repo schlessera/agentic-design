@@ -123,12 +123,42 @@ design new react-ui-sdk --trust
 - **Designs never change a submodule:** Its files belong to another repository. A build that changes one stops and names the submodule, and patches never contain such a change. Edit the submodule in its own repository, and open designs refresh.
 - **Other repositories inside the checkout** that Git does not track, such as extra worktrees, are left out of previews.
 
+### Preview settings for a project
+
+Most projects need no configuration. Add `preview` to `.agentic-design/project.json` when a preview needs something that Agentic Design cannot find by itself, such as generated files or shared configuration in a monorepo:
+
+```json
+{
+  "preview": {
+    "package": "packages/ui",
+    "story": "button--primary",
+    "stories": "requested",
+    "include": ["scripts", "tsconfig.json", "packages/theme"],
+    "exclude": ["packages/ui/tests/screenshots"],
+    "prepare": { "command": ["npm", "run", "build:css"], "ignore": ["packages/ui/stories"] },
+    "screens": { "title": "Screens", "width": 448, "height": 912 }
+  }
+}
+```
+
+All paths start at the project root. Only `package` is required.
+
+| Setting | Effect |
+| :--- | :--- |
+| `package` | The package to preview when a design names no package or component. The other settings apply to this package. |
+| `story` | The story to open when a design names none. |
+| `stories` | `"requested"` builds only the files of the requested story, which is faster in a large Storybook. The default is `"all"`. |
+| `include` | What the package needs besides its workspace dependencies. The build then gets only the package, its dependencies and these paths. A package in this list brings its own dependencies. |
+| `exclude` | Folders that the build does not need, such as test screenshots. Needs `include`. |
+| `prepare` | A command that runs in the project root after the installation and creates files that are not in Git, such as compiled packages. It runs again when a file changes, except in the paths under `ignore`. |
+| `screens` | Stories whose title starts with this name show a complete screen, so they are also the Screen view. `width` and `height` set the size that a new design opens with. |
+
 ### Optional Docker build isolation
 
 To run project dependency installs, preview builds, and verification commands inside a local Linux Docker container while keeping Chromium and your coding agent on the host, build the preview image once:
 
 ```sh
-docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:2 "$APP"
+docker build -f "$APP/packaging/container/Dockerfile" -t agentic-design-preview:3 "$APP"
 ```
 
 Then select **Docker only** in Studio or set `"execution": "container"` in `.agentic-design/project.json`.

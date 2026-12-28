@@ -65,10 +65,10 @@ for (const scenario of native ? [mode] : ["temporary", "persistent", "replacemen
     const adapter = join(root, "adapter.mjs");
     const env = {
       PATH: root + ":" + process.env.PATH, HOME: process.env.HOME,
-      DESIGN_HOME: join(root, "home"), DESIGN_BIN: bin, ...(!native && { DESIGN_STORYBOOK_ADAPTER: adapter }),
+      DESIGN_HOME: join(root, "home"), DESIGN_BIN: bin, DESIGN_STORYBOOK_ADAPTER: native ? "scripts/brain-kit/build.ts" : adapter,
       PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH,
       DESIGN_STORYBOOK_TESTS: process.env.DESIGN_STORYBOOK_TESTS,
-      DESIGN_FIXTURES: resolve("adapters/storybook/fixtures"),
+      DESIGN_FIXTURES: resolve("scripts/brain-kit/fixtures"),
       PI_CODING_AGENT_DIR: join(root, "profile"), PI_OFFLINE: "1",
       PI_EXECUTABLE: executable,
     };
@@ -257,7 +257,7 @@ for (const scenario of native ? [mode] : ["temporary", "persistent", "replacemen
         assert.deepEqual(Buffer.from(received.image_url.url.split(",")[1], "base64"), readFileSync(result.imagePath));
         if (native) {
           const expected = round ? "Chat model · locked" : "Model for this chat · locked";
-          const verified = JSON.parse(execFileSync(process.execPath, ["adapters/storybook/verify.ts", result.url, expected], { encoding: "utf8" }));
+          const verified = JSON.parse(execFileSync(process.execPath, ["scripts/brain-kit/verify.ts", result.url, expected], { encoding: "utf8" }));
           assert.equal(verified.cases.length, 4);
           if (round) assert.equal(verified.footer, footer);
           footer = verified.footer;

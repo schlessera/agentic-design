@@ -15,8 +15,8 @@ import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'nod
 import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { discover, selectPackage, type Package } from './discover.ts'
-import { histoireCatalog, picker, selectExample, storybookCatalog, type Built, type Example, type Options } from './catalog.ts'
-import { brainKitBuild, prepareBrainKit } from '../storybook/build.ts'
+import { histoireCatalog, selectExample, storybookCatalog, type Built, type Example, type Options } from './catalog.ts'
+import { previewSettings, type PreviewSettings } from './settings.ts'
 
 // Capture and immediately scrub internal cache path before any project code runs.
 const envCacheDir = process.env.DESIGN_PREVIEW_CACHE
@@ -48,6 +48,20 @@ export function install(root: string, filters: string[] = []) {
     ...(has('package-lock.json') ? [] : ['--no-package-lock']),
     '--ignore-scripts', '--prefer-offline', '--no-fund', '--no-audit',
     ...(filters.length ? ['--include-workspace-root', ...filters.map(name => '--workspace=' + name)] : []))
+}
+
+// Run the project's own generator, and again when an edit can change what it
+// makes. A warm workspace keeps the files that it made before.
+export function prepare(root: string, settings: PreviewSettings['prepare'], runtime: BuildRuntime = {}) {
+  if (!settings) return
+  const { command: [command, ...args], ignore = [] } = settings
+  const { skipInstall, changes, state } = runtime
+  const ignored = (file: string) => ignore.some(path => file === path || file.startsWith(path + '/'))
+  if (state?.prepared && skipInstall && changes && !changes.all &&
+    [...changes.changed, ...changes.deleted].every(ignored)) return
+  if (state) state.prepared = false
+  run(root, command, ...args)
+  if (state) state.prepared = true
 }
 
 async function moveDir(src: string, dst: string) {
@@ -92,12 +106,12 @@ function scopeChanges(changes: FileChanges | undefined, pkgPath: string): FileCh
 
 // Keep native stories, their decorators and relative imports at their original
 // paths. Only the list of stories to build changes.
-async function buildKitStories(root: string, base: string, output: string, pkg: Package, ids: string[], runtime: BuildRuntime) {
+async function buildRequestedStories(root: string, base: string, output: string, pkg: Package, ids: string[], runtime: BuildRuntime) {
   const wanted = new Set(ids.map(id => id.split('--')[0]))
   const found = new Set<string>()
   const files: string[] = []
   for (const file of pkg.stories) {
-    if (!file.endsWith('.stories.tsx') && !file.endsWith('.stories.ts')) continue
+    if (!/\.stories\.[jt]sx?$/.test(file)) continue
     const text = await readFile(join(base, file), 'utf8')
     const match = /\btitle:\s*["']([^"']+)["']/.exec(text)
     const title = match?.[1].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
@@ -179,38 +193,34 @@ export async function build(
     throw new Error('Expected an empty preview directory outside the source copy')
   }
   const { packages } = await discover(root)
-  const brainKit = packages.find(p => p.name === '@schlessera/brain-ui-kit' && p.path === 'packages/ui-kit')
-  if (brainKit && (!options.package || options.package === brainKit.path) &&
-    (!options.explorer || options.explorer === 'storybook') &&
-    (story === 'auto' || story.startsWith('chrome-modelpicker--') || story.startsWith('agentic-composer--'))) {
-    return await brainKitBuild(root, output, story, options, effectiveRuntime)
-  }
+  const project = previewSettings(options.previewSettings)
+  // A named component can belong to another package. Find its owner as usual.
+  const requested = options.package ?? (options.component ? undefined : project?.package)
   // An accepted installation can add Storybook to an initially temporary
   // task. Resolve the real settings in that revision, preserving the story ID.
   const automatic = options.explorer === 'temporary' && packages.some(p =>
     (!options.package || p.path === options.package) && p.explorers.includes('storybook') &&
     p.stories.includes('Design.stories.js'))
-  const { pkg, explorer } = selectPackage(packages, options.package, automatic ? 'storybook' : options.explorer, options.component)
+  const { pkg, explorer } = selectPackage(packages, requested, automatic ? 'storybook' : options.explorer, options.component)
+  const settings = project?.package === pkg.path ? project : undefined
   const base = join(root, pkg.path)
   const installAt = existsSync(join(root, 'package.json')) ? root : base
-  const kit = brainKit === pkg && explorer === 'storybook'
-  if (kit) {
-    prepareBrainKit(root, options.workspaceFilters, effectiveRuntime)
-  } else if (!options.staticPackage && !effectiveRuntime.skipInstall) {
-    install(installAt, options.workspaceFilters)
-  }
+  if (!options.staticPackage && !effectiveRuntime.skipInstall) install(installAt, options.workspaceFilters)
   // A nested example with its own lockfile can coexist with a non-workspace
   // root package. Its unhoisted explorer must resolve from its own project.
   const independent = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb']
     .some(file => existsSync(join(base, file)))
   if (!effectiveRuntime.skipInstall && !options.workspaceFilters?.length && installAt !== base && !existsSync(join(base, 'node_modules')) &&
     (independent || !existsSync(join(root, 'node_modules'))) && existsSync(join(base, 'package.json'))) install(base)
+  prepare(root, settings?.prepare, effectiveRuntime)
   if (explorer === 'app') {
     const path = await application(root, base, output, false, options, effectiveRuntime, false)
     const catalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path)]
     return { path: selectExample(catalog, story).path, explorer, framework: pkg.framework, catalog }
   }
 
+  // The task keeps 'auto', so a renamed default never breaks a saved design.
+  const wanted = story === 'auto' && settings?.story ? settings.story : story
   const needApp = Boolean(pkg.application && !options.screen && options.useApp !== false)
   let appTmp: string | undefined
   let appPathPromise: Promise<string> | undefined
@@ -224,7 +234,7 @@ export async function build(
   try {
     const explorerPromise = (async () => {
       if (explorer === 'storybook') {
-        if (kit) await buildKitStories(root, base, output, pkg, options.screen ? [story, options.screen] : [story], effectiveRuntime)
+        if (settings?.stories === 'requested') await buildRequestedStories(root, base, output, pkg, [wanted, ...(options.screen ? [options.screen] : [])], effectiveRuntime)
         else await buildStorybookFast(root, base, output, { state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path) })
         return await storybookCatalog(output, options)
       } else if (explorer === 'histoire') {
@@ -253,11 +263,12 @@ export async function build(
       entry.title = entry.title.trim()
     }
   }
-  const selected = selectExample(catalog, story, options.variant)
+  const selected = selectExample(catalog, catalog.some(row => row.id === wanted) ? wanted : story, options.variant)
   // A real application must build successfully. Only a package without a
   // consumer can use the generated settings form as its Screen observation.
-  const nativeScreen = (row: Example) => kit && row.id.startsWith('screens-') &&
-    !!row.source?.startsWith('packages/ui-kit/stories/screens/') && /^screens\s*\//i.test(row.title)
+  const screens = explorer === 'storybook' ? settings?.screens : undefined
+  const nativeScreen = (row: Example) => screens !== undefined &&
+    row.title.split('/')[0].trim().toLowerCase() === screens.title.toLowerCase()
   const simulated = !pkg.application && !options.screen && !nativeScreen(selected)
   let screenPath
   if (options.screen) {
@@ -270,13 +281,13 @@ export async function build(
     for (const row of catalog) row.screenPath = steps.find(step => step.id === row.id)?.screenPath
     screenPath = selected.screenPath ?? appPath
   }
-  // The kit's native 390×844 phone includes an exterior bezel and page padding.
-  const viewport = kit && nativeScreen(selected) ? { width: 448, height: 912 } : undefined
+  const viewport = nativeScreen(selected) && screens?.width && screens.height
+    ? { width: screens.width, height: screens.height } : undefined
   return { path: selected.path, screenPath, simulated, explorer, framework: pkg.framework, catalog, viewport }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [source, destination, story = picker, options = '{}'] = process.argv.slice(2)
+  const [source, destination, story = 'auto', options = '{}'] = process.argv.slice(2)
   if (!source || !destination) throw new Error('Usage: build.ts SOURCE OUTPUT [STORY [JSON]]')
   await printBuild(() => build(source, destination, story, JSON.parse(options) ?? {}))
 }

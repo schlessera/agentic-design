@@ -68,7 +68,7 @@ jobs:
               DESIGN_EXPLORER_TESTS=1 node scripts/test.ts --test-concurrency=2
               tests/explorers*.test.ts tests/preview-warm.test.ts tests/scoped-design.test.ts
           - name: containers
-            setup: docker build -f packaging/container/Dockerfile -t agentic-design-preview:2 .
+            setup: docker build -f packaging/container/Dockerfile -t agentic-design-preview:3 .
             run: >-
               DESIGN_CONTAINER_TESTS=1 node scripts/test.ts --test-concurrency=2
               tests/container.test.ts tests/delivery-container.test.ts tests/network-build.test.ts

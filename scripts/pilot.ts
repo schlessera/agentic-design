@@ -13,7 +13,7 @@ if (!target || trust !== '--trust') throw new Error('npm run pilot -- CHECKOUT -
 const checkout = realpathSync(target)
 const binary = resolve(process.env.DESIGN_BIN || 'target/debug/design')
 const home = mkdtempSync(join(homedir(), 'design-pilot-'))
-const env = { ...process.env, DESIGN_HOME: home }
+const env = { ...process.env, DESIGN_HOME: home, DESIGN_STORYBOOK_ADAPTER: 'scripts/brain-kit/build.ts' }
 const git = (...args: string[]) => execFileSync('git',['--no-optional-locks','-C',checkout,...args])
 const status = () => ['status --porcelain', 'diff --binary','diff --cached --binary'].map(cmd=>git(...cmd.split(' ')))
 const before = status()
@@ -47,14 +47,14 @@ try {
     const draft=call('round.reserve',input)
     assert.equal(draft.label,label)
     assert.equal(call('round.reserve',input).id,draft.id)
-    execFileSync('git',['apply','--no-index',resolve('adapters/storybook/fixtures',label+'.patch')],
+    execFileSync('git',['apply','--no-index',resolve('scripts/brain-kit/fixtures',label+'.patch')],
       {cwd:draft.dir, env:{...env,GIT_CEILING_DIRECTORIES:resolve(draft.dir,'..')}})
     console.log('Building',label)
     const result=call('preview.build',{taskId, revisionId:draft.id})
     const row=get().revisions.find((rev:Revision)=>rev.id===draft.id)!
     assert.equal(row.status,'pending')
     assert.ok(!row.url)
-    const verified=run('adapters/storybook/verify.ts',result.url,heading,join(home,label))
+    const verified=run('scripts/brain-kit/verify.ts',result.url,heading,join(home,label))
     assert.equal(verified.cases.length,4)
     call('review.record',{taskId,revisionId:draft.id,observationId:result.observationId,
       note:'Scripted pilot fixture. Verified the heading and footer in four composer cases. No model review.'})

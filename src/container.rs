@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const IMAGE: &str = "agentic-design-preview:2";
+const IMAGE: &str = "agentic-design-preview:3";
 const ADAPTER: &str = "adapters/explorers/build.ts";
 const OUTPUT: &str = "container-site";
 const RECEIPT: &str = concat!(env!("CARGO_PKG_VERSION"), ".json");

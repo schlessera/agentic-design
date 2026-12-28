@@ -3,6 +3,7 @@
 //! across revisions while strictly syncing every source file to the exact sealed
 //! snapshot and writing each preview to its own immutable `jobs/<attempt>/site`.
 use crate::logs::process::JobOutput;
+use crate::packages::is_deps_file;
 use crate::scope::Scope;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -145,13 +146,7 @@ impl WorkerHandle {
         )?;
         let mut cmd = Command::new("node");
         cmd.env_clear();
-        for key in [
-            "PATH",
-            "HOME",
-            "TMPDIR",
-            "PLAYWRIGHT_BROWSERS_PATH",
-            "DESIGN_STORYBOOK_TESTS",
-        ] {
+        for key in ["PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"] {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
             }
@@ -468,9 +463,9 @@ impl BuildPool {
         let cache_root = req.home.join("cache");
         let ws_key = workspace_key(req.checkout, req.scope, req.options);
         let deps_fp = deps_fingerprint(req.snapshot, req.scope, req.options)?;
-        let is_brain_kit = req.scope.is_some_and(|s| s.kind == "brain-kit")
-            || req.snapshot.join("packages/ui-kit/package.json").is_file();
-        let worker_sig = worker_signature(&deps_fp, req.story, req.options, is_brain_kit);
+        let worker_sig = worker_signature(&deps_fp, req.story, req.options);
+        // Files that the project generates are in no snapshot.
+        let keep_generated = req.options["previewSettings"]["prepare"].is_object();
 
         let (slot_idx, slot_arc) = self.acquire_slot(&cache_root, &ws_key, &ticket.cancel)?;
         struct Release<'a> {
@@ -504,7 +499,7 @@ impl BuildPool {
             .snapshot
             .canonicalize()
             .map_err(Into::into)
-            .and_then(|root| sync_tree(&root, &slot.src, req.scope, &previous, is_brain_kit));
+            .and_then(|root| sync_tree(&root, &slot.src, req.scope, &previous, keep_generated));
         let changes = match synced {
             Ok((synced, changes)) => {
                 slot.synced = synced;
@@ -717,7 +712,7 @@ fn workspace_key(checkout: &Path, scope: Option<&Scope>, options: &Value) -> Str
     format!("{:x}", sha.finalize())[..24].to_owned()
 }
 
-fn worker_signature(deps_fp: &str, story: &str, options: &Value, is_brain_kit: bool) -> String {
+fn worker_signature(deps_fp: &str, story: &str, options: &Value) -> String {
     let mut sha = Sha256::new();
     sha.update(deps_fp.as_bytes());
     sha.update(b"\0");
@@ -728,32 +723,15 @@ fn worker_signature(deps_fp: &str, story: &str, options: &Value, is_brain_kit: b
         "exportName",
         "screen",
         "useApp",
+        "previewSettings",
     ] {
         sha.update(options[key].to_string().as_bytes());
         sha.update(b"\0");
     }
-    if is_brain_kit {
+    if options["previewSettings"]["stories"] == "requested" {
         sha.update(story.as_bytes());
     }
     format!("{:x}", sha.finalize())
-}
-
-fn is_deps_file(name: &str) -> bool {
-    matches!(
-        name,
-        "package.json"
-            | "package-lock.json"
-            | "bun.lock"
-            | "bun.lockb"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "npm-shrinkwrap.json"
-            | ".npmrc"
-            | "bunfig.toml"
-            | ".yarnrc"
-            | ".yarnrc.yml"
-            | "pnpm-workspace.yaml"
-    )
 }
 
 fn is_config_path(rel: &Path) -> bool {
@@ -819,23 +797,8 @@ fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> 
     Ok(format!("{:x}", sha.finalize()))
 }
 
-fn is_preserved_name(name: &str, rel: &Path, is_brain_kit: bool) -> bool {
-    if matches!(
-        name,
-        "node_modules" | ".vite" | ".histoire" | ".turbo" | ".agentic-preview-warm"
-    ) {
-        return true;
-    }
-    if is_brain_kit
-        && name == "dist"
-        && let Some(parent) = rel.parent()
-    {
-        return matches!(
-            parent.to_str(),
-            Some("packages/ui-kit" | "packages/ui-sdk" | "packages/ui-react")
-        );
-    }
-    false
+fn is_preserved_name(name: &str) -> bool {
+    matches!(name, "node_modules" | ".vite" | ".histoire" | ".turbo")
 }
 
 fn sync_tree(
@@ -843,7 +806,7 @@ fn sync_tree(
     dst_root: &Path,
     scope: Option<&Scope>,
     prev: &HashSet<PathBuf>,
-    is_brain_kit: bool,
+    keep_generated: bool,
 ) -> Result<(HashSet<PathBuf>, SyncChanges)> {
     let mut new_synced = HashSet::with_capacity(prev.len().max(64));
     let mut changed = Vec::new();
@@ -862,7 +825,7 @@ fn sync_tree(
         changed: &mut Vec<String>,
         deleted: &mut Vec<String>,
         config_changed: &mut bool,
-        is_brain_kit: bool,
+        keep_generated: bool,
     ) -> Result<()> {
         let src_dir = src_root.join(rel);
         let dst_dir = dst_root.join(rel);
@@ -888,8 +851,10 @@ fn sync_tree(
                 continue;
             }
             let rel_path = rel.join(&fname);
-            if let Some(name_str) = fname.to_str()
-                && is_preserved_name(name_str, &rel_path, is_brain_kit)
+            if fname.to_str().is_some_and(is_preserved_name)
+                || keep_generated
+                    && !is_config_path(&rel_path)
+                    && !prev.iter().any(|path| path.starts_with(&rel_path))
             {
                 continue;
             }
@@ -931,7 +896,7 @@ fn sync_tree(
                     changed,
                     deleted,
                     config_changed,
-                    is_brain_kit,
+                    keep_generated,
                 )?;
                 continue;
             }
@@ -996,7 +961,8 @@ fn sync_tree(
         &mut changed,
         &mut deleted,
         &mut config_changed,
-        is_brain_kit,
+        // Without an earlier sync, nothing tells sources from generated files.
+        keep_generated && !first_sync,
     )?;
 
     Ok((
@@ -1157,6 +1123,35 @@ mod tests {
         let (_, changes3) = sync_tree(&src3, &dst, None, &synced2, false).unwrap();
         assert!(changes3.config_changed);
         assert_eq!(changes3.changed, vec!["vite.config.ts".to_owned()]);
+    }
+
+    #[test]
+    fn sync_tree_keeps_what_a_project_generated_but_no_removed_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("snap"), tmp.path().join("slot"));
+        fs::create_dir_all(src.join("kit/old")).unwrap();
+        fs::write(src.join("kit/index.ts"), "export {}\n").unwrap();
+        fs::write(src.join("kit/old/a.ts"), "export {}\n").unwrap();
+        let (synced, _) = sync_tree(&src, &dst, None, &HashSet::new(), true).unwrap();
+        for path in ["kit/dist/index.js", "kit/old/dist/a.js", "tsconfig.json"] {
+            fs::create_dir_all(dst.join(path).parent().unwrap()).unwrap();
+            fs::write(dst.join(path), "generated").unwrap();
+        }
+        fs::remove_dir_all(src.join("kit/old")).unwrap();
+
+        let (synced, changes) = sync_tree(&src, &dst, None, &synced, true).unwrap();
+        assert_eq!(changes.deleted, ["kit/old/a.ts"]);
+        assert!(dst.join("kit/dist/index.js").is_file());
+        assert!(!dst.join("kit/old").exists());
+        assert!(!dst.join("tsconfig.json").exists());
+
+        // Other projects, and a workspace from an earlier run, start clean.
+        let (synced, _) = sync_tree(&src, &dst, None, &synced, false).unwrap();
+        assert!(!dst.join("kit/dist").exists());
+        assert!(!synced.is_empty());
+        fs::create_dir_all(dst.join("kit/dist")).unwrap();
+        sync_tree(&src, &dst, None, &HashSet::new(), true).unwrap();
+        assert!(!dst.join("kit/dist").exists());
     }
 
     #[test]

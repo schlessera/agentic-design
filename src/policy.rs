@@ -18,7 +18,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const PROJECT: &str = ".agentic-design/project.json";
+pub(crate) const PROJECT: &str = ".agentic-design/project.json";
 const PERSONAL: &str = "settings.json";
 const INSTRUCTIONS: &str = "AGENTS.md";
 const MAX_FILE: u64 = 1024 * 1024;
