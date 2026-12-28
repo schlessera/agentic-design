@@ -168,7 +168,7 @@ If the original coding conversation closes or disappears, leave the saved design
 From the repository root:
 
 ```sh
-node --test adapters/hosts/*.test.ts
+node scripts/test.ts adapters/hosts/*.test.ts
 ```
 
 Tests exercise an MCP stdio fixture and, when Pi is installed, an offline input hook in a disposable Pi profile (consuming prompts before inference). With Pi, the compiled Rust CLI, and Playwright Chromium installed, tests also run a two-turn loopback provider checking PNG hashes, receipts, review recording, and idempotent retries.

@@ -1,3 +1,4 @@
+import '../adapters/hosts/fixtures/home.ts'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { pilot } from './fixture.ts'

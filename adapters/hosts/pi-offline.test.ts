@@ -1,3 +1,4 @@
+import "./fixtures/home.ts";
 import { test } from "node:test";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";

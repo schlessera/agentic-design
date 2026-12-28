@@ -10,7 +10,7 @@
   "scripts": {
     "build": "vite build web",
     "typecheck": "vue-tsc --noEmit",
-    "test": "npm run build && node --test --test-concurrency=4 tests/*.test.ts web/*.test.ts adapters/hosts/*.test.ts",
+    "test": "npm run build && node scripts/test.ts",
     "pilot": "node scripts/pilot.ts",
     "pilot:pi": "node adapters/hosts/pi-turn.test.ts",
     "package": "node scripts/package.ts",
