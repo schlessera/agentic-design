@@ -444,6 +444,20 @@ impl Store {
     pub fn root(&self, t: &Task) -> PathBuf {
         self.home.join("tasks").join(&t.id)
     }
+
+    /// The files, HEAD and index that the current baseline was captured from.
+    /// A refresh keeps this record with its own baseline. The first baseline,
+    /// and those from version 0.9.0 and earlier, have one in the task folder.
+    pub fn manifest(&self, t: &Task) -> PathBuf {
+        let root = self.root(t);
+        let own = root.join(&t.revisions[0].id).join("manifest.json");
+        if own.is_file() {
+            own
+        } else {
+            root.join("manifest.json")
+        }
+    }
+
     pub fn working_copy(&self, t: &Task, r: &Revision) -> PathBuf {
         let dir = r.working_copy.as_ref().map_or(&r.id, |d| &d.id);
         self.root(t).join(dir).join("source")

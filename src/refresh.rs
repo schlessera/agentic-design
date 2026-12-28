@@ -31,7 +31,7 @@ fn changes(store: &Store, task: &Task) -> Result<Value> {
 }
 
 fn compare(store: &Store, task: &Task, manifest: &source::Manifest, branch: &str) -> Result<Value> {
-    let bytes = fs::read(store.root(task).join("manifest.json"))?;
+    let bytes = fs::read(store.manifest(task))?;
     let different = bytes != serde_json::to_vec(manifest)?;
     let mut files = BTreeSet::new();
     if different {
@@ -118,6 +118,11 @@ fn hint(task: &Task) -> Option<u64> {
                 Some(b'?') => (row.get(2..)?, false),
                 Some(b'1') => (
                     row.splitn(9, |b| *b == b' ').nth(8)?,
+                    row.get(5) == Some(&b'S'),
+                ),
+                // A merge conflict
+                Some(b'u') => (
+                    row.splitn(11, |b| *b == b' ').nth(10)?,
                     row.get(5) == Some(&b'S'),
                 ),
                 _ => return None,
@@ -414,8 +419,7 @@ fn rebuild(
     claim: Option<&str>,
 ) -> Result<()> {
     let target = crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
-    let root = store.root(task);
-    let dir = root.join(&next[0].id);
+    let dir = store.root(task).join(&next[0].id);
     fs::create_dir(&dir)?;
     let manifest = source::capture(&task.checkout, &dir.join("source"))?;
     let scope = crate::scope::Scope::plan(task, &dir.join("source"));
@@ -541,8 +545,11 @@ fn rebuild(
         branch == delivery::branch(&task.checkout)?,
         "Branch changed during refresh. Retry."
     );
-    let mut file = tempfile::NamedTempFile::new_in(&root)?;
+    // The saved task decides which baseline is current. Until then, the
+    // manifest of the previous one must stay as it is.
+    let mut file = fs::File::create(dir.join("manifest.json"))?;
     file.write_all(&serde_json::to_vec(&manifest)?)?;
+    file.sync_all()?;
     let publish = |t: &mut Task| {
         ensure!(
             t.refresh["buildingId"] == next[0].id
@@ -559,9 +566,7 @@ fn rebuild(
         t.index = manifest.index;
         t.branch = branch;
         t.refresh["changedFiles"] = captured["changedFiles"].clone();
-        publish_comparison(t, next)?;
-        file.persist(root.join("manifest.json"))?;
-        Ok(())
+        publish_comparison(t, next)
     };
     if claim.is_some() {
         store.claimed(&task.id, claim, None, publish)

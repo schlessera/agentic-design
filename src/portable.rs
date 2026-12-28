@@ -484,7 +484,7 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
         source::copy_tree(&base, &dir.join("base"))?;
         None
     } else {
-        Some(hash(&fs::read(store.root(task).join("manifest.json"))?))
+        Some(hash(&fs::read(store.manifest(task))?))
     };
     let mut data = Session {
         version: 1,

@@ -26,7 +26,7 @@ fn source_identity(store: &Store, task: &Task) -> Result<Value> {
     let attempt = design.attempt.as_ref().context("Missing approved build")?;
     let root = store.root(task);
     Ok(json!({
-        "baselineManifest":crate::source::digest(&root.join("manifest.json"))?,
+        "baselineManifest":crate::source::digest(&store.manifest(task))?,
         "designPatch":crate::source::digest(&root.join(attempt).join("changes.patch"))?
     }))
 }

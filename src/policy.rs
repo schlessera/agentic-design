@@ -481,8 +481,7 @@ fn evidence(store: &Store, task: &Task, revision_id: &str, observation_id: &str)
         .context("Inspection requires the current build's render")?;
     store.image(task, obs)?;
     if r.label == "Current" && !task.standalone {
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(store.root(task).join("manifest.json"))?)?;
+        let manifest: Value = serde_json::from_slice(&fs::read(store.manifest(task))?)?;
         ensure!(
             manifest == serde_json::to_value(source::inspect(&task.checkout)?)?,
             "Checkout changed since the inspected build. Refresh before reviewing."

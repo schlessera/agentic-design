@@ -258,6 +258,9 @@ pub fn scan(root: &Path, dest: Option<&Path>) -> Result<Manifest> {
     let before = stamp(root)?;
     let mut paths = Vec::new();
     list(root, Path::new(""), &mut paths)?;
+    // During a merge conflict Git lists each version of a file.
+    paths.sort_unstable();
+    paths.dedup();
     let mut files = BTreeMap::new();
     for path in paths {
         let hash = copy_entry(root, &path, dest, true)

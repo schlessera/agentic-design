@@ -458,8 +458,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         return Ok((paths, plan));
     }
     if !task.standalone {
-        let manifest = store.root(task).join("manifest.json");
-        source::check_submodules(&manifest, &paths.base, &paths.result)?;
+        source::check_submodules(&store.manifest(task), &paths.base, &paths.result)?;
     }
     let before = tree(&paths.base)?;
     let after = tree(&paths.result)?;
@@ -1767,8 +1766,7 @@ fn review_record(
         );
         checks["project"] = json!("passed");
     } else {
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(store.root(task).join("manifest.json"))?)?;
+        let manifest: Value = serde_json::from_slice(&fs::read(store.manifest(task))?)?;
         ensure!(
             manifest["files"] == json!(tree(snapshot)?),
             "The reviewed source changed"
