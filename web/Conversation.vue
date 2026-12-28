@@ -344,7 +344,7 @@ async function transfer() {
         <Info />
         <template v-if="task.autoDelivery">Sends to the original T3 thread. Model charges may apply.</template>
         <template v-else-if="task.host === 'cli'">
-          Saved requests won't wake an agent. Choose Connect agent or ask your agent to check the inbox.
+          Saved requests won't wake an agent. {{ embedded ? 'Ask' : 'Choose Connect agent or ask' }} your agent to check the inbox.
         </template>
         <template v-else>Requests stay saved until this task reconnects.</template>
       </p>

@@ -263,6 +263,33 @@ workspace.focus()
 - **Events:** `agentic-design/ready`, `agentic-design/task`, and `agentic-design/error` (scoped to the paired task, validating sender window, origin, and task ID).
 - **Controls:** `workspace.navigate()` returns to the paired task; `workspace.navigate(freshUrl)` switches tasks or reconnects; `workspace.dispose()` cleans up on unmount. Preview frames never receive service credentials.
 
+### Embed the comparison or the feedback panel alone
+
+A host with its own conversation can show only the comparison, and add the feedback panel when it needs it. Request one link per tool, with `"tool":"comparison"` or `"tool":"feedback"`:
+
+```sh
+design call workspace.embed '{"taskId":"TASK_ID","origin":"https://host.example","tool":"comparison"}'
+```
+
+The two tools do not know each other. The host passes the selected design from one to the other (see [SeparateTools.jsx](../examples/embedded-react/SeparateTools.jsx) for React):
+
+```js
+import { embedComparison, embedFeedback } from '/sdk/index.js'
+
+const viewer = embedComparison(document.querySelector('#designs'), comparisonUrl, {
+  onSelect: design => panel.select(design),
+})
+const panel = embedFeedback(document.querySelector('#feedback'), feedbackUrl, {
+  onSelect: design => viewer.select(design),
+})
+```
+
+- **Selection:** `onSelect` reports the design that the reviewer selected: `revisionId`, `label` (such as `1d`) and, if known, the saved image, region and view. `select(design)` shows a design, waits until the tool is ready and is repeated after a reconnect to the same task. It does not call `onSelect` of that tool.
+- **Feedback keeps its revision:** if the source changes while the reviewer writes, the message still refers to the design that was on the screen, shown as "1d · earlier".
+- **Events and controls** are the same as for the full workspace.
+- **Permissions:** `tool` selects what the frame shows. It is not a smaller permission: the session behind each link can do on this task what the full workspace can do.
+- **Only in the full workspace:** states, exports, approval of a design, and recovered archives.
+
 ---
 
 ## Install from an archive

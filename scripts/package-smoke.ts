@@ -67,7 +67,7 @@ export async function smoke(archive: string) {
     const receipt = execFileSync(process.execPath,['--input-type=module','-e',`
       import assert from 'node:assert/strict'
       import {readFileSync} from 'node:fs'
-      import {DesignClient, embedWorkspace} from ${JSON.stringify(sdk)}
+      import {DesignClient, embedWorkspace, embedComparison, embedFeedback} from ${JSON.stringify(sdk)}
       const url = new URL(readFileSync(0,'utf8'))
       const code = new URLSearchParams(url.hash.slice(1)).get('pair')
       const response = await fetch(url.origin + '/api/workspace.pair', {
@@ -77,7 +77,7 @@ export async function smoke(archive: string) {
       const client = new DesignClient(url.origin,(await response.json()).token)
       const [task] = await client.tasks()
       assert.equal(task.id,url.searchParams.get('task'))
-      assert.equal(typeof embedWorkspace,'function')
+      for (const embed of [embedWorkspace,embedComparison,embedFeedback]) assert.equal(typeof embed,'function')
       const event = await client.submit(task.id,{requestId:'smoke',text:'Keep the footer'})
       process.stdout.write(event.id)
     `],{env,cwd:work,encoding:'utf8',input:project.url})

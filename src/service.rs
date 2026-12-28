@@ -178,12 +178,16 @@ impl Service {
         Ok(workspace.scope)
     }
 
-    /// A workspace link that only `origin` may show in a frame.
-    pub(crate) fn embed_url(&self, task: &str, origin: &str) -> Result<String> {
+    /// A link that only `origin` may show in a frame. It opens the full
+    /// workspace, or one tool of it.
+    pub(crate) fn embed_url(&self, task: &str, origin: &str, tool: Option<&str>) -> Result<String> {
         let mut url = url::Url::parse(&self.pair_url(task))?;
         url.query_pairs_mut()
             .append_pair("embed", origin)
             .append_pair("frame", &id());
+        if let Some(tool) = tool {
+            url.query_pairs_mut().append_pair("tool", tool);
+        }
         let mut embeds = self.embeds.lock().unwrap();
         embeds.retain(|_, (_, when)| when.elapsed() < Duration::from_secs(86400));
         embeds.insert(url.query().unwrap().into(), (origin.into(), Instant::now()));

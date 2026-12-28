@@ -5,7 +5,7 @@
 ## Status
 
 <p align="center">
-  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Roadmap. Shipped in 0.1 to 0.9: milestones MS1 to MS6, dogfooding DG1, hybrid Studio LT1, diagnostics, scoped previews, verified implementation and warm builds. Later: LT2 direct model APIs, LT3 individual embeddable tools, LT4 presentations and PowerPoint">
+  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Roadmap. Shipped in 0.1 to 0.9: milestones MS1 to MS6, dogfooding DG1, hybrid Studio LT1, diagnostics, scoped previews, verified implementation and warm builds. Later: LT2 direct model APIs, LT3 embeddable state gallery, LT4 presentations and PowerPoint">
 </p>
 
 | Release | What it added |
@@ -133,5 +133,5 @@ Exercise the complete workflow with two eligible model providers and the browser
 | --- | --- | --- |
 | LT1 · Self-hosted collaboration *(shipped in 0.3 to 0.5)* | Private central Studio (`design server`), paired clients/browsers, outbound hybrid worker checkouts keeping code, Chromium, agents, and patch confirmation local, and optional server Docker preview builds ([server guide](../packaging/server.md)). | AC45 |
 | LT2 · Direct model APIs | Reuse the verified delivery path. Demonstrate full coding and delivery with the same authority checks and no external coding agent. | AC50 |
-| LT3 · Individual design tools | Extract the comparison viewer, gallery or feedback panel after testing the complete embed. Verify a host can use one tool independently. | AC60 |
+| LT3 · Individual design tools *(comparison and feedback panel built, state gallery open)* | A host can embed [one tool](../packaging/README.md#embed-the-comparison-or-the-feedback-panel-alone) and pass the selected design between them. The state gallery follows when a host needs it. | AC60 |
 | LT4 · Presentations | Choose what a slide is made from: a design revision, or content that the agent writes for the deck. Then extend the exports. The [research on output formats](research/07-portability-and-outputs.md) lists which elements can stay editable. | AC73 |

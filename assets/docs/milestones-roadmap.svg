@@ -104,9 +104,9 @@
 
   <rect x="405" y="210" width="52" height="18" rx="5" fill="#edf2ff"/>
   <text x="431" y="222.5" text-anchor="middle" class="m chip" fill="#2f56d9">LT3</text>
-  <text x="467" y="223" class="f t">Individual embeddable tools</text>
-  <text x="405" y="246" class="f s">Mount just the comparison viewer, state gallery,</text>
-  <text x="405" y="262" class="f s">or feedback panel as standalone Web Components.</text>
+  <text x="467" y="223" class="f t">Embeddable state gallery</text>
+  <text x="405" y="246" class="f s">Mount the state gallery alone. The comparison</text>
+  <text x="405" y="262" class="f s">and the feedback panel are already separate.</text>
 
   <rect x="766" y="210" width="52" height="18" rx="5" fill="#edf2ff"/>
   <text x="792" y="222.5" text-anchor="middle" class="m chip" fill="#2f56d9">LT4</text>

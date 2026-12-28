@@ -5,12 +5,14 @@ import iconUrl from '../assets/icon.svg'
 import { DesignClient, DesignRequestError, type ProjectRow, type Task } from '../sdk/client'
 import { hostNames, message, project, title } from './labels'
 import Workspace from './Workspace.vue'
+import ComparisonTool from './ComparisonTool.vue'
+import FeedbackTool from './FeedbackTool.vue'
 import Launch from './Launch.vue'
 import AgentMenu from './AgentMenu.vue'
 import ServerPair from './ServerPair.vue'
 import NetworkUpdates from './NetworkUpdates.vue'
 import { forgetBrowser, serverClient, serverKey } from './server-session'
-import { connectWorkspace } from '../sdk/embed'
+import { connectWorkspace, type SelectedDesign } from '../sdk/embed'
 import type { DesignSelection } from '../sdk/inspector'
 
 const fragment = new URLSearchParams(location.hash.slice(1))
@@ -26,10 +28,18 @@ function reloadStudio() {
   location.reload()
 }
 let announced = false
+// A host page can show one tool instead of the workspace. The host passes the
+// selected design from one tool to another.
+const selection = shallowRef<SelectedDesign>()
 const bridge = connectWorkspace(async () => {
   await refresh(!selected.value)
   if (task.value && !error.value) bridge?.send('agentic-design/task')
+}, async design => {
+  selection.value = design
+  // The other tool may have just saved the image that this design refers to.
+  await refresh()
 })
+const tool = bridge?.tool
 async function initialize(code: string | null = null) {
   const ticket = ++sequence
   ready.value = false
@@ -286,7 +296,7 @@ onUnmounted(() => {
       <button class="primary" @click="reloadStudio"><RefreshCw /> Reload Studio</button>
     </template>
   </div>
-  <header class="app-bar" :class="{shared:task?.worker}">
+  <header v-if="!tool" class="app-bar" :class="{shared:task?.worker}">
     <div class="brand">
       <img class="mark" :src="iconUrl" width="34" height="34" alt="" />
       <span>Agentic Design</span>
@@ -326,6 +336,10 @@ onUnmounted(() => {
     <button @click="refresh(true)"><RefreshCw /> Retry now</button>
   </div>
   <ServerPair v-if="server && !client" :gateway="gateway" :busy="!ready" :error="error" @pair="initialize" />
+  <ComparisonTool v-else-if="task && client && tool === 'comparison'" :key="task.id + '.comparison'" :task="task" :client="client"
+    :selection="selection" @refresh="refresh()" @select="bridge?.select($event)" />
+  <FeedbackTool v-else-if="task && client && tool === 'feedback'" :key="task.id + '.feedback'" :task="task" :client="client"
+    :selection="selection" @refresh="refresh()" @select="bridge?.select($event)" />
   <Workspace v-else-if="task && client" :key="task.id" :task="task" :client="client" :server="server" :interrupted="!!error" v-model:panel-open="panelOpen"
     @refresh="refresh()" @open="open" />
   <Launch v-else-if="manager && client && ready && (!error || server && listed) && !selected" :server="server" :tasks="tasks" :client="client" @open="open" />
