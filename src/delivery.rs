@@ -458,8 +458,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         return Ok((paths, plan));
     }
     if !task.standalone {
-        let manifest = store.root(task).join("manifest.json");
-        source::check_submodules(&manifest, &paths.base, &paths.result)?;
+        source::check_submodules(&store.manifest(task), &paths.base, &paths.result)?;
     }
     let before = tree(&paths.base)?;
     let after = tree(&paths.result)?;
@@ -1367,6 +1366,18 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
         paths.validate(plan)?;
         store_before(paths, plan)?;
     }
+    let (source, start, end) = if undo {
+        (paths.dir.join("before"), Position::After, Position::Before)
+    } else {
+        (paths.result.clone(), Position::Before, Position::After)
+    };
+    ensure!(
+        position(plan)?.0 == start,
+        "Checkout changed during preflight"
+    );
+    // Record the decision against the saved task. The caller's checkout lock
+    // covers the writes, so other requests need not wait for them. After an
+    // interruption the journal and the files show how far they came.
     store.update(&task.id, |current| {
         ensure!(current.checkout == plan.destination, "Destination changed");
         if !undo {
@@ -1376,42 +1387,23 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
                 "Run and pass the project checks on this patch"
             );
         }
-        let source = if undo {
-            paths.dir.join("before")
-        } else {
-            paths.result.clone()
-        };
-        let required = if undo {
-            Position::After
-        } else {
-            Position::Before
-        };
-        ensure!(
-            position(plan)?.0 == required,
-            "Checkout changed during preflight"
-        );
         if let Some(run) = plan.run_id.take() {
             verification::cancel(&run);
         }
         plan.destination_checks = Receipt::default();
         plan.operation_id = Some(id());
         plan.status = if undo { "undoing" } else { "applying" }.into();
-        paths.save(plan)?;
-        for edit in &plan.files {
-            install_one(plan, edit, &source, undo)?;
-        }
-        let result = if undo {
-            Position::Before
-        } else {
-            Position::After
-        };
-        ensure!(
-            position(plan)?.0 == result,
-            "The checkout needs inspection after writing. Do not retry blindly."
-        );
-        plan.status = expected.into();
         paths.save(plan)
-    })
+    })?;
+    for edit in &plan.files {
+        install_one(plan, edit, &source, undo)?;
+    }
+    ensure!(
+        position(plan)?.0 == end,
+        "The checkout needs inspection after writing. Do not retry blindly."
+    );
+    plan.status = expected.into();
+    paths.save(plan)
 }
 
 fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool) -> Result<Value> {
@@ -1767,8 +1759,7 @@ fn review_record(
         );
         checks["project"] = json!("passed");
     } else {
-        let manifest: Value =
-            serde_json::from_slice(&fs::read(store.root(task).join("manifest.json"))?)?;
+        let manifest: Value = serde_json::from_slice(&fs::read(store.manifest(task))?)?;
         ensure!(
             manifest["files"] == json!(tree(snapshot)?),
             "The reviewed source changed"
@@ -2298,6 +2289,58 @@ mod tests {
         let next = register(&store, &repaired, &registration)?;
         assert_ne!(original["planId"], next["planId"]);
         assert_ne!(original["patchId"], next["patchId"]);
+        Ok(())
+    }
+
+    #[test]
+    fn other_requests_continue_while_a_patch_is_written() -> Result<()> {
+        let (sandbox, store, task, registration) = fixture()?;
+        let mut input = register(&store, &task, &registration)?;
+        input["checkIds"] = json!(["picker", "old"]);
+        call(&store, &task, "patch.verify", &input, true)?;
+        // Git asks this program for changed files before each check of a write.
+        // Hold the first one after the journal says that writing has started.
+        let (waiting, resume) = (sandbox.path().join("waiting"), sandbox.path().join("go"));
+        let monitor = task.checkout.join(".git/monitor");
+        let journal = store.root(&task).join("deliveries");
+        fs::write(
+            &monitor,
+            format!(
+                r#"#!/bin/sh
+if grep -q '"status":"\(applying\|undoing\)"' '{}'/*/operation.json; then
+    touch '{}'
+    while ! test -f '{}'; do sleep 0.02; done
+fi
+printf 'token\0/\0'
+"#,
+                journal.display(),
+                waiting.display(),
+                resume.display()
+            ),
+        )?;
+        fs::set_permissions(&monitor, fs::Permissions::from_mode(0o700))?;
+        git(
+            &task.checkout,
+            &["config", "core.fsmonitor", ".git/monitor"],
+        )?;
+        for (op, status) in [("patch.apply", "applied"), ("patch.undo", "undone")] {
+            let (answer, reply) = std::sync::mpsc::channel();
+            let result = std::thread::scope(|s| -> Result<Value> {
+                let writer = s.spawn(|| call(&store, &task, op, &input, false));
+                while !waiting.exists() && !writer.is_finished() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                s.spawn(|| answer.send(store.get(&task.id).is_ok()));
+                let answered = reply.recv_timeout(std::time::Duration::from_secs(5));
+                fs::write(&resume, "")?;
+                let result = writer.join().unwrap()?;
+                assert_eq!(answered, Ok(true), "{op} blocked another request");
+                Ok(result)
+            })?;
+            assert_eq!(result["status"], status);
+            fs::remove_file(&waiting)?;
+            fs::remove_file(&resume)?;
+        }
         Ok(())
     }
 

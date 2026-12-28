@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright'
@@ -326,4 +327,75 @@ test('AC30 · discard an in-flight comparison on another save or an expired host
   const published = await call('task.refresh', { taskId })
   assert.equal(current(published, '1a').previousId, slot.id)
   assert.equal(published.revisions.length, 4)
+})
+
+test('open a checkout during a merge conflict and read its files again only after a change', async t => {
+  const p = fixture()
+  t.after(() => p.cleanup())
+  const { call, checkout, state, env } = p
+  const git = (...args: string[]) => execFileSync('git', [
+    '-c', 'user.name=pilot', '-c', 'user.email=pilot@example.invalid', '-c', 'commit.gpgSign=false', ...args,
+  ], { cwd: checkout, stdio: 'pipe' })
+  const link = join(checkout, 'link')
+  const save = (text: string) => {
+    writeFileSync(join(checkout, 'large.txt'), text.repeat(20_000))
+    rmSync(link, { force: true })
+    symlinkSync(text === 'ours' ? 'shared.txt' : 'picker.txt', link)
+    git('add', '.')
+    git('commit', '-qm', text)
+  }
+  save('base')
+  git('branch', 'other')
+  save('ours')
+  git('switch', '-q', 'other')
+  save('theirs')
+  assert.throws(() => git('merge', '-'))
+  assert.match(git('status', '--porcelain').toString(), /large\.txt/)
+
+  // Count how often the service reads the list of files to compare them.
+  const scans = join(state, 'scans')
+  const real = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim()
+  mkdirSync(join(state, 'bin'))
+  writeFileSync(join(state, 'bin/git'), `#!/bin/sh
+case "$*" in *--others*) echo >> '${scans}';; esac
+exec '${real}' "$@"
+`, { mode: 0o755 })
+  Object.assign(env, { PATH: join(state, 'bin') + delimiter + process.env.PATH })
+
+  const task = await call('task.bind', { checkout, trusted: true, brief: 'A compact control' })
+  const taskId = task.id
+  await p.ready(taskId)
+  const count = () => readFileSync(scans, 'utf8').length
+  const poll = async (ms: number, done = () => false) => {
+    for (const end = Date.now() + ms; Date.now() < end && !done(); await delay(200)) await call('task.get', { taskId })
+  }
+  await poll(1500)
+  const before = count()
+  await poll(2500)
+  assert.equal(count(), before)
+
+  writeFileSync(join(checkout, 'large.txt'), 'resolved')
+  await poll(10_000, () => count() > before)
+  assert.ok(count() > before, 'A save during the conflict must refresh the preview')
+})
+
+test('a refresh that stops before it is saved leaves the change to be found again', async t => {
+  const p = fixture()
+  t.after(() => p.cleanup())
+  const { call, checkout, state } = p
+  const task = await call('task.bind', { checkout, trusted: true, brief: 'A compact control' })
+  const taskId = task.id
+  await p.ready(taskId)
+  const db = new DatabaseSync(join(state, 'home/design.sqlite'))
+  t.after(() => db.close())
+  db.exec(`CREATE TRIGGER stop BEFORE UPDATE ON tasks
+    WHEN json_extract(new.state, '$.refresh.status') = 'ready'
+    BEGIN SELECT RAISE(ABORT, 'stopped before the save'); END`)
+  writeFileSync(join(checkout, 'shared.txt'), 'changed')
+  await assert.rejects(call('task.refresh', { taskId }), /stopped before the save/)
+  db.exec('DROP TRIGGER stop')
+  assert.equal((await call('task.changes', { taskId })).changed, true)
+  const next = await call('task.refresh', { taskId })
+  assert.notEqual(next.revisions[0].id, task.revisions[0].id)
+  assert.equal((await call('task.changes', { taskId })).changed, false)
 })

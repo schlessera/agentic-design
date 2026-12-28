@@ -26,6 +26,23 @@ struct Link {
     offers: HashSet<String>,
 }
 
+/// A new working copy, made before the transaction that gives it to a
+/// revision. Removed if no revision takes it.
+pub(crate) struct Editor {
+    copy: WorkingCopy,
+    from: PathBuf,
+    dir: PathBuf,
+    taken: bool,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if !self.taken {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
 fn fingerprint(value: &str) -> String {
     format!("{:x}", Sha256::digest(value.as_bytes()))
 }
@@ -100,7 +117,7 @@ fn assigned(db: &Connection, listener: &str) -> Result<Vec<Task>> {
     )?;
     query
         .query_map([listener], |row| row.get::<_, String>(0))?
-        .map(|raw| Ok(serde_json::from_str(&raw?)?))
+        .map(|raw| Ok(Task::parse(&raw?)?))
         .collect()
 }
 
@@ -108,7 +125,7 @@ fn others(db: &Connection, task: &str) -> Result<Vec<Task>> {
     let mut query = db.prepare("SELECT state FROM tasks WHERE id<>?1 ORDER BY rowid")?;
     query
         .query_map([task], |row| row.get::<_, String>(0))?
-        .map(|raw| Ok(serde_json::from_str(&raw?)?))
+        .map(|raw| Ok(Task::parse(&raw?)?))
         .collect()
 }
 
@@ -127,14 +144,14 @@ fn load(db: &Connection, id: &str) -> Result<Task> {
             row.get(0)
         })
         .context("Unknown task")?;
-    Ok(serde_json::from_str(&raw)?)
+    Ok(Task::parse(&raw)?)
 }
 
 fn save(db: &Connection, task: &Task) -> Result<()> {
     db.execute(
         "INSERT INTO tasks(id,state) VALUES(?1,?2)
         ON CONFLICT(id) DO UPDATE SET state=excluded.state",
-        [&task.id, &serde_json::to_string(task)?],
+        [&task.id, &serde_json::to_string(&task.compact(|_| true))?],
     )?;
     Ok(())
 }
@@ -218,7 +235,7 @@ impl Store {
         );
         self.db.lock().unwrap().execute(
             "INSERT INTO tasks(id,state) VALUES(?1,?2)",
-            [&t.id, &serde_json::to_string(t)?],
+            [&t.id, &serde_json::to_string(&t.compact(|_| true))?],
         )?;
         Ok(())
     }
@@ -410,18 +427,24 @@ impl Store {
             "Choose a location outside DESIGN_HOME"
         );
         fs::create_dir(dest)?;
-        let db = self.db.lock().unwrap();
-        db.backup(rusqlite::MAIN_DB, dest.join("design.sqlite"), None)?;
+        // Other requests continue while the files are copied. The copied
+        // database only names files that exist now. Later work adds files.
+        let saved = dest.join("design.sqlite");
+        self.db
+            .lock()
+            .unwrap()
+            .backup(rusqlite::MAIN_DB, &saved, None)?;
         for folder in ["tasks", "projects", "inspiration"] {
             let original = self.home.join(folder);
             if original.is_dir() {
-                source::copy_tree(&original, &dest.join(folder))?;
+                source::copy_live_tree(&original, &dest.join(folder))?;
             }
         }
         let settings = self.home.join("settings.json");
         if settings.is_file() {
             fs::copy(settings, dest.join("settings.json"))?;
         }
+        let db = Connection::open(saved)?;
         for key in db
             .prepare("SELECT id FROM tasks")?
             .query_map([], |r| r.get::<_, String>(0))?
@@ -444,6 +467,20 @@ impl Store {
     pub fn root(&self, t: &Task) -> PathBuf {
         self.home.join("tasks").join(&t.id)
     }
+
+    /// The files, HEAD and index that the current baseline was captured from.
+    /// A refresh keeps this record with its own baseline. The first baseline,
+    /// and those from version 0.9.0 and earlier, have one in the task folder.
+    pub fn manifest(&self, t: &Task) -> PathBuf {
+        let root = self.root(t);
+        let own = root.join(&t.revisions[0].id).join("manifest.json");
+        if own.is_file() {
+            own
+        } else {
+            root.join("manifest.json")
+        }
+    }
+
     pub fn working_copy(&self, t: &Task, r: &Revision) -> PathBuf {
         let dir = r.working_copy.as_ref().map_or(&r.id, |d| &d.id);
         self.root(t).join(dir).join("source")
@@ -557,24 +594,71 @@ impl Store {
         task: &mut Task,
         rid: &str,
         claim: Option<&str>,
+        ready: &mut Vec<Editor>,
     ) -> Result<Value> {
         let r = task.revision(rid)?;
+        match self.replacement(task, r, claim) {
+            Some(from) => self.replace_editor(task, rid, claim, from, ready),
+            None => self.reservation(task, r),
+        }
+    }
+
+    /// The source for a new working copy, if this one cannot be continued.
+    fn replacement(&self, task: &Task, r: &Revision, claim: Option<&str>) -> Option<PathBuf> {
         let owner = r.working_copy.as_ref().and_then(|d| d.owner.as_deref());
-        let from = if r.status == "pending" {
+        if r.status == "pending" {
             // A lost review image cannot authorize a reveal. Rebuild the
             // sealed input, even if an old editor has since changed the draft.
-            if let Ok(reply) = self.reservation(task, r) {
-                return Ok(reply);
-            }
-            self.snapshot(task, r)
+            self.reservation(task, r)
+                .is_err()
+                .then(|| self.snapshot(task, r))
         } else if r.editable() && owner != claim {
             // A disconnected agent may still have an editor or command open
             // in the old directory. Keep its saved edits, then isolate writes.
-            self.working_copy(task, r)
+            Some(self.working_copy(task, r))
         } else {
-            return self.reservation(task, r);
-        };
-        self.replace_editor(task, rid, claim, from)
+            None
+        }
+    }
+
+    /// Make the working copies that `resume_reserved` will need. The copy can
+    /// take long, so call this before the transaction. It checks each again.
+    pub(crate) fn replacements(
+        &self,
+        task: &Task,
+        ids: &[String],
+        claim: Option<&str>,
+    ) -> Result<Vec<Editor>> {
+        let mut ready = Vec::new();
+        for rid in ids {
+            let r = task.revision(rid)?;
+            if let Some(from) = self.replacement(task, r, claim) {
+                ready.push(self.copy_editor(task, r, claim, from)?);
+            }
+        }
+        Ok(ready)
+    }
+
+    /// The same for `record_review`, which corrects a design that failed.
+    pub(crate) fn correction(
+        &self,
+        task: &Task,
+        input: &Value,
+        claim: Option<&str>,
+    ) -> Vec<Editor> {
+        let failed = input["passed"] == false || input["screenPassed"] == false;
+        input["revisionId"]
+            .as_str()
+            .filter(|rid| failed && !crate::implementation::current(task, rid))
+            .and_then(|rid| task.revision(rid).ok())
+            .filter(|r| r.status == "pending" && !r.refreshed && r.label != "Current")
+            // The transaction explains why a review is not possible.
+            .and_then(|r| {
+                self.copy_editor(task, r, claim, self.snapshot(task, r))
+                    .ok()
+            })
+            .into_iter()
+            .collect()
     }
 
     pub fn record_review(
@@ -582,6 +666,7 @@ impl Store {
         task: &mut Task,
         input: &Value,
         claim: Option<&str>,
+        ready: &mut Vec<Editor>,
     ) -> Result<Value> {
         let rid = arg(input, "revisionId")?;
         let mut reply = task.review(input)?;
@@ -602,9 +687,37 @@ impl Store {
             let from = self.snapshot(task, task.revision(rid)?);
             let patch = from.with_file_name("changes.patch");
             task.edit(rid)?.rejected_digest = Some(source::digest(&patch)?);
-            reply["correction"] = self.replace_editor(task, rid, claim, from)?;
+            reply["correction"] = self.replace_editor(task, rid, claim, from, ready)?;
         }
         Ok(reply)
+    }
+
+    fn copy_editor(
+        &self,
+        task: &Task,
+        r: &Revision,
+        claim: Option<&str>,
+        from: PathBuf,
+    ) -> Result<Editor> {
+        let copy = WorkingCopy {
+            scope: r.working_copy.as_ref().and_then(|c| c.scope.clone()),
+            id: id(),
+            owner: claim.map(String::from),
+        };
+        let dir = self.root(task).join(&copy.id);
+        fs::create_dir(&dir)?;
+        let editor = Editor {
+            copy,
+            from,
+            dir,
+            taken: false,
+        };
+        source::project(
+            &editor.from,
+            &editor.dir.join("source"),
+            editor.copy.scope.as_ref(),
+        )?;
+        Ok(editor)
     }
 
     fn replace_editor(
@@ -613,22 +726,18 @@ impl Store {
         rid: &str,
         claim: Option<&str>,
         from: PathBuf,
+        ready: &mut Vec<Editor>,
     ) -> Result<Value> {
-        let copy = WorkingCopy {
-            scope: task
-                .revision(rid)?
-                .working_copy
-                .as_ref()
-                .and_then(|c| c.scope.clone()),
-            id: id(),
-            owner: claim.map(String::from),
+        let r = task.revision(rid)?;
+        let scope = r.working_copy.as_ref().and_then(|c| c.scope.as_ref());
+        let mut editor = match ready
+            .iter()
+            .position(|e| e.from == from && e.copy.scope.as_ref() == scope)
+        {
+            Some(n) => ready.swap_remove(n),
+            None => self.copy_editor(task, r, claim, from)?,
         };
-        let dir = self.root(task).join(&copy.id);
-        fs::create_dir(&dir)?;
-        if let Err(error) = source::project(&from, &dir.join("source"), copy.scope.as_ref()) {
-            let _ = fs::remove_dir_all(dir);
-            return Err(error);
-        }
+        editor.taken = true;
         let r = task.edit(rid)?;
         if r.status == "pending" {
             r.status = "interrupted".into();
@@ -643,7 +752,7 @@ impl Store {
         r.note = None;
         r.screen_note = None;
         r.host = None;
-        r.working_copy = Some(copy);
+        r.working_copy = Some(editor.copy.clone());
         self.reservation(task, task.revision(rid)?)
     }
 
@@ -784,10 +893,11 @@ impl Store {
             Ok((t.clone(), ids))
         })?;
         self.materialize(&snapshot, &ids)?;
+        let mut ready = self.replacements(&snapshot, &ids, claim)?;
         self.claimed(task, claim, None, |t| {
             let slots = ids
                 .iter()
-                .map(|rid| self.resume_reserved(t, rid, claim))
+                .map(|rid| self.resume_reserved(t, rid, claim, &mut ready))
                 .collect::<Result<Vec<_>>>()?;
             let mut response = slots.first().context("No reserved alternatives")?.clone();
             response["slots"] = json!(slots);
@@ -894,7 +1004,15 @@ impl Store {
         let auto = crate::origin::active(&self.home, t);
         serde_json::to_writer(
             &mut hash,
-            &(&self.boot, t, private, connected, offers, activity, auto),
+            &(
+                &self.boot,
+                t.compact(|_| true),
+                private,
+                connected,
+                offers,
+                activity,
+                auto,
+            ),
         )?;
         Ok(format!("{:x}", hash.finalize()))
     }
@@ -923,8 +1041,12 @@ impl Store {
         Ok(row)
     }
 
+    /// Each story list is there once. The service puts all of them back for a
+    /// client that needs that, see `catalog::expand`.
     pub fn view(&self, t: &Task, private: bool) -> Result<Value> {
-        let mut v = json!(t);
+        let shown = |r: &Revision| private || t.baseline || r.label != "Current";
+        let short = t.compact(shown);
+        let mut v = json!(short);
         v["implementationVersion"] = json!(1);
         v.as_object_mut().unwrap().remove("implementationHistory");
         if t.implementation.is_object() {
@@ -1030,7 +1152,11 @@ impl Store {
                     .find(|r| r.role != "implementation" && r.visible() && !r.superseded)
             });
         if let Some(r) = current {
-            v["catalog"] = json!(r.catalog);
+            v["catalog"] = json!(if shown(r) {
+                short.revision(&r.id)?.catalog.link(&r.id)
+            } else {
+                r.catalog.clone()
+            });
             v["framework"] = json!(r.framework);
             v["explorer"] = json!(r.explorer);
             v["simulated"] = json!(r.simulated);
@@ -1051,12 +1177,11 @@ impl Store {
                 row["url"] = json!(self.preview_url(a, path));
             }
         }
-        if !private && !t.baseline {
-            v["revisions"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|r| r["label"] != "Current");
-        }
+        let mut keep = t.revisions.iter().map(shown);
+        v["revisions"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|_| keep.next().unwrap_or_default());
         v["gaps"] = if t.options["archive"].is_object() {
             t.options["archive"]["gaps"].clone()
         } else {
@@ -1441,6 +1566,88 @@ mod tests {
             !store.agent_busy()?,
             "The new listener has not taken ownership"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_lets_other_work_continue() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().canonicalize()?;
+        let store = Store::open(root.join("home"), 0)?;
+        let task = Task::new(&json!({}), root.clone(), "base".into(), "index".into())?;
+        store.insert(&task)?;
+        let dir = store.root(&task);
+        for folder in 0..20 {
+            let folder = dir.join(folder.to_string());
+            fs::create_dir_all(&folder)?;
+            for file in 0..100 {
+                fs::write(folder.join(file.to_string()), "saved")?;
+            }
+        }
+        let backup = root.join("backup");
+        let free = std::thread::scope(|s| -> Result<bool> {
+            let copy = s.spawn(|| store.backup(&backup));
+            let mut free = false;
+            let mut n = 0;
+            while !copy.is_finished() {
+                // Another request adds a file and removes it again.
+                n += 1;
+                let brief = dir.join(format!("brief-{n}"));
+                fs::create_dir(&brief)?;
+                fs::write(brief.join("file"), "brief")?;
+                let unlocked = store.db.try_lock().is_ok();
+                free |= unlocked && backup.join("tasks").is_dir() && !copy.is_finished();
+                fs::remove_dir_all(brief)?;
+            }
+            copy.join().unwrap()?;
+            Ok(free)
+        })?;
+        assert!(free, "The database was locked while the files were copied");
+        let copied = backup.join("tasks").join(&task.id);
+        assert_eq!(fs::read_to_string(copied.join("19/99"))?, "saved");
+        assert!(!backup.join("design.sqlite-wal").exists());
+        assert_eq!(Store::open(backup, 0)?.ids()?, [task.id]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_agent_gets_a_copy_made_before_the_transaction() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().canonicalize()?;
+        let store = Store::open(root.join("home"), 0)?;
+        let mut task = Task::new(&json!({}), root.clone(), "base".into(), "index".into())?;
+        let mut revision = Revision::draft("1a".into(), None);
+        revision.working_copy = Some(WorkingCopy {
+            scope: None,
+            id: revision.id.clone(),
+            owner: Some("first agent".into()),
+        });
+        let rid = revision.id.clone();
+        task.revisions.push(revision);
+        store.insert(&task)?;
+        let draft = store.root(&task).join(&rid).join("source");
+        fs::create_dir_all(&draft)?;
+        fs::write(draft.join("picker.txt"), "unfinished")?;
+
+        let ids = [rid.clone()];
+        let agent = Some("second agent");
+        assert!(
+            store
+                .replacements(&task, &ids, Some("first agent"))?
+                .is_empty()
+        );
+        let folders = || fs::read_dir(store.root(&task)).unwrap().count();
+        drop(store.replacements(&task, &ids, agent)?);
+        assert_eq!(folders(), 1, "An unused copy must not stay");
+
+        let mut ready = store.replacements(&task, &ids, agent)?;
+        fs::remove_dir_all(draft)?;
+        let editor = store.update(&task.id, |t| {
+            store.resume_reserved(t, &rid, agent, &mut ready)
+        })?;
+        drop(ready);
+        let dir = Path::new(arg(&editor, "dir")?);
+        assert_eq!(fs::read_to_string(dir.join("picker.txt"))?, "unfinished");
         Ok(())
     }
 

@@ -3,8 +3,10 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { DesignClient, type Task } from '../sdk/client.ts'
 import { pilot } from './fixture.ts'
 
 interface Revision { id: string; label: string; attempt: string; url?: string; observations: { id: string }[] }
@@ -199,4 +201,61 @@ test('Deleting a design needs a confirmation, protects active work and unlinks i
   mkdirSync(join(root(bound.id), 'deliveries', 'd'.repeat(32)), { recursive: true })
   cli(['delete', bound.id], 'yes\n')
   assert.deepEqual((await call('task.list', { all: true })).map((row: { id: string }) => row.id), [adapted.id])
+})
+
+test('Revisions with the same stories share one saved list, also in tasks from an older version', async t => {
+  const { call, checkout, home, env, ready, stop } = setup(t)
+  const catalog = Array.from({ length: 200 }, (_, i) => ({
+    id: 'picker--' + i, title: 'Picker / State ' + i, path: '/iframe.html?id=picker--' + i,
+  }))
+  writeFileSync(env.DESIGN_STORYBOOK_ADAPTER, `
+    import {mkdirSync,writeFileSync} from 'node:fs'
+    mkdirSync(process.argv[3])
+    writeFileSync(process.argv[3]+'/iframe.html','<div id="storybook-root"><button>Picker</button></div>')
+    console.log(JSON.stringify({path:'/iframe.html?id=picker--0',catalog:${JSON.stringify(catalog)}}))`)
+  const { id: taskId } = await call('task.bind', { checkout, trusted: true, brief: 'A new picker' })
+  await ready(taskId)
+  stop()
+
+  // The form that version 0.9.0 saved: every revision has every story.
+  const saved = (change?: (state: Task) => void) => {
+    const db = new DatabaseSync(join(home, 'design.sqlite'))
+    try {
+      const read = () => (db.prepare('SELECT state FROM tasks').get() as { state: string }).state
+      if (change) {
+        const state = JSON.parse(read())
+        change(state)
+        db.prepare('UPDATE tasks SET state=?').run(JSON.stringify(state))
+      }
+      return read()
+    } finally { db.close() }
+  }
+  const older = saved(state => {
+    const [current] = state.revisions
+    current.catalog = catalog
+    const copy = (n: number, rows = catalog) =>
+      ({ ...current, id: String(n).repeat(32), label: n + 'a', baseId: current.id, observations: [], catalog: rows })
+    state.revisions.push(copy(1), copy(2, catalog.slice(1)), copy(3), copy(4, catalog.slice(1)))
+  })
+  const lists = [catalog, catalog, catalog.slice(1), catalog, catalog.slice(1)]
+
+  const task: Task = await call('task.get', { taskId, watch: false })
+  assert.deepEqual(task.revisions.map(r => r.catalog), lists)
+  assert.deepEqual(task.catalog, catalog.slice(1))
+  assert.ok(saved().length < older.length / 2, 'Opening the task saves each list once')
+
+  const link = new URL((await call('workspace.url', { taskId })).url)
+  const request = (op: string, input: object, headers = {}) => fetch(`${link.origin}/api/${op}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(input),
+  }).then(r => r.text())
+  const { token } = JSON.parse(await request('workspace.pair', { code: link.hash.split('=')[1] }))
+  // An open tab of an older Studio does not ask for the short form.
+  const authorization = 'Bearer ' + token
+  const full = await request('task.get', { taskId }, { authorization })
+  assert.deepEqual(JSON.parse(full).revisions.map((r: Task['revisions'][number]) => r.catalog), lists)
+  const short = await request('task.get', { taskId }, { authorization, 'x-design-catalogs': 'compact' })
+  assert.ok(short.length < full.length / 2)
+  const sdk = new DesignClient(link.origin, token)
+  assert.deepEqual(await sdk.get(taskId), JSON.parse(full))
+  assert.deepEqual(await sdk.tasks(), [JSON.parse(full)])
 })

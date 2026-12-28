@@ -484,7 +484,7 @@ fn export_session(store: &Store, task: &Task) -> Result<Value> {
         source::copy_tree(&base, &dir.join("base"))?;
         None
     } else {
-        Some(hash(&fs::read(store.root(task).join("manifest.json"))?))
+        Some(hash(&fs::read(store.manifest(task))?))
     };
     let mut data = Session {
         version: 1,
@@ -859,7 +859,7 @@ fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
         for path in r.preview.iter().chain(&r.screen_preview) {
             route(path)?;
         }
-        for row in &r.catalog {
+        for row in r.catalog.iter() {
             route(arg(row, "path")?)?;
             if let Some(path) = row["screenPath"].as_str() {
                 route(path)?;

@@ -370,6 +370,22 @@ export class DesignRequestError extends Error {
   }
 }
 
+// Most revisions have the same stories. The service sends each list once, with
+// the first revision that has it. The others then name that revision.
+function shareCatalogs(task: Partial<Task> | null) {
+  if (!Array.isArray(task?.revisions)) return
+  const lists = new Map<string,Story[]>()
+  const fill = (entry: {catalog?: (Story & {sameAs?: string})[]}) => {
+    const from = entry.catalog?.[0]?.sameAs
+    if (from !== undefined) entry.catalog = lists.get(from) ?? []
+  }
+  for (const revision of task.revisions) {
+    fill(revision)
+    if (revision.catalog) lists.set(revision.id, revision.catalog)
+  }
+  fill(task)
+}
+
 export class DesignClient {
   private endpoint: string
   private token: Promise<string>
@@ -394,7 +410,7 @@ export class DesignClient {
   private async post<T>(operation: string, input: object, bearer: string): Promise<T> {
     const response = await fetch(this.endpoint + '/api/' + operation, {
       method: 'POST',
-      headers: {'Content-Type':'application/json', Authorization:'Bearer ' + bearer},
+      headers: {'Content-Type':'application/json', Authorization:'Bearer ' + bearer, 'X-Design-Catalogs':'compact'},
       body: JSON.stringify(input),
       ...(operation === 'studio.activity' ? {keepalive:true,signal:AbortSignal.timeout(5000)} : {}),
     })
@@ -404,7 +420,9 @@ export class DesignClient {
       const body = await response.json().catch(() => undefined)
       throw new DesignRequestError(response.status, body?.error ?? 'Workspace unavailable')
     }
-    return response.json()
+    const result = await response.json()
+    for (const task of Array.isArray(result) ? result : [result]) shareCatalogs(task)
+    return result
   }
 
   async call<T>(operation: string, input: object): Promise<T> {

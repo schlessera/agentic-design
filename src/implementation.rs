@@ -26,7 +26,7 @@ fn source_identity(store: &Store, task: &Task) -> Result<Value> {
     let attempt = design.attempt.as_ref().context("Missing approved build")?;
     let root = store.root(task);
     Ok(json!({
-        "baselineManifest":crate::source::digest(&root.join("manifest.json"))?,
+        "baselineManifest":crate::source::digest(&store.manifest(task))?,
         "designPatch":crate::source::digest(&root.join(attempt).join("changes.patch"))?
     }))
 }
@@ -594,11 +594,12 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
     })?;
     let rid = arg(&snapshot.implementation, "candidateId")?.to_owned();
     store.materialize(&snapshot, std::slice::from_ref(&rid))?;
+    let mut ready = store.replacements(&snapshot, std::slice::from_ref(&rid), claim)?;
     store.claimed(&task.id, claim, None, |t| {
         check(t, req)?;
         check_deadline(t)?;
         ensure!(current(t, &rid), "Stale implementation editor");
-        let mut editor = store.resume_reserved(t, &rid, claim)?;
+        let mut editor = store.resume_reserved(t, &rid, claim, &mut ready)?;
         editor["requestId"] = json!(req);
         editor["scope"] = t.implementation["scope"].clone();
         Ok(editor)

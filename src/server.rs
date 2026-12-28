@@ -345,6 +345,9 @@ impl Service {
                 "service.backup" if private => {
                     let dest = PathBuf::from(arg(input, "path")?);
                     ensure!(dest.is_absolute(), "Use an absolute backup path");
+                    // A review accepted during the copy must not remove the
+                    // draft that the copied database still names.
+                    let _drafts = self.editor_cleanup.blocking_write();
                     store.backup(&dest)?;
                     return Ok(json!({"path":dest}));
                 }
@@ -694,10 +697,11 @@ impl Service {
                 }
                 self.evidence(&task, input, true)?;
                 let rid = arg(input, "revisionId")?;
+                let mut ready = store.correction(&task, input, claim);
                 let (reply, released) = store.claimed(tid, claim, Some(rid), |t| {
                     ensure!(t.refresh["status"] != "building", "Refresh is in progress");
                     let pending = t.revision(rid)?.status == "pending";
-                    let review = store.record_review(t, input, claim)?;
+                    let review = store.record_review(t, input, claim, &mut ready)?;
                     if review["status"] == "ready" {
                         crate::implementation::reviewed(t, rid)?;
                     }
@@ -795,6 +799,10 @@ async fn call(
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or_default()
         .to_owned();
+    // Clients from before this option need all stories in every revision.
+    let compact = headers
+        .get("x-design-catalogs")
+        .is_some_and(|v| v == "compact");
     let input = match Json::<Value>::from_request(request, &s).await {
         Ok(Json(value)) => value,
         Err(err) => {
@@ -812,7 +820,10 @@ async fn call(
                 "role":if token==s.secret {"private"} else {"workspace"}
             });
             let run = Instant::now();
-            let reply = s.call(&name, &input, &token, &mut trace);
+            let mut reply = s.call(&name, &input, &token, &mut trace);
+            if !compact && let Ok(data) = &mut reply {
+                crate::catalog::expand(data);
+            }
             trace["handlerMs"] = json!(logs::millis(run));
             let encode = Instant::now();
             let response = match &reply {

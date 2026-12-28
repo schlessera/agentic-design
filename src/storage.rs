@@ -324,7 +324,7 @@ impl Plan {
     fn new(store: &Store, task: &Task, others: &[Task]) -> Result<Self> {
         let root = store.root(task);
         let mut plan = Self::default();
-        let mut state = serde_json::to_value(task)?;
+        let mut state = serde_json::to_value(task.compact(|_| true))?;
         for revision in state["revisions"].as_array_mut().into_iter().flatten() {
             for observation in revision["observations"]
                 .as_array_mut()

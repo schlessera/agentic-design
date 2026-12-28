@@ -472,7 +472,7 @@ impl Jobs {
         let mut diff = None;
         if r.id != current.id {
             if !t.standalone {
-                source::check_submodules(&store.root(t).join("manifest.json"), &base, &snapshot)?;
+                source::check_submodules(&store.manifest(t), &base, &snapshot)?;
             }
             let writable = if r.role == "implementation" {
                 Some(t.implementation["scope"].clone())
@@ -744,7 +744,7 @@ impl Jobs {
                 reply["imagePath"] = json!(store.image(t, obs)?);
             }
         }
-        rev.catalog = catalog;
+        rev.catalog = catalog.into();
         reply["coverage"] = t.coverage(&rev);
         rev.describe_review(&mut reply);
         Ok((rev, reply))

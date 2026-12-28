@@ -310,7 +310,7 @@ fn combined_cases(a: &Task, b: &Task) -> Vec<Case> {
 
 fn snapshot(store: &Store, t: &Task) -> Result<Value> {
     let manifest = serde_json::to_value(source::inspect(&t.checkout)?)?;
-    let stored: Value = serde_json::from_slice(&fs::read(store.root(t).join("manifest.json"))?)?;
+    let stored: Value = serde_json::from_slice(&fs::read(store.manifest(t))?)?;
     ensure!(
         manifest == stored
             && manifest["head"] == t.head

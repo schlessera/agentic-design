@@ -258,6 +258,9 @@ pub fn scan(root: &Path, dest: Option<&Path>) -> Result<Manifest> {
     let before = stamp(root)?;
     let mut paths = Vec::new();
     list(root, Path::new(""), &mut paths)?;
+    // During a merge conflict Git lists each version of a file.
+    paths.sort_unstable();
+    paths.dedup();
     let mut files = BTreeMap::new();
     for path in paths {
         let hash = copy_entry(root, &path, dest, true)
@@ -336,12 +339,22 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     project(from, to, None)
 }
 
+/// Copy a folder that others may still write to. Leave out what they remove.
+pub fn copy_live_tree(from: &Path, to: &Path) -> Result<()> {
+    copy(from, to, None, true)
+}
+
 pub fn project(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>) -> Result<()> {
+    copy(from, to, scope, false)
+}
+
+fn copy(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>, live: bool) -> Result<()> {
     fn visit(
         root: &Path,
         rel: &Path,
         to: &Path,
         scope: Option<&crate::scope::Scope>,
+        live: bool,
     ) -> Result<()> {
         fs::create_dir(to.join(rel))?;
         for entry in fs::read_dir(root.join(rel))? {
@@ -351,15 +364,25 @@ pub fn project(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>) -> R
                 continue;
             }
             check_path(&path)?;
-            if entry.file_type()?.is_dir() {
-                visit(root, &path, to, scope)?;
-            } else {
-                copy_entry(root, &path, Some(to), false)?;
+            let copied = entry.file_type().map_err(Into::into).and_then(|kind| {
+                if kind.is_dir() {
+                    visit(root, &path, to, scope, live)
+                } else {
+                    copy_entry(root, &path, Some(to), false).map(drop)
+                }
+            });
+            if let Err(error) = copied
+                && !(live && gone(&root.join(&path)))
+            {
+                return Err(error);
             }
         }
         Ok(())
     }
-    visit(&from.canonicalize()?, Path::new(""), to, scope)
+    fn gone(path: &Path) -> bool {
+        matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+    visit(&from.canonicalize()?, Path::new(""), to, scope, live)
 }
 
 // Build a complete immutable record from a possibly narrower editor. The
