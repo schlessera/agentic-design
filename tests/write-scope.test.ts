@@ -105,7 +105,7 @@ async function workspace(t:TestContext) {
   }
   await cp(base,result,{recursive:true})
   const scope={kind:'component',paths:[button]}
-  return {base,result,button,scope,edit:(code:string)=>put(button,code,result)}
+  return {base,result,button,scope,put,edit:(code:string)=>put(button,code,result)}
 }
 
 test('Baseline exports and dependency direction still bind the implementation in a wider build',async t=>{
@@ -184,6 +184,55 @@ test('The affected package graph includes both consumers, relevant checks and lo
   const contract=await analyze(base,result,{scope,changes:[button]})
   assert.equal(contract.reviewRequired,true)
   assert.match(contract.uncertainties!.join(),/changed public interface/)
+})
+
+test('Importers through tsconfig paths and package imports count as affected',async t=>{
+  const {base,result,button,scope,put,edit}=await workspace(t)
+  await put('tsconfig.base.json',`{
+    // Shared by every package. "@/*" is not an alias here.
+    "compilerOptions": {"paths": {"@kit/*": ["packages/kit/src/*"], "*": ["types/*"]},}, /* end */
+  }`)
+  await put('apps/checkout/tsconfig.json',{extends:'../../tsconfig.base'})
+  await put('apps/checkout/src/Direct.tsx',"import {Button} from '@kit/Button'")
+  await put('packages/config/package.json',{name:'@acme/config'})
+  await put('packages/config/tsconfig.json',{compilerOptions:{paths:{'~/*':['${configDir}/src/*']}}})
+  await put('packages/kit/tsconfig.json',{files:[],references:[{path:'./tsconfig.app.json'}]})
+  await put('packages/kit/tsconfig.app.json',{extends:'@acme/config',compilerOptions:{
+    baseUrl:'.',paths:{'@/*':['./src/*'],'@/lib/*':['./other/*']}}})
+  await put('packages/kit/package.json',{name:'@acme/kit',exports:{'.':'./src/Button.tsx'},dependencies:{'@acme/tokens':'*',react:'^19'},
+    imports:{'#ui/*':{types:'./dist/*.d.ts',default:'./src/*.tsx'},'#date':'react'}})
+  await put('packages/kit/src/Alias.tsx',"import {Button} from '@/Button'; import 'react'; import '#date'")
+  await put('packages/kit/src/Hash.tsx',"import {Button} from '#ui/Button'")
+  await put('packages/kit/src/Base.tsx',"export * from 'src/Button.js'")
+  await put('packages/kit/src/Barrel.vue',"<script setup>import {Button} from '@/Base'</script>")
+  await put('packages/kit/src/Other.tsx',"import {Button} from '@/lib/Button'; import 'virtual:pwa'")
+  await cp(base,result,{recursive:true})
+  await edit('export const Button = () => <button>Choose</button>')
+  const info=await analyze(base,result,{scope,changes:[button]})
+  assert.deepEqual(info.consumers,['apps/checkout/src/App.tsx','apps/checkout/src/Direct.tsx','apps/settings/src/App.tsx',
+    ...['Alias.tsx','Barrel.vue','Base.tsx','Button.test.tsx','Hash.tsx'].map(file=>'packages/kit/src/'+file)])
+  assert.deepEqual(info.uncertainties,[],'A longer alias points elsewhere')
+  assert.equal(info.reviewRequired,false)
+  for (const [module,reason] of [
+    ['@/Button.test',/story or test/],
+    ['../../../apps/checkout/src/App',/application/],
+  ] as const) {
+    await edit('export { component } from "'+module+'"')
+    await assert.rejects(analyze(base,result,{scope,changes:[button]}),reason)
+  }
+})
+
+test('An alias that only a bundler knows requires review when it could name an affected file',async t=>{
+  const {base,result,button,scope,put,edit}=await workspace(t)
+  await put('packages/kit/src/Panel.jsx',"import {Button} from '@/Button'")
+  await put('packages/kit/src/Card.jsx',"import {Button} from '@/Button'; import '@/Footer'; import 'virtual:icons'")
+  await put('packages/kit/tsconfig.json','{ not json')
+  await cp(base,result,{recursive:true})
+  await edit('export const Button = () => <button>Choose</button>')
+  const info=await analyze(base,result,{scope,changes:[button]})
+  assert.equal(info.reviewRequired,true)
+  assert.deepEqual(info.uncertainties,
+    ['Unresolved import @/Button in packages/kit/src/Card.jsx and 1 more may refer to '+button])
 })
 
 test('Story-only guidance stays with the example and picks the native CI command',async t=>{
