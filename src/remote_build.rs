@@ -1,6 +1,7 @@
 //! One server-local process per preview. The gateway chooses the directory
 //! and attempt ID, and keeps stdin open for the lifetime of the request.
 use crate::container;
+use crate::limits;
 use crate::logs::process::ProcessLog;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -16,7 +17,6 @@ use std::{
 
 const REQUEST_LIMIT: u64 = 128 * 1024;
 const RESPONSE_LIMIT: u64 = 4 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(600);
 const STOP_PENDING: &str = "stop-pending";
 
 #[derive(Deserialize)]
@@ -45,7 +45,10 @@ fn wait(
     let output = thread::spawn(move || read(stdout, RESPONSE_LIMIT));
     let check = || -> Result<()> {
         ensure!(!lease.is_finished(), "Server preview canceled");
-        ensure!(start.elapsed() < TIMEOUT, "Server preview timed out");
+        ensure!(
+            start.elapsed() < limits::build(),
+            "Server preview timed out"
+        );
         Ok(())
     };
     let mut poll_ms = 2u64;
@@ -116,7 +119,7 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         let reason = if lease.is_finished() {
             "cancelled"
-        } else if start.elapsed() >= TIMEOUT {
+        } else if start.elapsed() >= limits::build() {
             "timeout"
         } else {
             "wait"

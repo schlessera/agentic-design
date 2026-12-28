@@ -6,6 +6,7 @@ import { encodeRequest, request, readResponse } from './network-build-protocol.t
 import { pack, unpack } from './network-bundle.ts'
 import { json, post, requestId, rpc } from './network-transport.ts'
 import { join } from 'node:path'
+import limits from './limits.json' with {type:'json'}
 
 async function build() {
   const home = process.env.DESIGN_HOME!
@@ -27,7 +28,7 @@ async function build() {
   },500).unref()
   try {
     check()
-    const result = await post(server,'/network/build',encodeRequest(upload),660_000,controller.signal)
+    const result = await post(server,'/network/build',encodeRequest(upload),limits.serverBuild * 1000,controller.signal)
     const {bytes,output} = readResponse(upload.job,await json(result.body!))
     check()
     await unpack(bytes,join(process.cwd(),'site'),'site')

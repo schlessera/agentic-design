@@ -2,6 +2,7 @@
 //! Preserves installed `node_modules` and warm Vite/Storybook/Histoire workers
 //! across revisions while strictly syncing every source file to the exact sealed
 //! snapshot and writing each preview to its own immutable `jobs/<attempt>/site`.
+use crate::limits;
 use crate::logs::process::JobOutput;
 use crate::packages::is_deps_file;
 use crate::scope::Scope;
@@ -585,7 +586,7 @@ impl BuildPool {
             });
             let write_res = worker.write_line(&payload.to_string());
             let recv = match write_res {
-                Ok(()) => match rx.recv_timeout(Duration::from_secs(600)) {
+                Ok(()) => match rx.recv_timeout(limits::build()) {
                     Ok(res) => res,
                     Err(RecvTimeoutError::Timeout) => {
                         worker.kill();

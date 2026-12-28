@@ -5,7 +5,7 @@ import { globSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 
 // What a task is and where it is kept. Everything else is built on these.
-const base = ['catalog','checkout','logs','model','runs','runtime','scope','source','status','store']
+const base = ['catalog','checkout','limits','logs','model','runs','runtime','scope','source','status','store']
 
 type Source = { path: string, text: string }
 type Use = { from: string, to: string, at: string }

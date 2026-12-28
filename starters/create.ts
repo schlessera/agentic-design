@@ -2,13 +2,14 @@ import { copyFile, mkdir, readdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { starters } from '../adapters/explorers/discover.ts'
+import { componentStories, storybookMain, storybookPackages, versions } from '../adapters/explorers/storybook.ts'
 
 type Starter = typeof starters[number]
 type Settings = { explorer?:'app'|'storybook'|'histoire'; title?:string; library?:'ui-sdk'|'native' }
 const root = fileURLToPath(new URL('.',import.meta.url))
 const frameworks = {
-  react: {dependencies:{react:'19.3.1','react-dom':'19.3.1'},plugin:'6.3.1',ext:'jsx',renderer:'react-vite',hist:'HstReact'},
-  vue: {dependencies:{vue:'3.5.47'},plugin:'6.1.1',ext:'vue',renderer:'vue3-vite',hist:'HstVue'},
+  react: {dependencies:{react:'19.3.1','react-dom':'19.3.1'},plugin:'6.3.1',ext:'jsx',hist:'HstReact'},
+  vue: {dependencies:{vue:'3.5.47'},plugin:versions.vue,ext:'vue',hist:'HstVue'},
 }
 const examples = {
   Picker: { Default:{}, LongOption:{initial:'Shared with the entire studio'}, Disabled:{disabled:true} },
@@ -79,8 +80,8 @@ export async function create(destination: string, name: Starter, settings: Setti
 
   const vue = name.startsWith('vue')
   const framework = vue ? 'vue' : 'react'
-  const {dependencies,plugin,ext,renderer,hist} = frameworks[framework]
-  const devDependencies:Record<string,string> = { vite:'8.4.3', ['@vitejs/plugin-'+framework]:plugin }
+  const {dependencies,plugin,ext,hist} = frameworks[framework]
+  const devDependencies:Record<string,string> = { vite:versions.vite, ['@vitejs/plugin-'+framework]:plugin }
   const packages:Record<string,string> = {...dependencies}
   if (sdk) {
     packages['@ui-sdk/core'] = '0.1.0-beta.25'
@@ -106,16 +107,12 @@ ${route}
 createRoot(document.querySelector('#app')).render(<App step={step} />)`)
 
   if (explorer === 'storybook') {
-    Object.assign(devDependencies,{typescript:'5.9.3',storybook:'11.0.5',['@storybook/'+renderer]:'11.0.5'})
+    Object.assign(devDependencies,storybookPackages(framework))
     scripts.storybook = 'storybook dev -p 6006'
     await mkdir(join(output,'.storybook'))
-    await write('.storybook/main.js',`export default { stories: ['../src/**/*.stories.js'], framework: '@storybook/${renderer}' }`)
+    await write('.storybook/main.js',storybookMain(framework,'../src/**/*.stories.js'))
     for (const [component,states] of Object.entries(examples)) {
-      const stories = Object.entries(states).map(([variant,args]) =>
-        'export const '+variant+' = { args: '+JSON.stringify(args)+' }').join('\n')
-      await write('src/'+component+'.stories.js',`import ${component} from './${component}.${ext}'
-export default { title: '${component}', component: ${component} }
-${stories}`)
+      await write('src/'+component+'.stories.js',componentStories(component,`./${component}.${ext}`,component,states))
     }
   } else if (explorer === 'histoire') {
     Object.assign(devDependencies,{histoire:'1.0.0-beta.6',['@histoire/plugin-'+framework]:'1.0.0-beta.6'})

@@ -1,6 +1,7 @@
 //! Persistent Playwright Chromium render daemon managed by the local service.
 //! Keeps one Chromium process warm across captures while isolating every
 //! capture in its own fresh BrowserContext.
+use crate::limits;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
@@ -286,7 +287,7 @@ impl RenderPool {
             "folder": folder.to_str().context("Capture path must use UTF-8")?,
             "jobs": jobs,
         });
-        let result = self.call(payload, Duration::from_secs(120), cancel_key);
+        let result = self.call(payload, limits::capture(), cancel_key);
         record_capture_log(started, task_id, revision_id, result.is_ok());
         let val = result?;
         let rows = val
@@ -312,7 +313,7 @@ impl RenderPool {
             "settings": settings,
             "inspect": false,
         });
-        let result = self.call(payload, Duration::from_secs(120), None);
+        let result = self.call(payload, limits::capture(), None);
         record_capture_log(started, task_id, revision_id, result.is_ok());
         let val = result?;
         Ok(val["url"].as_str().unwrap_or(url).to_owned())

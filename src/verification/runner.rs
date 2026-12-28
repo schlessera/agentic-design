@@ -1,6 +1,7 @@
 use super::{Evidence, Requirement, check, evidence};
 use crate::status::CheckStatus;
 use crate::{
+    limits,
     logs::process::{JobOutput, ProcessLog},
     model::id,
     policy,
@@ -138,7 +139,7 @@ fn run(
             return Ok(());
         }
         output.trim();
-        let timeout = start.elapsed() > Duration::from_secs(600);
+        let timeout = start.elapsed() > limits::build();
         if timeout || lease.cancelled() {
             unsafe {
                 libc::killpg(child.id() as i32, libc::SIGKILL);

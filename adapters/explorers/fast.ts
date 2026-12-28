@@ -10,7 +10,8 @@ import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { recordBuildTiming, runBuildCommandAsync } from './commands.ts'
 import type { Options } from './catalog.ts'
-import type { Package } from './discover.ts'
+import { firstStory, storybookMain, storybookPackages, versions } from './storybook.ts'
+import type { Framework, Package } from './discover.ts'
 
 export type FileChanges = {
   all?: boolean
@@ -623,7 +624,7 @@ async function withFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<
       break
     } catch (err: any) {
       if (err?.code !== 'EEXIST') throw err
-      // Reclaim stale lock older than 10 minutes.
+      // A build ends before this (scripts/limits.json), so the owner is gone.
       try {
         const info = await stat(lockPath)
         if (Date.now() - info.mtimeMs > 600_000) {
@@ -645,19 +646,16 @@ async function withFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<
 export async function prepareTemporaryHarness(
   cacheDir: string | undefined,
   parentFallback: string,
-  renderer: string,
-  vue: boolean,
+  framework: Framework,
   frameworkDeps: Record<string, string>,
   installFn: (dir: string) => void,
 ): Promise<{ dir: string; cleanup: boolean }> {
   const dependencies: Record<string, string> = {
-    storybook: '11.0.5',
-    [renderer]: '11.0.5',
-    typescript: '5.9.3',
-    vite: '8.4.3',
+    ...storybookPackages(framework),
+    vite: versions.vite,
     ...frameworkDeps,
   }
-  if (vue) dependencies['@vitejs/plugin-vue'] = '6.1.1'
+  if (framework === 'vue') dependencies['@vitejs/plugin-vue'] = versions.vue
 
   if (!cacheDir) {
     const dir = await mkdtemp(join(parentFallback, '.design-storybook-'))
@@ -694,12 +692,10 @@ export async function buildTemporaryStorybookFast(
   output: string,
   component: string,
   componentName: string,
-  renderer: string,
   installFn: (dir: string) => void,
   opts: { cacheDir?: string; state?: WarmState; changes?: FileChanges; args?: Options['args'] } = {},
 ): Promise<void> {
-  const vue = pkg.framework === 'vue'
-  const framework = vue ? ['vue'] : ['react', 'react-dom']
+  const framework = pkg.framework === 'vue' ? ['vue'] : ['react', 'react-dom']
   const frameworkDeps: Record<string, string> = {}
   for (const name of framework) {
     const file = [base, root].map(cwd => join(cwd, 'node_modules', name, 'package.json')).find(path => existsSync(path))
@@ -707,7 +703,7 @@ export async function buildTemporaryStorybookFast(
     frameworkDeps[name] = JSON.parse(await readFile(file, 'utf8')).version
   }
 
-  const harness = await prepareTemporaryHarness(opts.cacheDir, dirname(root), renderer, vue, frameworkDeps, installFn)
+  const harness = await prepareTemporaryHarness(opts.cacheDir, dirname(root), pkg.framework, frameworkDeps, installFn)
   const reuseConfig = Boolean(opts.state && !harness.cleanup)
   const compKey = `${base}\0${component}\0${componentName}`
   let configDir = opts.state?.tempConfigDir
@@ -717,33 +713,8 @@ export async function buildTemporaryStorybookFast(
       if (configDir && existsSync(configDir)) await rm(configDir, { recursive: true, force: true })
       configDir = join(harness.dir, '.sb-' + randomBytes(6).toString('hex'))
       await mkdir(configDir, { recursive: true })
-      const storyFile = join(configDir, 'Example.stories.js')
-      await writeFile(join(configDir, 'main.mjs'), `
-        import { loadConfigFromFile, mergeConfig } from 'vite'
-        ${vue ? "import vue from '@vitejs/plugin-vue'" : ''}
-        export default {
-          framework: '${renderer}',
-          stories: ['./Example.stories.js'],
-          async viteFinal(config) {
-            const loaded = await loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, ${JSON.stringify(base)})
-            const { resolve, css, define, plugins } = loaded?.config ?? {}
-            const configPlugins = [...(plugins || [])]
-            ${vue ? "if (!configPlugins.flat(Infinity).some(p => p?.name === 'vite:vue')) configPlugins.push(vue())" : ''}
-            return mergeConfig(config, {
-              resolve: { ...resolve, dedupe: ${JSON.stringify(framework)} },
-              css,
-              define,
-              plugins: configPlugins,
-            })
-          },
-        }
-      `)
-      const source = JSON.stringify(join(base, component))
-      await writeFile(storyFile, `
-        import ${componentName} from ${source}
-        export default { title: 'Preview/Component', component: Subject }
-        export const Default = {}
-      `)
+      await writeFile(join(configDir, 'main.mjs'), storybookMain(pkg.framework, './Example.stories.js', { base, packages: framework }))
+      await writeFile(join(configDir, 'Example.stories.js'), firstStory(componentName, join(base, component)))
       if (reuseConfig && opts.state) {
         opts.state.tempHarnessDir = harness.dir
         opts.state.tempConfigDir = configDir

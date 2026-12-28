@@ -11,6 +11,7 @@ import { registerLock } from '../adapters/hosts/lock.ts'
 import { agentTools, localTools } from './network-agent.ts'
 import { failure, record } from './network-logs.ts'
 import metadata from '../package.json' with {type:'json'}
+import limits from './limits.json' with {type:'json'}
 
 const installed = fileURLToPath(new URL('../../design', import.meta.url))
 const binary = process.env.DESIGN_BIN || ('platform' in metadata ? installed : 'design')
@@ -129,7 +130,7 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
   const output = await new Promise<string>((resolve, reject) => {
     const child = execFile(binary, args, {
       env:{...process.env, DESIGN_REQUEST_ID:request?.requestId},
-      signal, timeout:720_000, maxBuffer:(profile ? 64 : 16) * 1024 * 1024,
+      signal, timeout:limits.tool * 1000, maxBuffer:(profile ? 64 : 16) * 1024 * 1024,
     }, (error, stdout, stderr) => {
       if (signal.aborted) finish('cancelled', undefined, request)
       if (error) reject(new Error(stderr.trim() || error.message))

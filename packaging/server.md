@@ -69,7 +69,7 @@ Put an approved private HTTPS reverse proxy (such as Tailscale Serve, Caddy, or 
 - Preserve the original `Host`, `Origin`, and `Authorization` headers.
 - Forward the entire origin, including `POST` requests, and disable response caching.
 - Allow at least **12 MiB** request bodies for ordinary Studio usage, **64 MiB** on `/network/worker/result` for task sharing, and **161 MiB** on `/network/build` for server preview builds.
-- Allow at least **700 seconds** for a server build response (and keep ordinary preview timeouts generous).
+- Allow at least **800 seconds** without a response. A preview build answers only when it is done.
 - The CLI never modifies your DNS, TLS, firewall, or Tailscale configuration.
 
 ### Option A: Paired laptop client (one HTTPS hostname)

@@ -1,6 +1,7 @@
 //! Describe commands at the launch site. Never stringify Command: it can
 //! contain the checkout, host credentials, browser grants and private inputs.
 use super::{millis, record};
+use crate::limits;
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -90,6 +91,9 @@ pub fn adapter_commands(result: &mut Value, execution: &str, job: Option<(&str, 
         return;
     };
     let now = super::now();
+    // Ignore times that cannot belong to this build.
+    let longest = limits::build().as_micros() as u64;
+    let recent = limits::request().as_micros() as u64;
     for row in rows.iter().take(16) {
         let Some(
             command @ ("npm" | "pnpm" | "yarn" | "bun" | "vite" | "vitest" | "storybook"
@@ -101,12 +105,12 @@ pub fn adapter_commands(result: &mut Value, execution: &str, job: Option<(&str, 
         let Some(action @ ("install" | "ci" | "build" | "run")) = row["action"].as_str() else {
             continue;
         };
-        let Some(us) = row["durationUs"].as_u64().filter(|n| *n <= 600_000_000) else {
+        let Some(us) = row["durationUs"].as_u64().filter(|n| *n <= longest) else {
             continue;
         };
         let Some(time) = row["timeUs"]
             .as_u64()
-            .filter(|t| *t <= now && now - *t <= 700_000_000)
+            .filter(|t| *t <= now && now - *t <= recent)
         else {
             continue;
         };

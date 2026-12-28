@@ -6,6 +6,7 @@ import { loadProfile, Shares, type Profile } from './network-auth.ts'
 import { failure, record } from './network-logs.ts'
 import { Origin, workOperation, type Work } from './network-origin.ts'
 import { Core, HttpError, limit, requestId as correlation, rpc } from './network-transport.ts'
+import limits from './limits.json' with {type:'json'}
 
 type Job = {requestId:string, id:string, work:Work}
 
@@ -78,7 +79,7 @@ export class Connector {
     const trace = {source:'worker',deviceId:this.profile.device.id, taskId:id,op:workOperation(work),handlerMs:handled-started,
       requestId:work?.kind !== 'asset' ? correlation(work?.traceId) : undefined}
     try {
-      await rpc(this.profile,'/network/worker/result',body,90_000)
+      await rpc(this.profile,'/network/worker/result',body,limits.asset * 1000)
       const durationMs = performance.now() - started
       if ('error' in body || durationMs >= 1000 || trace.requestId && work.kind !== 'asset' && work.op !== 'task.get')
         record('worker.response',{...trace,durationMs,outcome:'error' in body ? 'error' : 'ok'})
@@ -111,7 +112,7 @@ export class Connector {
     try {
       while (!signal.aborted) {
         const switching = statSync(join(this.home,'network/switching'),{throwIfNoEntry:false})
-        if (this.paused || switching && Date.now() - switching.mtimeMs < 60_000) {
+        if (this.paused || switching && Date.now() - switching.mtimeMs < limits.switching * 1000) {
           await sleep(100)
           continue
         }

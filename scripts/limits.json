@@ -1,0 +1,12 @@
+{
+  "build": 600,
+  "capture": 120,
+  "upload": 3600,
+  "serverBuild": 660,
+  "request": 740,
+  "relay": 750,
+  "remoteRequest": 760,
+  "tool": 770,
+  "asset": 90,
+  "switching": 60
+}
