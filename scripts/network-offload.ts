@@ -37,6 +37,6 @@ async function build() {
 }
 
 build().catch(error=>{
-  console.error(error.message === 'fetch failed' ? 'Cannot reach the preview server. Check its address and TLS connection.' : error.message)
+  console.error(error.message)
   process.exitCode = 1
 })

@@ -213,7 +213,9 @@ impl Jobs {
                 break (status, None);
             }
             output.trim();
-            if start.elapsed() > Duration::from_secs(if remote { 690 } else { 600 }) {
+            // A server build ends itself when it stalls. Its slow but moving
+            // upload may take up to an hour before the ten minute build.
+            if start.elapsed() > Duration::from_secs(if remote { 3600 + 690 } else { 600 }) {
                 stop(child.id());
                 break (child.wait()?, Some("timeout"));
             }

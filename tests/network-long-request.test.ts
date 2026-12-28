@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import { createServer, request, type Server } from 'node:http'
 import { createServer as createTLS, type Server as TLSServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
-import { json, post, readBody, run } from '../scripts/network-transport.ts'
+import { setTimeout as delay } from 'node:timers/promises'
+import { json, post, readBody, rpc, run, uploadServer } from '../scripts/network-transport.ts'
 
 const path = '/network/build'
 const deadline = 660_000
@@ -24,8 +25,8 @@ async function listen(t:TestContext,server:Server | TLSServer,scheme = 'http') {
   return {origin:scheme + '://127.0.0.1:' + address.port,token:'paired-worker'}
 }
 
-test('the build POST bypasses the fetch header deadline and retains the paired origin and bounded body', async t => {
-  const calls = t.mock.method(globalThis,'fetch',async () => Response.json({probe:true}))
+test('every POST bypasses the fetch header deadline and retains the paired origin and bounded body', async t => {
+  const calls = t.mock.method(globalThis,'fetch',async () => assert.fail('fetch has its own five-minute deadline'))
   const local = await listen(t,createServer(async (req,res) => {
     const body = [...await readBody(req,100)]
     res.setHeader('content-type','application/json')
@@ -41,9 +42,64 @@ test('the build POST bypasses the fetch header deadline and retains the paired o
   })
   const limited = await post(local,path,input,deadline)
   await assert.rejects(json(limited.body!,8),{status:413})
+  assert.deepEqual(await rpc(local,'/api/task.refresh',{taskId:'é'}), {
+    path:'/api/task.refresh', host:new URL(local.origin).host, type:'application/json', auth:'Bearer ' + local.token,
+    body:[...Buffer.from('{"taskId":"é"}')],
+  })
   assert.equal(calls.mock.callCount(),0)
-  assert.deepEqual(await (await post(local,path + '/check',{})).json(),{probe:true})
-  assert.equal(calls.mock.callCount(),1)
+})
+
+test('a slow transfer may outlast the timeout while it moves, in both directions', {timeout:10_000}, async t => {
+  const body = Buffer.alloc(24 * 1024 * 1024,1)
+  const local = await listen(t,uploadServer(async (req,res) => {
+    let size = 0
+    for await (const chunk of req) {
+      size += chunk.length
+      // Pause for 100 ms after every 3 MB.
+      if (size % (3 * 1024 * 1024) < chunk.length) await delay(100)
+    }
+    for (let i=0;i<8;i++) {
+      res.write(' ')
+      await delay(100)
+    }
+    res.end(JSON.stringify({size}))
+  },400))
+  const start = performance.now()
+  const response = await post(local,path,body,400)
+  assert.deepEqual(await json(response.body!),{size:body.length})
+  assert.ok(performance.now() - start > 1200)
+})
+
+test('the server ends an upload that stalls, but not a request that waits for its result', {timeout:10_000}, async t => {
+  const server = uploadServer(async (req,res) => {
+    try { await readBody(req,100) } catch { return }
+    setTimeout(() => res.end('{}'),500)
+  },200)
+  const local = await listen(t,server)
+  assert.deepEqual(await rpc(local,path,{}),{})
+  const stalled = request(local.origin,{method:'POST',headers:{'content-length':50}})
+  stalled.write('half')
+  const start = performance.now()
+  await assert.rejects(once(stalled,'response'),{code:'ECONNRESET'})
+  assert.ok(performance.now() - start < 2000)
+})
+
+test('a refused upload stops sending', {timeout:10_000}, async t => {
+  let received = 0
+  const local = await listen(t,createServer((req,res) => {
+    req.socket.on('data',chunk => { received += chunk.length })
+    res.writeHead(429).end(JSON.stringify({error:'Build slots busy'}))
+  }))
+  await assert.rejects(post(local,path,Buffer.alloc(64 * 1024 * 1024),deadline),{status:429,message:'Build slots busy'})
+  await delay(50)
+  assert.ok(received < 32 * 1024 * 1024)
+})
+
+test('an unreachable server is reported with its cause', async t => {
+  const server = createServer()
+  const local = await listen(t,server)
+  server.close()
+  await assert.rejects(rpc(local,'/network/worker/poll',{}),/Cannot reach the server.*\(ECONNREFUSED\)/)
 })
 
 test('the configured deadline and explicit cancellation each disconnect pending build requests', {timeout:5000}, async t => {
