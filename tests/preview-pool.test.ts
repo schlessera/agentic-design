@@ -244,3 +244,48 @@ test('Warm pool recovers cleanly after mid-build cancellation and parallelizes m
   const builtAfterCancel = await callSlow('preview.build', { taskId: recovered.id, revisionId: recovered.revisions[0].id })
   assert.equal(builtAfterCancel.status, 'ready')
 })
+
+test('A failed dependency change never leaks its packages into the next alternative', async t => {
+  const p = setup(t)
+  // A small npm installs whichever Vite version the manifest names. That Vite
+  // stamps its own version into the page and fails on request.
+  const bin = join(p.root, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'npm'), `#!/usr/bin/env node
+    const fs = require('fs')
+    const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).dependencies.vite
+    fs.rmSync('node_modules', { recursive: true, force: true })
+    fs.mkdirSync('node_modules/.bin', { recursive: true })
+    fs.writeFileSync('node_modules/.bin/vite', \`#!/usr/bin/env node
+      const fs = require('fs')
+      const page = fs.readFileSync('index.html', 'utf8')
+      if (page.includes('BROKEN')) process.exit(1)
+      const out = process.argv[process.argv.indexOf('--outDir') + 1]
+      fs.mkdirSync(out, { recursive: true })
+      fs.writeFileSync(out + '/index.html', page + 'built with \${version}')
+    \`, { mode: 0o755 })
+  `)
+  chmodSync(join(bin, 'npm'), 0o755)
+  p.env.PATH = bin + ':' + p.env.PATH
+  mkdirSync(p.checkout)
+  const manifest = (vite: string) => JSON.stringify({ name: 'demo', private: true, dependencies: { vite } })
+  writeFileSync(join(p.checkout, 'package.json'), manifest('1.0.0'))
+  writeFileSync(join(p.checkout, 'index.html'), '<main>Heading</main>')
+  p.initGit()
+
+  const task = await p.call('task.bind', {
+    checkout: p.checkout, trusted: true, baseline: false, story: 'auto', brief: 'Try headings', options: { explorer: 'app' },
+  })
+  const page = (attempt: string) => readFileSync(join(p.home, 'jobs', attempt, 'site/index.html'), 'utf8')
+  const current = await p.call('preview.build', { taskId: task.id, revisionId: task.revisions[0].id })
+  assert.match(page(current.attempt), /built with 1\.0\.0/)
+  const { slots: [first, second] } = await p.call('round.reserve', { taskId: task.id, eventId: task.events[0].id, count: 2 })
+
+  writeFileSync(join(first.dir, 'package.json'), manifest('2.0.0'))
+  writeFileSync(join(first.dir, 'index.html'), '<main>BROKEN</main>')
+  await assert.rejects(p.call('preview.build', { taskId: task.id, revisionId: first.id }))
+
+  writeFileSync(join(second.dir, 'index.html'), '<main>Second</main>')
+  const built = await p.call('preview.build', { taskId: task.id, revisionId: second.id })
+  assert.match(page(built.attempt), /Second.*built with 1\.0\.0/)
+})

@@ -11,8 +11,8 @@ import {
   type WarmState,
 } from './fast.ts'
 import { existsSync } from 'node:fs'
-import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
+import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { discover, selectPackage, type Package } from './discover.ts'
 import { histoireCatalog, picker, selectExample, storybookCatalog, type Built, type Example, type Options } from './catalog.ts'
@@ -83,19 +83,15 @@ async function temporaryStorybook(root: string, base: string, pkg: Package, outp
   return catalog.map(entry => ({ ...entry, source: join(pkg.path, component), title: basename(component) + ' / Default' }))
 }
 
+// Edits outside the package keep a ../ path, so a sibling package still counts.
 function scopeChanges(changes: FileChanges | undefined, pkgPath: string): FileChanges | undefined {
-  if (!changes) return undefined
-  if (!pkgPath || pkgPath === '.') return changes
-  const prefix = pkgPath.replace(/\/$/, '') + '/'
-  return {
-    all: changes.all,
-    changed: changes.changed.map(f => f.startsWith(prefix) ? f.slice(prefix.length) : f),
-    deleted: changes.deleted.map(f => f.startsWith(prefix) ? f.slice(prefix.length) : f),
-  }
+  if (!changes || !pkgPath || pkgPath === '.') return changes
+  const scoped = (files: string[]) => files.map(file => posix.relative(pkgPath, file))
+  return { all: changes.all, changed: scoped(changes.changed), deleted: scoped(changes.deleted) }
 }
 
-// Keep native stories (including their decorators and relative imports) at
-// their original paths. A temporary config must never become part of a patch.
+// Keep native stories, their decorators and relative imports at their original
+// paths. Only the list of stories to build changes.
 async function buildKitStories(root: string, base: string, output: string, pkg: Package, ids: string[], runtime: BuildRuntime) {
   const wanted = new Set(ids.map(id => id.split('--')[0]))
   const found = new Set<string>()
@@ -110,39 +106,12 @@ async function buildKitStories(root: string, base: string, output: string, pkg: 
       files.push('../' + file)
     }
   }
-  const pkgChanges = scopeChanges(runtime.changes, pkg.path)
-  // Generated or explicitly overridden IDs need the complete native index.
-  if (found.size !== wanted.size) {
-    return await buildStorybookFast(root, base, output, { state: runtime.state, changes: pkgChanges })
-  }
-  const config = await mkdtemp(join(base, '.design-stories-'))
-  try {
-    await writeFile(join(config, 'main.ts'), `
-      import original from '../.storybook/main.ts'
-      export default {
-        ...original,
-        stories: ${JSON.stringify(files)},
-        core: { ...(original.core || {}), disableTelemetry: true, disableProjectJson: true },
-        typescript: { ...(original.typescript || {}), reactDocgen: false },
-        async viteFinal(cfg, opts) {
-          const out = typeof original.viteFinal === 'function' ? await original.viteFinal(cfg, opts) : cfg
-          out.logLevel = 'silent'
-          out.build = { ...(out.build || {}), minify: false, cssMinify: false, sourcemap: false, reportCompressedSize: false }
-          return out
-        },
-        async storyIndexGenerator(p) {
-          const g = await p
-          const c = globalThis.__designSbChanges
-          if (g && c) g.invalidateAll?.()
-          return g
-        },
-      }
-    `)
-    await writeFile(join(config, 'preview.ts'), "export { default } from '../.storybook/preview.ts'\n")
-    const head = join(base, '.storybook/preview-head.html')
-    if (existsSync(head)) await copyFile(head, join(config, 'preview-head.html'))
-    await buildStorybookFast(root, base, output, { configDir: config, wrapperAlreadyFast: true, state: runtime.state, changes: pkgChanges })
-  } finally { await rm(config, { recursive: true, force: true }) }
+  await buildStorybookFast(root, base, output, {
+    // Generated or explicitly overridden IDs need the complete native index.
+    stories: found.size === wanted.size ? files : undefined,
+    state: runtime.state,
+    changes: scopeChanges(runtime.changes, pkg.path),
+  })
 }
 
 async function nativeHistoire(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
@@ -162,7 +131,7 @@ async function application(
   const prefix = nested ? '/__app/' : '/'
   const files = await readdir(base)
   if (files.includes('package.json') && [root, base].some(cwd => existsSync(join(cwd, 'node_modules/.bin/vite')))) {
-    await buildViteAppFast(root, base, destination, prefix, { state: runtime.state, isolateThread })
+    await buildViteAppFast(root, base, destination, prefix, { state: runtime.state, isolateThread, changes: runtime.changes })
   } else {
     // A plain HTML project needs no package manager. Exclude project metadata
     // and dependencies instead of recursively publishing the checkout.

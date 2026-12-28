@@ -231,26 +231,53 @@ impl Scope {
     }
 }
 
+/// Whether the most recent guidance about it limits this task to its stories.
 pub(crate) fn story_only(task: &Task) -> bool {
     task.events
         .iter()
+        .rev()
         .filter(|e| matches!(e.kind.as_str(), "brief" | "feedback" | "refine"))
-        .any(|event| {
-            let text = event.text.to_lowercase().replace(['-', '_'], " ");
-            [
-                "storybook only",
-                "only in storybook",
-                "only storybook",
-                "story only",
-                "stories only",
-                "only change stories",
-                "histoire only",
-                "only in histoire",
-                "only histoire",
-            ]
-            .iter()
-            .any(|s| text.contains(s))
-        })
+        .find_map(|event| limits_to_stories(&event.text))
+        .unwrap_or(false)
+}
+
+/// Compare whole words, so "chat history only" never reads as "story only".
+fn limits_to_stories(text: &str) -> Option<bool> {
+    const LIMITS: [&str; 9] = [
+        "storybook only",
+        "only in storybook",
+        "only storybook",
+        "story only",
+        "stories only",
+        "only change stories",
+        "histoire only",
+        "only in histoire",
+        "only histoire",
+    ];
+    const LIFTS: [&str; 3] = ["not only stories", "not just stories", "not just storybook"];
+    let phrases = |list: &[&'static str]| -> Vec<Vec<&str>> {
+        list.iter().map(|p| p.split(' ').collect()).collect()
+    };
+    let (limits, lifts) = (phrases(&LIMITS), phrases(&LIFTS));
+    let text = text.to_lowercase();
+    let mut lifted = false;
+    for clause in text.split(|c: char| ",.;:!?()\n".contains(c)) {
+        let words: Vec<_> = clause
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        for at in 0..words.len() {
+            let starts = |list: &[Vec<&str>]| list.iter().any(|p| words[at..].starts_with(p));
+            if !starts(&limits) {
+                lifted |= starts(&lifts);
+            } else if at > 0 && matches!(words[at - 1], "not" | "longer") {
+                lifted = true;
+            } else {
+                return Some(true);
+            }
+        }
+    }
+    lifted.then_some(false)
 }
 
 fn inferred(task: &Task, story: bool) -> Result<Scope> {
@@ -328,7 +355,7 @@ fn resolve_limits(root: &Path, task: &Task, input: &Value, explore: bool) -> Res
     };
     ensure!(
         !story || scope.kind == Kind::Story,
-        "The brief limits changes to stories only"
+        "This request limits changes to stories only. The reviewer can widen it, for example with \"not just stories\"."
     );
     for limit in [approved, project].iter().flatten() {
         scope.restrict(limit)?;
@@ -579,6 +606,33 @@ mod tests {
     }
 
     #[test]
+    fn story_limits_need_whole_words_and_can_be_lifted() {
+        for text in [
+            "Show the picker on a phone in Storybook only.",
+            "Storybook-only: add an unavailable example",
+            "Only change stories",
+            "Not a redesign. Stories only.",
+        ] {
+            assert_eq!(limits_to_stories(text), Some(true), "{text}");
+        }
+        for text in [
+            "Show chat history only on desktop",
+            "Keep the history-only view",
+            "Tell the story, only shorter",
+            "Make the button larger",
+        ] {
+            assert_eq!(limits_to_stories(text), None, "{text}");
+        }
+        for text in [
+            "Not Storybook only. Change the component too.",
+            "This is no longer story-only",
+            "Change the component, not just stories",
+        ] {
+            assert_eq!(limits_to_stories(text), Some(false), "{text}");
+        }
+    }
+
+    #[test]
     fn story_only_scope_is_enforced_in_drafts_and_at_delivery() -> Result<()> {
         let work = tempfile::tempdir()?;
         let before = work.path().join("before");
@@ -610,14 +664,16 @@ mod tests {
             json!({"id":"other","path":"/other","source":"Other.stories.ts"}),
         );
         assert_eq!(exploration(&before, &task)?.unwrap(), approved);
-        assert!(
-            resolve(
-                &before,
-                &task,
-                &json!({"kind":"feature","paths":["Picker.tsx"]})
-            )
-            .is_err()
-        );
+        let feature = json!({"kind":"feature","paths":["Picker.tsx"]});
+        assert!(resolve(&before, &task, &feature).is_err());
+        let mut lifted = task.clone();
+        lifted.events.push(Event {
+            kind: "feedback".into(),
+            text: "Change the component too, not just stories".into(),
+            ..Default::default()
+        });
+        assert!(resolve(&before, &lifted, &feature).is_ok());
+        assert_eq!(exploration(&before, &lifted)?, None);
         task.options = json!({"writeScope":{"kind":"story","paths":[file],"story":"Phone"}});
         let grant = resolve(&before, &task, &json!({"kind":"story","paths":[file]}))?;
         assert_eq!(grant["story"], "Phone");

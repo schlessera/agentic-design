@@ -2,9 +2,10 @@
 // (including containers) and persistent native build workers.
 import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { createRequire } from 'node:module'
+import { dirname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { recordBuildTiming, runBuildCommandAsync } from './commands.ts'
@@ -19,10 +20,9 @@ export type FileChanges = {
 
 export type WarmHistoire = {
   base: string
-  configDir: string
   ctx: any
-  server: any
-  collector: any
+  server?: any
+  collector?: any
   watcher: EventEmitter
   mods: any
 }
@@ -31,9 +31,7 @@ export type WarmState = {
   appWorker?: AppBuildWorker
   sbCore?: any
   sbPkg?: any
-  sbWrapperDir?: string
-  sbOrigConfigDir?: string
-  sbOrigMtime?: number
+  sbConfigDir?: string
   viteMod?: any
   viteEntry?: string
   histoire?: WarmHistoire
@@ -42,6 +40,11 @@ export type WarmState = {
   tempSbPkg?: any
   tempConfigDir?: string
   tempComponentKey?: string
+}
+
+// Changes are relative to `dir`, which can be a package inside the workspace.
+export function editedFiles(dir: string, changes?: FileChanges) {
+  return changes ? [...changes.changed, ...changes.deleted].map(file => join(dir, file)) : []
 }
 
 export function cleanEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
@@ -104,6 +107,22 @@ export function executable(root: string, base: string, name: string) {
   return found
 }
 
+// Vue compiles `defineProps<Props>()` from the imported type, then keeps both
+// the parsed component and that type for the life of the process. A one-shot
+// build never notices. A reused process must drop them for every edited file.
+export function forgetVueTypes(dirs: string[], files: string[]) {
+  if (!files.length) return
+  for (const dir of new Set(dirs)) {
+    let compiler: { parseCache?: Map<string, unknown>; invalidateTypeCache?: (file: string) => void } | undefined
+    try {
+      const load = createRequire(join(dir, 'package.json'))
+      compiler = load.cache[load.resolve('vue/compiler-sfc')]?.exports
+    } catch {} // Not a Vue project.
+    compiler?.parseCache?.clear()
+    for (const file of files) compiler?.invalidateTypeCache?.(file)
+  }
+}
+
 // Isolated V8 worker thread for concurrent Vite app builds.
 export class AppBuildWorker {
   private worker: Worker
@@ -137,12 +156,12 @@ export class AppBuildWorker {
 
   isAlive() { return !this.closed }
 
-  build(viteEntry: string, root: string, outDir: string, base: string): Promise<void> {
+  build(viteEntry: string, root: string, outDir: string, base: string, edited: string[]): Promise<void> {
     if (this.closed) return Promise.reject(new Error('App build worker is closed'))
     const id = this.nextId++
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      this.worker.postMessage({ id, viteEntry, root, outDir, base })
+      this.worker.postMessage({ id, viteEntry, root, outDir, base, edited })
     })
   }
 
@@ -158,8 +177,9 @@ export async function buildViteAppFast(
   base: string,
   destination: string,
   prefix: string,
-  options: { state?: WarmState; isolateThread?: boolean } = {},
+  options: { state?: WarmState; isolateThread?: boolean; changes?: FileChanges } = {},
 ): Promise<void> {
+  const edited = editedFiles(root, options.changes)
   const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
   if (!viteEntry) {
     // Custom or stub vite binary (e.g. non-standard layout or test fixture).
@@ -183,7 +203,7 @@ export async function buildViteAppFast(
         else ephemeral = true
       }
       try {
-        await worker.build(viteEntry, base, destination, prefix)
+        await worker.build(viteEntry, base, destination, prefix, edited)
       } finally {
         if (ephemeral) await worker.close()
       }
@@ -197,6 +217,7 @@ export async function buildViteAppFast(
             options.state.viteEntry = viteEntry
           }
         }
+        forgetVueTypes([base], edited)
         const prevCwd = process.cwd()
         if (prevCwd !== base) process.chdir(base)
         try {
@@ -226,89 +247,59 @@ export async function buildViteAppFast(
   }
 }
 
-function findStorybookCore(dirs: string[]): { entry: string; pkgPath: string } | undefined {
+function findStorybookCore(dirs: string[]): { entry: string; pkgPath: string; override: string } | undefined {
   for (const dir of dirs) {
-    const sb11 = join(dir, 'node_modules/storybook/dist/core-server/index.js')
-    const sb11Pkg = join(dir, 'node_modules/storybook/package.json')
-    if (existsSync(sb11) && existsSync(sb11Pkg)) return { entry: sb11, pkgPath: sb11Pkg }
+    const pkg = join(dir, 'node_modules/storybook')
+    const found = {
+      entry: join(pkg, 'dist/core-server/index.js'),
+      pkgPath: join(pkg, 'package.json'),
+      override: join(pkg, 'dist/core-server/presets/common-override-preset.js'),
+    }
+    if (Object.values(found).every(file => existsSync(file))) return found
   }
   return undefined
 }
 
-function findConfigFile(dir: string, stem: string, exts: string[]): string | undefined {
-  for (const ext of exts) {
-    const p = join(dir, `${stem}.${ext}`)
-    if (existsSync(p)) return `${stem}.${ext}`
-  }
-  return undefined
-}
-
-async function prepareStorybookWrapper(base: string, origConfigDir: string, state?: WarmState): Promise<{ dir: string; cleanup: boolean }> {
-  const mainFile = findConfigFile(origConfigDir, 'main', ['ts', 'mts', 'mjs', 'js', 'cjs'])
-  if (!mainFile) throw new Error('Storybook main configuration is missing')
-  const previewFile = findConfigFile(origConfigDir, 'preview', ['ts', 'tsx', 'mts', 'mjs', 'js', 'jsx', 'cjs'])
-
-  const reuse = Boolean(state)
-  let wrapperDir = state?.sbWrapperDir
-  if (!wrapperDir || state?.sbOrigConfigDir !== origConfigDir || !existsSync(wrapperDir)) {
-    if (wrapperDir && existsSync(wrapperDir)) await rm(wrapperDir, { recursive: true, force: true })
-    wrapperDir = await mkdtemp(join(base, '.design-sb-fast-'))
-    const relOrig = relative(wrapperDir, origConfigDir).replaceAll('\\', '/')
-    const mainRef = `${relOrig}/${mainFile}`
-    const isTs = mainFile.endsWith('.ts') || mainFile.endsWith('.mts')
-    const wrapperMain = join(wrapperDir, isTs ? 'main.ts' : 'main.mjs')
-    await writeFile(wrapperMain, `
-import origMod from ${JSON.stringify(mainRef)}
-const base = origMod?.default ?? origMod ?? {}
-const fwRaw = base.framework
-const fw = typeof fwRaw === 'string'
-  ? { name: fwRaw, options: {} }
-  : fwRaw ? { ...fwRaw, options: { ...(fwRaw.options || {}) } } : fwRaw
-if (fw && typeof fw === 'object' && typeof fw.name === 'string' && fw.name.includes('vue')) {
-  fw.options = { ...(fw.options || {}), docgen: false }
-}
-export default {
-  ...base,
-  ...(fw ? { framework: fw } : {}),
-  core: { ...(base.core || {}), disableTelemetry: true, disableProjectJson: true },
-  typescript: { ...(base.typescript || {}), reactDocgen: false },
-  async viteFinal(config, options) {
-    const cfg = typeof base.viteFinal === 'function' ? await base.viteFinal(config, options) : config
-    cfg.logLevel = 'silent'
-    cfg.build = { ...(cfg.build || {}), minify: false, cssMinify: false, sourcemap: false, reportCompressedSize: false }
-    return cfg
-  },
-  async storyIndexGenerator(generatorPromise) {
-    const gen = await generatorPromise
-    const changes = globalThis.__designSbChanges
-    if (gen && changes) {
-      if (changes.all) {
-        gen.invalidateAll?.()
-      } else {
-        for (const f of changes.changed) gen.invalidate?.('./' + f, false)
-        for (const f of changes.deleted) gen.invalidate?.('./' + f, true)
+// Applied after the project's own configuration, so its stories, addons and
+// preview annotations keep resolving from the real config directory.
+function previewPreset(run: { changes?: FileChanges; stories?: string[]; webpack: boolean }) {
+  let changes = run.changes
+  return {
+    type: 'virtual',
+    name: 'agentic-design-preview',
+    ...(run.stories ? { stories: () => run.stories } : {}),
+    framework(value: any) {
+      const framework = typeof value === 'string' ? { name: value } : value
+      return framework?.name?.includes('vue')
+        ? { ...framework, options: { ...framework.options, docgen: false } }
+        : value
+    },
+    core: (value: any) => ({ ...value, disableTelemetry: true, disableProjectJson: true }),
+    typescript: (value: any) => ({ ...value, reactDocgen: false }),
+    viteFinal(config: any) {
+      config.logLevel = 'silent'
+      config.build = { ...config.build, minify: false, cssMinify: false, sourcemap: false, reportCompressedSize: false }
+      return config
+    },
+    // This list replaces the webpack builder's own presets. Use its CLI instead.
+    webpack() {
+      run.webpack = true
+      throw new Error('Storybook uses webpack')
+    },
+    async storyIndexGenerator(pending: any) {
+      const generator = await pending
+      // The generator outlives one build. Apply each set of edits to it once.
+      const edits = changes
+      changes = undefined
+      if (edits?.all) generator?.invalidateAll?.()
+      else if (edits) {
+        const path = (file: string) => file.startsWith('../') ? file : './' + file
+        for (const file of edits.changed) generator?.invalidate?.(path(file), false)
+        for (const file of edits.deleted) generator?.invalidate?.(path(file), true)
       }
-    }
-    return gen
-  },
-}
-`)
-    if (previewFile) {
-      const prevRef = `${relOrig}/${previewFile}`
-      const prevTs = /\.[mc]?tsx?$/.test(previewFile)
-      await writeFile(join(wrapperDir, prevTs ? 'preview.ts' : 'preview.mjs'),
-        `export { default } from ${JSON.stringify(prevRef)}\nexport * from ${JSON.stringify(prevRef)}\n`)
-    }
-    for (const html of ['preview-head.html', 'preview-body.html']) {
-      const src = join(origConfigDir, html)
-      if (existsSync(src)) await copyFile(src, join(wrapperDir, html))
-    }
-    if (state) {
-      state.sbWrapperDir = wrapperDir
-      state.sbOrigConfigDir = origConfigDir
-    }
+      return generator
+    },
   }
-  return { dir: wrapperDir, cleanup: !reuse }
 }
 
 export async function buildStorybookFast(
@@ -317,7 +308,7 @@ export async function buildStorybookFast(
   output: string,
   opts: {
     configDir?: string
-    wrapperAlreadyFast?: boolean
+    stories?: string[]
     state?: WarmState
     changes?: FileChanges
     useTempCore?: boolean
@@ -325,27 +316,21 @@ export async function buildStorybookFast(
 ): Promise<void> {
   const coreLoc = findStorybookCore([base, root])
   const prevRoot = process.env.STORYBOOK_PROJECT_ROOT
-  if (!coreLoc) {
-    await runBuildCommandAsync(
-      executable(root, base, 'storybook'),
-      [
-        'build', '--preview-only', '--quiet', '--output-dir', output,
-        ...(opts.configDir ? ['--config-dir', relative(base, opts.configDir)] : []),
-      ],
-      { cwd: base, env: cleanEnv({ STORYBOOK_PROJECT_ROOT: root }) },
-    )
-    return
-  }
+  const cli = () => runBuildCommandAsync(
+    executable(root, base, 'storybook'),
+    [
+      'build', '--preview-only', '--quiet', '--output-dir', output,
+      ...(opts.configDir ? ['--config-dir', relative(base, opts.configDir)] : []),
+    ],
+    { cwd: base, env: cleanEnv({ STORYBOOK_PROJECT_ROOT: root }) },
+  )
+  if (!coreLoc) return void await cli()
 
-  let wrapper: { dir: string; cleanup: boolean } | undefined
+  const preset = { changes: opts.changes, stories: opts.stories, webpack: false }
   const start = performance.now()
   let exitCode: number | null = 0
   try {
-    const origConfigDir = opts.configDir ?? join(base, '.storybook')
-    wrapper = opts.wrapperAlreadyFast
-      ? { dir: origConfigDir, cleanup: false }
-      : await prepareStorybookWrapper(base, origConfigDir, opts.state)
-
+    forgetVueTypes([base], editedFiles(base, opts.changes))
     await withStdoutToStderr(async () => {
       let sbCore = opts.useTempCore ? opts.state?.tempSbCore : opts.state?.sbCore
       let sbPkg = opts.useTempCore ? opts.state?.tempSbPkg : opts.state?.sbPkg
@@ -368,11 +353,11 @@ export async function buildStorybookFast(
       const prevCwd = process.cwd()
       process.env.STORYBOOK_PROJECT_ROOT = root
       process.env.STORYBOOK_DISABLE_TELEMETRY = '1'
-      ;(globalThis as any).__designSbChanges = opts.changes
       if (prevCwd !== base) process.chdir(base)
       try {
         await sbCore.buildStaticStandalone({
-          configDir: wrapper!.dir,
+          configDir: opts.configDir ?? join(base, '.storybook'),
+          overridePresets: [coreLoc.override, previewPreset(preset)],
           outputDir: output,
           previewOnly: true,
           quiet: true,
@@ -382,23 +367,15 @@ export async function buildStorybookFast(
           packageJson: sbPkg,
         })
       } finally {
-        ;(globalThis as any).__designSbChanges = undefined
         if (prevRoot === undefined) delete process.env.STORYBOOK_PROJECT_ROOT
         else process.env.STORYBOOK_PROJECT_ROOT = prevRoot
         if (prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
       }
     })
   } catch (error) {
-    if ((error as { fallbackCli?: boolean })?.fallbackCli) {
+    if (preset.webpack || (error as { fallbackCli?: boolean })?.fallbackCli) {
       exitCode = null
-      await runBuildCommandAsync(
-        executable(root, base, 'storybook'),
-        [
-          'build', '--preview-only', '--quiet', '--output-dir', output,
-          ...(opts.configDir ? ['--config-dir', relative(base, opts.configDir)] : []),
-        ],
-        { cwd: base, env: cleanEnv({ STORYBOOK_PROJECT_ROOT: root }) },
-      )
+      await cli()
       return
     }
     exitCode = 1
@@ -407,7 +384,6 @@ export async function buildStorybookFast(
     if (exitCode !== null) {
       recordBuildTiming('storybook', 'build', 5, ['--preview-only', '--quiet'], start, exitCode)
     }
-    if (wrapper?.cleanup) await rm(wrapper.dir, { recursive: true, force: true }).catch(() => {})
   }
 }
 
@@ -438,7 +414,6 @@ export async function destroyWarmHistoire(h?: WarmHistoire) {
   if (!h) return
   await h.collector?.destroy?.().catch(() => {})
   await h.server?.close?.().catch(() => {})
-  await rm(h.configDir, { recursive: true, force: true }).catch(() => {})
 }
 
 export async function buildHistoireFast(
@@ -519,17 +494,16 @@ export async function buildHistoireFast(
             load('alias.js'),
             import(pathToFileURL(found.viteEntry).href),
           ])
-          const configDir = await mkdtemp(join(base, '.design-hist-fast-'))
-          const configFile = join(configDir, 'histoire.config.mjs')
-          const threads = Math.max(1, Math.min(pkg.stories.length || 2, 4))
-          await writeFile(configFile, `
-            import project from '../${pkg.config}'
-            export default {
-              ...project,
-              collectMaxThreads: project.collectMaxThreads ?? ${threads},
-            }
-          `)
-          const ctx = await createContext({ configFile, mode: 'build' })
+          const ctx = await createContext({ configFile: join(base, pkg.config!), mode: 'build' })
+          ctx.config.collectMaxThreads ??= Math.max(1, Math.min(pkg.stories.length || 2, 4))
+          // Register the session first. A failed first build then releases its
+          // server and collection threads like any later failure.
+          session = {
+            base, ctx, watcher: new EventEmitter(),
+            mods: { findAllStories, scanMarkdownFiles, createBuildViteConfig, generateEntryHtml, getSerializedStoryData, APP_PATH, viteMod },
+          }
+          if (state) state.histoire = session
+          else ephemeral = session
           await findAllStories(ctx)
           await scanMarkdownFiles(ctx)
           const { viteConfig } = await getViteConfigWithPlugins(true, ctx)
@@ -537,19 +511,13 @@ export async function buildHistoireFast(
             optimizeDeps: { include: [], noDiscovery: true },
             server: { middlewareMode: true },
           }))
+          session.server = server
           await server.pluginContainer.buildStart({})
-          const watcher = new EventEmitter()
-          const collector = useCollectStories({ server, mainServer: { watcher }, throws: true }, ctx)
+          const collector = useCollectStories({ server, mainServer: { watcher: session.watcher }, throws: true }, ctx)
+          session.collector = collector
           await Promise.all(ctx.storyFiles.map((f: any) => collector.executeStoryFile(f)))
-
-          session = {
-            base, configDir, ctx, server, collector, watcher,
-            mods: { findAllStories, scanMarkdownFiles, createBuildViteConfig, generateEntryHtml, getSerializedStoryData, APP_PATH, viteMod },
-          }
-          if (state) state.histoire = session
-          else ephemeral = session
         } else {
-          const { ctx, collector, watcher, mods } = session
+          const { ctx, server, collector, watcher, mods } = session
           // Invalidate changed and deleted files in both the Vite collection server and Tinypool workers.
           if (changes?.all || !changes) {
             await mods.findAllStories(ctx)
@@ -564,9 +532,14 @@ export async function buildHistoireFast(
               await mods.findAllStories(ctx)
               await mods.scanMarkdownFiles(ctx)
             }
-            for (const f of [...changes.changed, ...changes.deleted]) {
-              watcher.emit('change', join(base, f))
-            }
+            const edited = editedFiles(base, changes)
+            forgetVueTypes([base], edited)
+            // Vue erases type imports, so nothing links a component to the types
+            // it was compiled from. Collect every component again instead.
+            const components = edited.some(f => /\.(?:[cm]?tsx?|json)$/.test(f))
+              ? [...server.moduleGraph.fileToModulesMap.keys()].filter((f: string) => f.endsWith('.vue'))
+              : []
+            for (const f of new Set([...edited, ...components])) watcher.emit('change', f)
             collector.clearCache()
           }
           await Promise.all(ctx.storyFiles.map((f: any) => collector.executeStoryFile(f)))
@@ -734,30 +707,19 @@ export async function buildTemporaryStorybookFast(
         import { loadConfigFromFile, mergeConfig } from 'vite'
         ${vue ? "import vue from '@vitejs/plugin-vue'" : ''}
         export default {
-          framework: { name: '${renderer}', options: { ${vue ? 'docgen: false' : ''} } },
-          core: { disableTelemetry: true, disableProjectJson: true },
-          typescript: { reactDocgen: false },
+          framework: '${renderer}',
           stories: ['./Example.stories.js'],
           async viteFinal(config) {
             const loaded = await loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, ${JSON.stringify(base)})
             const { resolve, css, define, plugins } = loaded?.config ?? {}
             const configPlugins = [...(plugins || [])]
             ${vue ? "if (!configPlugins.flat(Infinity).some(p => p?.name === 'vite:vue')) configPlugins.push(vue())" : ''}
-            const merged = mergeConfig(config, {
+            return mergeConfig(config, {
               resolve: { ...resolve, dedupe: ${JSON.stringify(framework)} },
               css,
               define,
               plugins: configPlugins,
-              logLevel: 'silent',
-              build: { minify: false, cssMinify: false, sourcemap: false, reportCompressedSize: false },
             })
-            return merged
-          },
-          async storyIndexGenerator(generatorPromise) {
-            const gen = await generatorPromise
-            const changes = globalThis.__designSbChanges
-            if (gen && changes) gen.invalidateAll?.()
-            return gen
           },
         }
       `)
@@ -773,11 +735,13 @@ export async function buildTemporaryStorybookFast(
         opts.state.tempComponentKey = compKey
       }
     }
+    // The project's components compile here with the harness's own Vue.
+    forgetVueTypes([base, harness.dir], editedFiles(root, opts.changes))
     await buildStorybookFast(harness.dir, harness.dir, output, {
       configDir,
-      wrapperAlreadyFast: true,
       state: harness.cleanup ? undefined : opts.state,
-      changes: opts.changes,
+      // The only story is the generated one, so every edit can affect it.
+      changes: opts.changes && { all: true, changed: [], deleted: [] },
       useTempCore: true,
     })
   } finally {
@@ -789,6 +753,6 @@ export async function buildTemporaryStorybookFast(
 export async function cleanupWarmState(state: WarmState) {
   if (state.appWorker) await state.appWorker.close()
   if (state.histoire) await destroyWarmHistoire(state.histoire)
-  if (state.sbWrapperDir) await rm(state.sbWrapperDir, { recursive: true, force: true }).catch(() => {})
+  if (state.sbConfigDir) await rm(state.sbConfigDir, { recursive: true, force: true }).catch(() => {})
   if (state.tempConfigDir) await rm(state.tempConfigDir, { recursive: true, force: true }).catch(() => {})
 }

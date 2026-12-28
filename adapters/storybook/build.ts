@@ -88,26 +88,13 @@ export async function brainKitBuild(
   const config = warm ? join(kit, '.agentic-preview-warm') : await mkdtemp(join(kit, '.agentic-preview-'))
   try {
     await mkdir(join(config, 'chrome'), { recursive: true })
-    if (warm && runtime.state) runtime.state.sbWrapperDir = config
+    if (warm && runtime.state) runtime.state.sbConfigDir = config
     if (!warm || !existsSync(join(config, 'main.ts'))) {
       await writeFile(join(config, 'main.ts'), `
         import base from '../.storybook/main.ts'
         export default {
           ...base,
           stories: ['./chrome/ModelPicker.stories.tsx', './Composer.stories.tsx'],
-          core: { ...(base.core || {}), disableTelemetry: true, disableProjectJson: true },
-          typescript: { ...(base.typescript || {}), reactDocgen: false },
-          async viteFinal(cfg, opts) {
-            const out = typeof base.viteFinal === 'function' ? await base.viteFinal(cfg, opts) : cfg
-            out.logLevel = 'silent'
-            out.build = { ...(out.build || {}), minify: false, cssMinify: false, sourcemap: false, reportCompressedSize: false }
-            return out
-          },
-          async storyIndexGenerator(p) {
-            const g = await p
-            if (g) g.invalidateAll?.()
-            return g
-          },
         }
       `)
       await writeFile(join(config, 'preview.ts'), 'export { default } from "../.storybook/preview.ts"\n')
@@ -132,7 +119,6 @@ export async function brainKitBuild(
     `)
     await buildStorybookFast(root, kit, output, {
       configDir: config,
-      wrapperAlreadyFast: true,
       state: runtime.state,
       changes: { all: true, changed: [], deleted: [] },
     })
