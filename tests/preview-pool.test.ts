@@ -221,7 +221,9 @@ test('Warm pool recovers cleanly after mid-build cancellation and parallelizes m
     story: 'auto',
     options: { explorer: 'app' },
   })
-  const buildPromise = callSlow('preview.build', { taskId: cTask.id, revisionId: cTask.revisions[0].id })
+  // The build can end before the cancel command returns, so expect its failure from the start.
+  const stopped = assert.rejects(
+    callSlow('preview.build', { taskId: cTask.id, revisionId: cTask.revisions[0].id }), /interrupted/)
   let building = false
   for (let i = 0; i < 60; i++) {
     const cur = (await callSlow('task.get', { taskId: cTask.id })).revisions[0]
@@ -230,7 +232,7 @@ test('Warm pool recovers cleanly after mid-build cancellation and parallelizes m
   }
   assert.equal(building, true, 'expected build to enter building state')
   await callSlow('job.cancel', { taskId: cTask.id, revisionId: cTask.revisions[0].id })
-  await assert.rejects(buildPromise)
+  await stopped
   const afterCancel = (await callSlow('task.get', { taskId: cTask.id })).revisions[0]
   assert.equal(afterCancel.status, 'interrupted')
   // Pool stays usable: remove package.json in a clean task or verify static task still builds on the same service.
