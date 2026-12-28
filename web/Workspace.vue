@@ -61,6 +61,7 @@ const count = ref<number | 'ask'>(0)
 const redirect = ref(false)
 const region = ref('')
 const role = ref<Reference['role']>('preference')
+const referenceRegion = ref('')
 const referenceDialog = ref<HTMLDialogElement>()
 const lockDialog = ref<HTMLDialogElement>()
 const lockTarget = shallowRef<Revision>()
@@ -150,13 +151,27 @@ async function openImage(obs: Observation) {
   } catch (reason) { error.value = 'Image unavailable. ' + message(reason) }
 }
 
+// Leaving the task or reloading the tab keeps an unsent draft with everything it refers to.
+type Draft = Omit<Feedback, 'requestId'>
+const draftKey = 'design.draft.' + props.task.id
+const drafting = computed(() => !!(text.value.trim() || references.value.length || citations.value.length))
+const compose = (): Draft => ({
+  text: [text.value.trim(), ...citations.value.map(item => '[reference ' + item.id + ']')].join('\n'),
+  count: mode.value === 'explore' && !redirect.value && count.value !== 'ask' ? count.value || undefined : undefined,
+  ask: mode.value === 'explore' && count.value === 'ask' || undefined,
+  redirect: redirect.value || undefined,
+  region: region.value.trim() || observation.value?.region || undefined,
+  references: references.value.length ? references.value : undefined,
+  caseId: mode.value === 'states' ? selectedCase.value?.id : undefined,
+  revisionId: revisionId.value || undefined,
+  observationId: observation.value?.id,
+})
 // A lost acknowledgment can safely reuse the same request ID, even after reloading the tab.
 const storageKey = 'design.pending.' + props.task.id
 const retry = shallowRef<Feedback>()
 const duplicate = shallowRef<Feedback>()
 const stored = sessionStorage.getItem(storageKey)
-function restore(pending: Feedback) {
-  retry.value = pending
+function restore(pending: Draft) {
   text.value = displayText(pending.text)
   citations.value = cited(pending.text)
   references.value = pending.references ?? []
@@ -164,9 +179,20 @@ function restore(pending: Feedback) {
   redirect.value = !!pending.redirect
   if (pending.caseId) caseId.value = pending.caseId
   revisionId.value = pending.revisionId ?? ''
+  region.value = pending.region ?? ''
   observation.value = evidence.value.find(o => o.id === pending.observationId)
 }
-if (stored) restore(JSON.parse(stored))
+function resume(pending: Feedback) {
+  retry.value = pending
+  restore(pending)
+}
+if (stored) resume(JSON.parse(stored))
+const draft = stored ? null : sessionStorage.getItem(draftKey)
+if (draft) restore(JSON.parse(draft))
+watch(() => drafting.value && !retry.value ? JSON.stringify(compose()) : '', value => {
+  if (value) sessionStorage.setItem(draftKey, value)
+  else sessionStorage.removeItem(draftKey)
+})
 function acknowledge(id: string) {
   if (retry.value?.requestId !== id) return
   sessionStorage.removeItem(storageKey)
@@ -199,10 +225,11 @@ watch(mode, value => {
   } else if (value === 'explore') {
     revisionId.value = props.task.lockedId ?? alternatives.value.at(-1)?.id ?? ''
   } else revisionId.value = props.task.lockedId ?? ''
-}, { immediate: mode.value === 'states' })
+}, { immediate: mode.value === 'states' && !draft })
 watch([() => props.task.lockedId, cases], ([id]) => {
   if (!id) { mode.value = 'explore'; return }
-  if (retry.value || text.value || observation.value || capturing.value) return
+  // Keep what a draft refers to. Text typed before the first case loads has no target yet.
+  if (retry.value || text.value && revisionId.value || observation.value || capturing.value) return
   if (mode.value === 'states') {
     const next = selectedCase.value ?? pendingCases.value[0] ?? cases.value[0]
     caseId.value = next?.id ?? ''
@@ -252,7 +279,7 @@ onMounted(async () => {
     params.delete('confirmLock')
     history.replaceState(null, '', url)
   }
-  if (retry.value) return
+  if (retry.value || draft && !confirm) return
   const focus = params.get('focus')
   if (focus) {
     await visit(focus, true)
@@ -308,17 +335,21 @@ async function configure(changes: ComparisonSettings) {
     emit('refresh')
   } catch (reason) { error.value = message(reason); panelOpen.value = true }
 }
+function askReference() {
+  referenceRegion.value = region.value
+  role.value = 'preference'
+  referenceDialog.value?.showModal()
+}
 function addReference() {
   if (!selected.value || retry.value) return
   const ref: Reference = {
-    revisionId: selected.value.id, role: role.value, region: region.value.trim() || undefined,
+    revisionId: selected.value.id, role: role.value, region: referenceRegion.value.trim() || undefined,
     observationId: observation.value?.id, view: observation.value?.view ?? props.task.view ?? 'component',
     step: (observation.value ? observation.value.step : settings(props.task).step) || undefined,
   }
   track('reference', {revisionId:ref.revisionId})
   references.value.push(ref)
   region.value = ''
-  role.value = 'preference'
   observation.value = undefined
   referenceDialog.value?.close()
   input.value?.focus()
@@ -342,7 +373,8 @@ async function lock() {
   saving.value = true
   try {
     const result = await props.client.lock(props.task.id, target.id, lockRegion.value.trim() || undefined)
-    if (result.lockedId === target.id && !lockRegion.value.trim()) mode.value = 'states'
+    // The state canvas has other targets, so an unsent draft stays with its design.
+    if (result.lockedId === target.id && !lockRegion.value.trim() && !drafting.value) mode.value = 'states'
     lockDialog.value?.close()
     emit('refresh')
   } catch (reason) { lockError.value = message(reason) }
@@ -509,18 +541,10 @@ async function send(repeat = false) {
   } : {
     requestId: crypto.randomUUID(),
     reusePending: true,
-    text: [text.value.trim(), ...citations.value.map(item => '[reference ' + item.id + ']')].join('\n'),
-    count: mode.value === 'explore' && !redirect.value && count.value !== 'ask' ? count.value || undefined : undefined,
-    ask: mode.value === 'explore' && count.value === 'ask' || undefined,
-    redirect: redirect.value || undefined,
-    region: region.value.trim() || observation.value?.region || undefined,
-    references: references.value.length ? references.value : undefined,
-    caseId: mode.value === 'states' ? selectedCase.value?.id : undefined,
-    revisionId: revisionId.value || undefined,
-    observationId: observation.value?.id,
+    ...compose(),
   })
   duplicate.value = undefined
-  if (repeat) restore(payload)
+  if (repeat) resume(payload)
   else retry.value = payload
   sending.value = true
   error.value = ''
@@ -847,7 +871,7 @@ function edit() {
               <ImageIcon v-else />
             </button>
             <button v-if="selected" type="button" class="icon" :disabled="!!retry" title="Add a design reference"
-              aria-label="Add reference" @click="referenceDialog?.showModal()"><Plus /></button>
+              aria-label="Add reference" @click="askReference"><Plus /></button>
           </div>
           <div v-if="region" class="region-note"><ScanLine /> {{ region }}</div>
           <textarea ref="input" v-model="text" aria-label="Message to agent" :readonly="!!retry" rows="3"
@@ -888,7 +912,7 @@ function edit() {
     <dialog ref="referenceDialog" class="agent-dialog options" aria-labelledby="reference-title">
       <form @submit.prevent="addReference">
         <h2 id="reference-title">Reference {{ selected?.label }}</h2>
-        <label>Part of the design <input v-model="region" placeholder="Header, footer or entire design" /></label>
+        <label>Part of the design <input v-model="referenceRegion" placeholder="Header, footer or entire design" /></label>
         <fieldset>
           <legend>How should the agent use it?</legend>
           <label><input type="radio" v-model="role" value="preference" /> Take inspiration</label>
