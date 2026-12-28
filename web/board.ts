@@ -1,9 +1,14 @@
-import type { Revision, StateCase, Task, Theme, View } from '../sdk/client'
+import type { ComparisonSettings, Reference, Revision, StateCase, Task, Theme, View } from '../sdk/client'
 import { selectedPreview } from '../sdk/explorer.ts'
 import { current } from './labels'
 
 export function activeRevisions(task: Task) {
   return task.revisions.filter(r => r.role !== 'implementation' && (!r.caseId || r.status === 'ready') && !r.superseded && (!current(r) || task.baseline !== false))
+}
+
+/** The designs that a reviewer can open and refer to. */
+export function visibleRevisions(task: Task) {
+  return activeRevisions(task).filter(r => r.status === 'ready' || (r.refreshed && r.status === 'pending'))
 }
 
 export function roundOf(revision: Revision) {
@@ -64,6 +69,21 @@ export function settings(task: Task, pageId?: string) {
     step: task.viewSettings?.selection ? '' : task.viewSettings?.step || '',
   }
 }
+
+/** The settings to change so that the canvas shows what a reference was made from. */
+export function restoreView(task: Task, ref: Pick<Reference, 'revisionId'|'observationId'|'view'|'step'>, comparison?: ComparisonSettings) {
+  const observation = task.revisions.find(r => r.id === ref.revisionId)?.observations.find(o => o.id === ref.observationId)
+  const view = observation?.view ?? ref.view
+  const step = observation?.step ?? ref.step ?? comparison?.step ?? ''
+  const width = observation?.width ?? comparison?.width
+  const height = observation?.height ?? comparison?.height
+  const theme = observation?.theme ?? comparison?.theme
+  const now = settings(task)
+  const changed = view && view !== now.view || step !== now.step ||
+    width && width !== now.width || height && height !== now.height || theme && theme !== now.theme
+  return { view, step, changes: changed ? { view, step, width, height, theme, selection: step ? null : undefined } : undefined }
+}
+
 export function stepUrl(r: Revision, view: View, step?: string) {
   const source = previewUrl(view === 'screen' ? r.screenUrl : r.url)
   if (!step) return source

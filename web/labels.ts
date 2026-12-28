@@ -1,4 +1,4 @@
-import type { Task, Revision } from '../sdk/client'
+import type { Reference, Revision, Task } from '../sdk/client'
 
 export const hostNames = { t3: 'Codex · T3 Code', pi: 'Pi', cli: 'CLI' }
 export const evidenceLabels = {
@@ -16,6 +16,22 @@ export function title(story: string) {
 
 export function current(rev: Revision) {
   return rev.label === 'Current'
+}
+
+export function describeRevision(revision?: Revision) {
+  return revision?.superseded ? revision.label + ' · earlier' : revision?.label
+}
+
+/** Whether a reference belongs to a related task, not to this one. */
+export function external(task: Task, ref: Reference) {
+  return !!ref.taskId && ref.taskId !== task.id && ref.taskId !== task.worker?.taskId
+}
+
+export function describe(task: Task, ref: Reference) {
+  const revision = task.revisions.find(r => r.id === ref.revisionId)
+  const step = ref.step && (revision?.catalog?.find(item => item.id === ref.step)?.title || ref.step)
+  return [external(task, ref) ? ref.taskId?.slice(0, 6) : '', describeRevision(revision) ?? ref.label, step, ref.region]
+    .filter(Boolean).join(' · ')
 }
 
 // Current project settings can differ from the build behind a saved preview.
