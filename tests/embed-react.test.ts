@@ -23,7 +23,7 @@ type Slot = { id: string; label: string; dir: string }
 
 // The host backend uses the installed SDK with task-scoped pairing links.
 // The React bundle receives only display names, IDs and one-use frame links.
-async function reactHost(t: TestContext, p: Project, links: TaskLink[]) {
+async function reactHost(t: TestContext, p: Project, links: TaskLink[], example = 'EmbeddedWorkspace') {
   const host = join(p.state,'host')
   mkdirSync(host)
   const sdk = releaseName + '/runtime/sdk'
@@ -54,19 +54,19 @@ async function reactHost(t: TestContext, p: Project, links: TaskLink[]) {
   }))
   const picker = tasks.find(item=>item.story === 'picker--default')!
   assert.ok(picker)
-  cpSync('examples/embedded-react/EmbeddedWorkspace.jsx',join(host,'EmbeddedWorkspace.jsx'))
+  cpSync('examples/embedded-react/'+example+'.jsx',join(host,'Example.jsx'))
   writeFileSync(join(host,'index.html'),'<div id="root"></div><script type="module" src="/main.jsx"></script>')
   writeFileSync(join(host,'main.jsx'),`
     import React from 'react'
     import {createRoot} from 'react-dom/client'
-    import EmbeddedWorkspace from './EmbeddedWorkspace.jsx'
-    async function requestLink(id) {
-      const response = await fetch('/open/'+id,{method:'POST'})
+    import Example from './Example.jsx'
+    async function requestLink(id,tool='') {
+      const response = await fetch('/open/'+id+'/'+tool,{method:'POST'})
       if (!response.ok) throw new Error('Unable to open this task')
       return (await response.json()).url
     }
     createRoot(document.querySelector('#root')).render(
-      <EmbeddedWorkspace tasks={${JSON.stringify(tasks)}} requestLink={requestLink} />)
+      <Example tasks={${JSON.stringify(tasks)}} taskId={${JSON.stringify(picker.id)}} requestLink={requestLink} />)
   `)
   await build({root:host,configFile:false,logLevel:'error'})
   const site = join(host,'dist')
@@ -79,10 +79,11 @@ async function reactHost(t: TestContext, p: Project, links: TaskLink[]) {
     if (req.method === 'GET' && files.has(path)) {
       return res.writeHead(200,{'Content-Type':path.endsWith('.js')?'text/javascript':'text/html'}).end(files.get(path))
     }
-    const task = tasks.find(item=>path === '/open/'+item.id)
+    const [,open,id,tool] = path.split('/')
+    const task = open === 'open' && tasks.find(item=>id === item.id)
     if (req.method !== 'POST' || req.headers.origin !== origin || !task) return res.writeHead(403).end()
     try {
-      const {url} = await p.call('workspace.embed',{taskId:task.id,origin})
+      const {url} = await p.call('workspace.embed',{taskId:task.id,origin,tool:tool || undefined})
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({url}))
     } catch { res.writeHead(503).end() }
   })
@@ -95,9 +96,9 @@ async function reactHost(t: TestContext, p: Project, links: TaskLink[]) {
   return {origin,picker}
 }
 
-test('AC59 · packaged SDK in React embeds Vue and independent React Storybook previews',{
-  timeout:240_000,skip:process.env.DESIGN_REACT_EMBED_TESTS !== '1',
-},async t=>{
+// A native React and Storybook project, with alternatives that only change the
+// visible label of the picker.
+async function pickerProject(t: TestContext, labels: string[]) {
   const p = pilot()
   t.after(()=>p.cleanup())
   const {call,checkout,state} = p
@@ -109,7 +110,7 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
   const component = join(checkout,'src/Picker.jsx')
   writeFileSync(component,readFileSync(component,'utf8').replace('<select ', '<select name="destination" '))
   async function start(name:string,story:string,brief?:string) {
-    const task = await call('task.bind',{checkout,trusted:true,name,story,brief,count:2,delegate:true,
+    const task = await call('task.bind',{checkout,trusted:true,name,story,brief,count:labels.length,delegate:true,
       options:{explorer:'storybook'}})
     for (let i=0;i<600;i++) {
       const current:Task = await call('task.get',{taskId:task.id})
@@ -124,11 +125,9 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
     }
     assert.fail('Timed out waiting for native Storybook')
   }
-  const task = await start('Picker','picker--default','Compare two picker labels')
+  const task = await start('Picker','picker--default','Compare picker labels')
   const taskId = task.id
   const {slots}: {slots:Slot[]} = await call('round.reserve',{taskId,eventId:task.events[0].id})
-  assert.deepEqual(slots.map(s=>s.label),['1a','1b'])
-  const labels = ['Save in','Choose a folder']
   const alternatives = []
   for (const [index,slot] of slots.entries()) {
     const file = join(slot.dir,'src/Picker.jsx')
@@ -138,9 +137,11 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
     await call('review.record',{...input,observationId,screenObservationId,screenPassed:true,note:'Checked '+labels[index]})
     alternatives.push({...slot,observationId,imagePath})
   }
-  const other = await start('Notes','app--annotate')
-  const {origin,picker} = await reactHost(t,p,[other,task])
-  assert.equal(picker.id,taskId)
+  return {p,start,task,taskId,alternatives}
+}
+
+// The pages load only from this machine.
+async function openPage(t: TestContext, origin: string) {
   const browser = await chromium.launch()
   t.after(()=>browser.close())
   const page = await browser.newPage({viewport:{width:1540,height:1000}})
@@ -152,6 +153,20 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
     return hostname === '127.0.0.1' || hostname.endsWith('.localhost') ? route.continue() : route.abort()
   })
   await page.goto(origin)
+  return {page,errors}
+}
+
+test('AC59 · packaged SDK in React embeds Vue and independent React Storybook previews',{
+  timeout:240_000,skip:process.env.DESIGN_REACT_EMBED_TESTS !== '1',
+},async t=>{
+  const labels = ['Save in','Choose a folder']
+  const {p,start,task,taskId,alternatives} = await pickerProject(t,labels)
+  const {call} = p
+  assert.deepEqual(alternatives.map(s=>s.label),['1a','1b'])
+  const other = await start('Notes','app--annotate')
+  const {origin,picker} = await reactHost(t,p,[other,task])
+  assert.equal(picker.id,taskId)
+  const {page,errors} = await openPage(t,origin)
   const hostButton = (name:string)=>page.getByRole('button',{name,exact:true})
   const status = (text:string)=>page.getByText(text,{exact:true}).waitFor()
   const frame = page.locator('iframe[title="Agentic Design workspace"]')
@@ -202,7 +217,7 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
   const receipt:DesignEvent = await (await posted).json()
   assert.deepEqual(receipt.references?.map(r=>[r.revisionId,r.observationId,r.region,r.view]),
     alternatives.map((item,i)=>[item.id,item.observationId,regions[i],'component']))
-  await assert.rejects(call('direction.lock',{taskId,revisionId:slots[1].id}),/reviewer/i)
+  await assert.rejects(call('direction.lock',{taskId,revisionId:alternatives[1].id}),/reviewer/i)
   await hostButton('Refresh').click()
   await status('Updated · Picker')
   await hostButton('Notes').click()
@@ -231,22 +246,84 @@ test('AC59 · packaged SDK in React embeds Vue and independent React Storybook p
   await hostButton('Picker').press('Enter')
   await status('Ready · Picker')
   await Promise.all(previews.map(preview=>preview.getByRole('combobox').waitFor()))
-  await page.route(origin+'/open/'+other.id,route=>route.fulfill({status:403}),{times:1})
+  await page.route(origin+'/open/'+other.id+'/',route=>route.fulfill({status:403}),{times:1})
   await hostButton('Notes').click()
   await status('Unable to open task')
   await frame.waitFor({state:'detached'})
   assert.equal(await page.locator('nav button[aria-pressed=true]').count(),0)
   const standalone = new URL((await call('workspace.url',{taskId})).url)
-  standalone.searchParams.set('focus',slots[1].id)
+  standalone.searchParams.set('focus',alternatives[1].id)
   await page.goto(standalone.href)
   await page.getByText(text,{exact:true}).waitFor()
-  assert.equal(await page.getByLabel('Reference design').inputValue(),slots[1].id)
+  assert.equal(await page.getByLabel('Reference design').inputValue(),alternatives[1].id)
   await page.getByRole('button',{name:'1a · Heading'}).click()
-  assert.equal(await page.getByLabel('Reference design').inputValue(),slots[0].id)
+  assert.equal(await page.getByLabel('Reference design').inputValue(),alternatives[0].id)
   await page.getByText('Task details').click()
   await page.getByText('Reserved by you',{exact:true}).waitFor()
   const saved:Task = await call('task.get',{taskId})
   assert.deepEqual(saved.events.find(item=>item.id===receipt.id)?.references,receipt.references)
   await assert.rejects(call('decision.set',{taskId,decision:'agent'}),/reserved/)
   assert.deepEqual(errors,[])
+})
+
+test('AC60 · the packaged SDK adds a comparison and then a feedback panel to a React host',{
+  timeout:240_000,skip:process.env.DESIGN_REACT_EMBED_TESTS !== '1',
+},async t=>{
+  const labels = ['Save in','Choose a folder','Folder','Keep it in']
+  const {p,task,taskId,alternatives} = await pickerProject(t,labels)
+  const {call,checkout} = p
+  const viewed = alternatives[3]
+  assert.equal(viewed.label,'1d')
+  const {origin} = await reactHost(t,p,[task],'SeparateTools')
+  const {page,errors} = await openPage(t,origin)
+  const viewer = page.getByRole('region',{name:'comparison'}).frameLocator('iframe')
+  const panel = page.getByRole('region',{name:'feedback'}).frameLocator('iframe')
+  await page.getByText('comparison · Ready',{exact:true}).waitFor()
+  for (const [i,{id}] of [task.revisions[0],...alternatives].entries()) {
+    await viewer.frameLocator('iframe[data-revision-id="'+id+'"]').getByRole('combobox',{name:['Destination',...labels][i]}).waitFor()
+  }
+  assert.equal(await page.locator('iframe').count(),1)
+  await viewer.getByRole('button',{name:'Reference 1d',exact:true}).click()
+  await page.getByText('Selected · 1d',{exact:true}).waitFor()
+
+  await page.getByRole('button',{name:'Feedback',exact:true}).click()
+  await page.getByText('feedback · Ready',{exact:true}).waitFor()
+  await panel.locator('[aria-label="Reference design"]:has(option[value="'+viewed.id+'"]:checked)').waitFor()
+
+  // The source changes while the reviewer types. 1d on the canvas is then a new
+  // revision, and the feedback keeps the one that the reviewer saw.
+  await panel.getByLabel('Message to agent').fill('Keep this label')
+  const styles = join(checkout,'src/styles.css')
+  writeFileSync(styles,readFileSync(styles,'utf8')+'\nbody { background: #fefefe }\n')
+  await call('task.refresh',{taskId})
+  const replaced = async ()=>{
+    const current:Task = await call('task.get',{taskId})
+    if (current.refresh?.status === 'failed') assert.fail(JSON.stringify(current.refresh))
+    return current.refresh?.status === 'ready' && current.revisions.find(r=>r.id === viewed.id)!.superseded
+  }
+  for (let i=0;i<900 && !await replaced();i++) await delay(100)
+  await panel.getByText('1d · earlier').first().waitFor()
+  assert.equal(await panel.getByLabel('Message to agent').inputValue(),'Keep this label')
+  const posted = page.waitForResponse(r=>r.url().endsWith('/api/feedback.submit'))
+  await panel.getByRole('button',{name:'Send message'}).click()
+  const receipt:DesignEvent = await (await posted).json()
+  assert.equal(receipt.revisionId,viewed.id)
+  const saved:Task = await call('task.get',{taskId})
+  assert.equal(saved.events.find(item=>item.id === receipt.id)?.revisionId,viewed.id)
+  // Every design is still the React component in the project's own Storybook.
+  for (const revision of saved.revisions) {
+    assert.deepEqual([revision.framework,revision.explorer],['react','storybook'],revision.label)
+  }
+  assert.deepEqual(errors,[])
+
+  // The app itself does not know that it was designed here.
+  // Building the host page above set NODE_ENV to production, which omits Vite.
+  for (const command of [['install','--include=dev','--ignore-scripts','--no-fund','--no-audit'],['run','build']]) {
+    execFileSync('npm',command,{cwd:checkout,stdio:'pipe'})
+  }
+  const files = readdirSync(checkout,{recursive:true,encoding:'utf8'})
+  assert.deepEqual(files.filter(name=>/agentic-design/.test(name)),[])
+  for (const name of files.filter(name=>/^(package.*\.json|dist\/.*\.(js|html|css))$/.test(name))) {
+    assert.doesNotMatch(readFileSync(join(checkout,name),'utf8'),/agentic-design/,name)
+  }
 })

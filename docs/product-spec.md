@@ -38,7 +38,7 @@ Start from an existing checkout or a brief alone. Work entirely on the canvas, e
 | G2 · Git authority | A task can commit, push, open a pull request and merge (AC17, AC70) | The service prepares, verifies and applies patches. The connected agent does all Git work with its own tools and permissions. A task has the permissions `preview` and `review` only |
 | G3 · Refresh | A source change rebuilds the open alternatives (D96) | This happens while the task is open in Studio, or when `task.refresh` is called |
 | G4 · Spending ceiling | A capped task moves to a provider that can enforce the rest (AC44) | The service keeps the account and selects the provider. The built-in T3 Code and Pi connections cannot enforce a cap, so automatic delivery pauses on such a task |
-| G5 · Later releases | Direct model APIs, individual design tools, presentations and PowerPoint (P4) | Not built |
+| G5 · Later releases | Direct model APIs, individual design tools, presentations and PowerPoint (P4) | A host can embed the comparison and the feedback panel alone. The state gallery opens only in the full workspace. The rest is not built |
 
 ## What persists
 
@@ -292,7 +292,7 @@ Trusted projects run natively by default. Users can select container isolation, 
 | --- | --- | --- |
 | AC58 · Headless SDK (first release) | From a TypeScript script with no UI framework or explorer dependencies, read the active round and submit “keep the footer of 1d” through the SDK. Verify the CLI and agent see the same task, revision and feedback receipt. Confirm that a review-only caller cannot apply a patch. | D3, D6, D8, D83, D84 |
 | AC59 · Full workspace (first release) | Use the SDK to find an existing picker task and open it in the complete workspace embedded in a React host. Compare alternatives, submit feedback and reopen the same revision in the standalone workspace. Confirm a decision reserved for a reviewer stays reserved in both places. | D8, D24, D82, D83, D84 |
-| AC60 · Individual design tools (later release) | In the React host, mount just the comparison viewer, then add a separate feedback panel. Reference **1d** and check that feedback still resolves to the viewed revision after a refresh. Verify the picker still uses its native React component and Storybook configuration and the app build gains no design-tool dependencies. | D8, D19, D27, D82, D83, D84 |
+| AC60 · Individual design tools | In the React host, mount just the comparison viewer, then add a separate feedback panel. Reference **1d** and check that feedback still resolves to the viewed revision after a refresh. Verify the picker still uses its native React component and Storybook configuration and the app build gains no design-tool dependencies. | D8, D19, D27, D82, D83, D84 |
 
 ## Using Agentic Design on itself
 

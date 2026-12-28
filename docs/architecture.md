@@ -34,7 +34,7 @@ The plan that came before the code is kept as a dated record in [research report
 | Preview adapters | [`adapters/explorers/`](../adapters/explorers) | Find the package and stories, build Storybook, Histoire or app previews, analyze which code a change affects |
 | Host adapters | [`adapters/hosts/`](../adapters/hosts) | Connect T3 Code and Pi sessions to a task |
 | Scripts | [`scripts/`](../scripts) | Chromium renderer, MCP server, exports, guided setup, network gateway and workers, packaging, test runner |
-| SDK | [`sdk/`](../sdk) | Typed client for scripts, workspace embedding, explorer and inspector integration |
+| SDK | [`sdk/`](../sdk) | Typed client for scripts, embedding of the workspace or one tool, explorer and inspector integration |
 
 The Rust modules have two layers. The base layer knows what a task is and where it is stored: `catalog`, `checkout`, `limits`, `logs`, `model`, `runs`, `runtime`, `scope`, `source`, `status` and `store`. The features and the API are built on it. The base does not use a feature, and no two modules use each other. [`tests/modules.test.ts`](../tests/modules.test.ts) checks both rules.
 
@@ -212,4 +212,5 @@ A design can leave the installation as a session archive, as PNG or PDF, or as a
 - One database connection serves all requests. It is held for the time of one transaction and not during Git, build or file work, with one exception: proposing or accepting a combined design still hashes the checkout while it holds the lock.
 - Finding the code that a change affects reads the whole package graph, which is the slowest part of a request for an implementation in a large repository.
 - The T3 Code and Pi connections cannot enforce a spending limit, so automatic delivery pauses on a task that has one.
-- Direct model APIs, single embeddable tools and presentations are not built. See the [roadmap](milestones.md#later-releases).
+- A host can embed the comparison or the feedback panel alone, but not the state gallery. The link for one tool gives the same access to the task as the full workspace.
+- Direct model APIs and presentations are not built. See the [roadmap](milestones.md#later-releases).

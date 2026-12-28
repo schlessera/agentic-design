@@ -42,7 +42,16 @@ fn embed(r: &mut Request, task: &Task) -> Result<Value> {
             && !host.host_str().unwrap_or("").ends_with(".localhost"),
         "Choose a distinct, exact HTTP or HTTPS host origin"
     );
-    Ok(json!({"url":r.service.embed_url(&task.id, origin)?}))
+    let tool = r.input["tool"].as_str();
+    ensure!(
+        matches!(tool, Some("comparison" | "feedback")) || r.input["tool"].is_null(),
+        "Choose the comparison or feedback tool, or omit it for the full workspace"
+    );
+    ensure!(
+        tool.is_none() || !task.options["archive"].is_object(),
+        "A recovered archive opens only in the full workspace"
+    );
+    Ok(json!({"url":r.service.embed_url(&task.id, origin, tool)?}))
 }
 
 fn studio_url(r: &mut Request) -> Result<Value> {
