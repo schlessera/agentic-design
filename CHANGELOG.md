@@ -31,6 +31,7 @@ Changes that users can notice, per release. Downloads and full lists of commits 
 - Arguments that a design sets now reach stories that do not set them.
 - Feedback that was not sent stays after a lock, a view change or a reload.
 - Feedback is offered again if its queued message was removed in T3 Code or Pi.
+- `design connect t3` shows why T3 Code refused a message. If the thread has a higher permission mode than the sign-in allows, it says so and stops.
 - The impact check follows path aliases, so a shared change can no longer skip its review.
 - Slow uploads and long requests between paired machines can finish. A caller no longer gives up before the work that it asked for.
 - A damaged or interrupted upload no longer stops the server from starting.
