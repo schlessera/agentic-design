@@ -6,6 +6,7 @@ import type { Device, Devices } from './network-auth.ts'
 import type { LocalShare, Work } from './network-origin.ts'
 import { failure, record } from './network-logs.ts'
 import { HttpError } from './network-transport.ts'
+import limits from './limits.json' with {type:'json'}
 
 // A worker initiates every connection. Requests belong to one device, one
 // process and one grant. Never put a dispatched write back in the queue.
@@ -145,7 +146,7 @@ export class Relay {
         else resolve(result)
       }
       const timeout = setTimeout(()=>finish(new HttpError(504,'Worker response timed out. Inspect the task before retrying.')),
-        work.kind === 'asset' ? 90_000 : 700_000)
+        (work.kind === 'asset' ? limits.asset : limits.relay) * 1000)
       link.requests.set(requestId,{entry,owner,work,finish})
       link.wake?.()
     })

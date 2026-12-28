@@ -1,6 +1,7 @@
 use crate::logs::process::{JobOutput, ProcessLog};
 use crate::status::{CaseStatus, RefreshStatus, RevisionStatus};
 use crate::{
+    limits,
     model::{Revision, Task, arg, candidate, id},
     source,
     store::Store,
@@ -214,9 +215,14 @@ impl Jobs {
                 break (status, None);
             }
             output.trim();
-            // A server build ends itself when it stalls. Its slow but moving
-            // upload may take up to an hour before the ten minute build.
-            if start.elapsed() > Duration::from_secs(if remote { 3600 + 690 } else { 600 }) {
+            // A server build ends itself when it stalls, but a slow upload may
+            // keep moving for much longer than a build takes.
+            let limit = if remote {
+                limits::offload()
+            } else {
+                limits::build()
+            };
+            if start.elapsed() > limit {
                 stop(child.id());
                 break (child.wait()?, Some("timeout"));
             }

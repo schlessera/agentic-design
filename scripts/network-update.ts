@@ -11,6 +11,7 @@ import { latest, newer, retire, stage } from './network-install.ts'
 import { failure, record } from './network-logs.ts'
 import { ReleaseFeed, type ReleaseInfo } from './network-release.ts'
 import { HttpError, rpc, run } from './network-transport.ts'
+import limits from './limits.json' with {type:'json'}
 
 export const version = metadata.version
 const interval = 5000
@@ -33,7 +34,7 @@ function write(path:string, value:string) {
 // marker only after the longest activation window has elapsed.
 function acquire(marker:string) {
   const existing = statSync(marker,{throwIfNoEntry:false})
-  if (existing && Date.now() - existing.mtimeMs > 60_000) rmSync(marker,{force:true})
+  if (existing && Date.now() - existing.mtimeMs > limits.switching * 1000) rmSync(marker,{force:true})
   const owner = randomUUID()
   try { writeFileSync(marker,owner,{mode:0o600,flag:'wx'}) }
   catch (error) {

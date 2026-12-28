@@ -7,6 +7,7 @@ import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
 import type { Profile } from './network-auth.ts'
 import { failure, record } from './network-logs.ts'
+import limits from './limits.json' with {type:'json'}
 
 const execute = promisify(execFile)
 // Only fixed command names and actions cross this boundary. In particular
@@ -48,7 +49,7 @@ export function requestId(value:unknown) {
 }
 // A snapshot can take many minutes on a slow connection. Node would cut every
 // upload after five. End one that stalls, or that takes longer than an hour.
-export function uploadServer(handle:RequestListener, stall = 60_000, total = 3_600_000) {
+export function uploadServer(handle:RequestListener, stall = 60_000, total = limits.upload * 1000) {
   return createServer({requestTimeout:total,headersTimeout:Math.min(60_000,total)},(req,res) => {
     if (req.method === 'POST') {
       req.socket.setTimeout(stall)
@@ -142,7 +143,7 @@ async function send(url:URL,headers:Record<string,string>,body:Buffer,timeout:nu
   return new Response(empty ? null : Readable.toWeb(content) as ReadableStream<Uint8Array>,{status,headers:responseHeaders})
 }
 
-export async function post(server:Server, path:string, input:unknown, timeout = 720_000, signal?:AbortSignal) {
+export async function post(server:Server, path:string, input:unknown, timeout = limits.remoteRequest * 1000, signal?:AbortSignal) {
   // A paired origin is exact. Never follow a redirect with credentials or a pairing code.
   const binary = path === '/network/build' && Buffer.isBuffer(input)
   const headers = {'content-type':binary ? 'application/octet-stream' : 'application/json',
@@ -220,7 +221,7 @@ export class Core {
     const {port} = await this.ensure()
     const host = (attempt ? attempt + '.localhost' : '127.0.0.1') + ':' + port
     return new Promise<import('node:http').IncomingMessage>((resolve,reject) => {
-      request({host:'127.0.0.1',port,headers:{host},path,signal:AbortSignal.timeout(90_000)},resolve)
+      request({host:'127.0.0.1',port,headers:{host},path,signal:AbortSignal.timeout(limits.asset * 1000)},resolve)
         .on('error',reject).end()
     })
   }

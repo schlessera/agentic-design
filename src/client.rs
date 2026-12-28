@@ -1,6 +1,6 @@
 //! The connection from the command line to the local service.
-use crate::{logs, model, network, runtime::SERVICE_PROTOCOL};
-use anyhow::{Result, ensure};
+use crate::{limits, logs, model, network, runtime::SERVICE_PROTOCOL};
+use anyhow::{Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -24,14 +24,15 @@ impl Endpoint {
             op.chars().all(|c| c.is_ascii_alphabetic() || c == '.'),
             "Invalid operation"
         );
+        let limit = if op == "service.status" {
+            Duration::from_secs(2)
+        } else {
+            limits::request()
+        };
         let agent = ureq::Agent::config_builder()
             .proxy(None)
             .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(if op == "service.status" {
-                2
-            } else {
-                700
-            })))
+            .timeout_global(Some(limit))
             .build()
             .new_agent();
         let mut reply = agent
@@ -41,7 +42,15 @@ impl Endpoint {
                 "x-design-request-id",
                 logs::request_id().unwrap_or_else(model::id),
             )
-            .send_json(input)?;
+            .send_json(input)
+            .map_err(|error| match error {
+                // A build on a server can take longer than this request.
+                ureq::Error::Timeout(_) => anyhow!(
+                    "No answer to {op} after {} seconds. The service may still be working on it. Read the task before you try again.",
+                    limit.as_secs()
+                ),
+                error => error.into(),
+            })?;
         let value: Value = reply
             .body_mut()
             .with_config()

@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url'
 import { temporarySubject } from './build.ts'
 import type { Options } from './catalog.ts'
 import { discover, selectPackage } from './discover.ts'
+import { firstStory, storybookMain, storybookPackages } from './storybook.ts'
 import { runSync } from '../../scripts/network-transport.ts'
 
 function verify(source:string, home:string) {
@@ -62,7 +63,7 @@ export async function adopt(directory:string, overrides:Options={}) {
   const {packages} = await discover(source)
   const {pkg} = selectPackage(packages,options.package,'temporary',options.component)
   const base = join(source,pkg.path)
-  const {component,componentName,renderer} = temporarySubject(pkg,options)
+  const {component,componentName} = temporarySubject(pkg,options)
   const manifest = join(base,'package.json')
   const config = join(base,'.storybook')
   const story = join(base,'Design.stories.js')
@@ -72,7 +73,7 @@ export async function adopt(directory:string, overrides:Options={}) {
   json.scripts ??= {}
   json.scripts.storybook ??= 'storybook dev -p 6006'
   json.devDependencies ??= {}
-  for (const [name,version] of Object.entries({storybook:'11.0.5',[renderer]:'11.0.5',typescript:'5.9.3'})) {
+  for (const [name,version] of Object.entries(storybookPackages(pkg.framework))) {
     if (!json.dependencies?.[name]) json.devDependencies[name] ??= version
   }
   const installAt = [base,source].find(root =>
@@ -87,11 +88,8 @@ export async function adopt(directory:string, overrides:Options={}) {
   let staged = false
   let addedStory = false
   try {
-    await writeFile(setup,`export default { stories: ['../Design.stories.js'], framework: '${renderer}' }\n`,{flag:'wx'})
-    await writeFile(story,`import ${componentName} from ${JSON.stringify('./'+component)}
-export default { title: 'Preview/Component', component: Subject }
-export const Default = { args: ${JSON.stringify(options.args ?? {})} }
-`,{flag:'wx'})
+    await writeFile(setup,storybookMain(pkg.framework,'../Design.stories.js'),{flag:'wx'})
+    await writeFile(story,firstStory(componentName,'./'+component,options.args),{flag:'wx'})
     addedStory = true
     await writeFile(draft,text,{flag:'wx'})
     staged = true

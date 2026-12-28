@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { selectedPreview, type Foundations, type Replay } from '../sdk/explorer.ts'
+import limits from './limits.json' with {type:'json'}
 
 declare global {
   interface Window { __agenticFoundations(): Foundations }
@@ -417,7 +418,7 @@ if (input === '--daemon') {
   if (!input || !destination) throw new Error('Usage: render.ts URL PNG [SETTINGS_JSON|-]')
   const settings = JSON.parse(json === '-' ? readFileSync(0,'utf8') : json) ?? {}
   const browser = await chromium.launch()
-  const deadline = setTimeout(()=>void browser.close(), 120_000)
+  const deadline = setTimeout(()=>void browser.close(), limits.capture * 1000)
   try {
     if (input === '--batch') {
       process.stdout.write(JSON.stringify(await batch(browser,destination,settings)))

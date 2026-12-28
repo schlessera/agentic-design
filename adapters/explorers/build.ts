@@ -80,16 +80,15 @@ export function temporarySubject(pkg: Package, options: Options) {
   if (!component || !pkg.components.includes(component)) throw new Error('Choose a component in the selected package')
   if (options.exportName && !/^[$a-zA-Z_][$\w]*$/.test(options.exportName)) throw new Error('Invalid component export')
   const componentName = options.exportName ? '{ ' + options.exportName + ' as Subject }' : 'Subject'
-  const renderer = pkg.framework === 'vue' ? '@storybook/vue3-vite' : '@storybook/react-vite'
-  return { component, componentName, renderer }
+  return { component, componentName }
 }
 
 // Configure a sibling harness so neither the manifest nor the patch acquires
 // Storybook. The Vite project retains its aliases, CSS, and rendering plugins.
 async function temporaryStorybook(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
-  const { component, componentName, renderer } = temporarySubject(pkg, options)
+  const { component, componentName } = temporarySubject(pkg, options)
   await buildTemporaryStorybookFast(
-    root, base, pkg, output, component, componentName, renderer,
+    root, base, pkg, output, component, componentName,
     dir => install(dir),
     { cacheDir: runtime.cacheDir, state: runtime.state, changes: runtime.changes, args: options.args },
   )
