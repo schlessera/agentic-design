@@ -3,7 +3,7 @@
 //! Trees move to a trash folder first, so nothing waits for slow deletion.
 use crate::status::{PatchStatus, ReconciliationStatus, RevisionStatus};
 use crate::{
-    Endpoint,
+    client::{Endpoint, confirmed},
     model::{Revision, Task, arg, id},
     scope::Scope,
     service::Service,
@@ -719,7 +719,7 @@ pub(crate) fn cli(service: &Endpoint, command: &str, args: &[String]) -> Result<
                 println!("{:>9}  {label}", size(&item["bytes"]));
             }
             println!("Every revision keeps its source, preview, evidence and delivery record.");
-            if crate::confirmed(&format!("Remove about {}?", size(&plan["bytes"])))? {
+            if confirmed(&format!("Remove about {}?", size(&plan["bytes"])))? {
                 let result = service.request("storage.prune", &json!({"confirm":true}))?;
                 print_kept(&result, &plan["kept"]);
                 println!("Removed {}.", size(&result["bytes"]));
@@ -750,7 +750,7 @@ pub(crate) fn cli(service: &Endpoint, command: &str, args: &[String]) -> Result<
                     "Patches it applied stay in the checkout. design undo cannot revert them."
                 );
             }
-            if crate::confirmed("Delete this design permanently?")? {
+            if confirmed("Delete this design permanently?")? {
                 let result =
                     service.request("task.delete", &json!({"taskId":key,"confirm":true}))?;
                 println!("Deleted {}.", text(&result["taskId"]));

@@ -1,7 +1,9 @@
 use crate::logs::process::LoggedCommand;
 use crate::status::{CheckStatus, ImplementationStatus, PatchStatus};
 use crate::{
-    model::{arg, id},
+    checkout,
+    model::{Revision, Task, arg, id},
+    origin, packages, policy, source,
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -12,7 +14,7 @@ pub fn discover(home: &Path, input: &Value) -> Result<Value> {
     let root = Path::new(arg(input, "checkout")?).canonicalize()?;
     let out = Command::new("node")
         .arg("--experimental-strip-types")
-        .arg(crate::worker("adapters/explorers/discover.ts"))
+        .arg(crate::runtime::worker("adapters/explorers/discover.ts"))
         .arg(&root)
         .logged_output("discover")?;
     ensure!(
@@ -104,7 +106,7 @@ pub fn create(store: &Store, input: &Value) -> Result<Value> {
     } else {
         let out = Command::new("node")
             .arg("--experimental-strip-types")
-            .arg(crate::worker("starters/create.ts"))
+            .arg(crate::runtime::worker("starters/create.ts"))
             .arg(&dir)
             .arg(starter)
             .arg(serde_json::to_string(&options)?)
@@ -130,7 +132,46 @@ pub fn create(store: &Store, input: &Value) -> Result<Value> {
     Ok(config)
 }
 
-use crate::model::{Revision, Task};
+/// Open a design task for a trusted checkout and capture its source.
+pub fn open(store: &Store, input: &Value, thread: Option<&str>) -> Result<Task> {
+    ensure!(
+        input["trusted"] == true,
+        "Project execution requires explicit trust"
+    );
+    let checkout = Path::new(arg(input, "checkout")?).canonicalize()?;
+    let mut config = input.clone();
+    let automation = policy::resolve(&store.home, &checkout, input)?;
+    config["policy"] = automation["delegationPolicy"].clone();
+    let mut t = Task::new(&config, checkout, String::new(), String::new())?;
+    t.auto_origin = thread.and_then(|id| origin::binding(&store.home, &t, id));
+    t.execution = policy::execution(&t.checkout, &t.execution)?.into();
+    t.automation = automation;
+    let dir = store.root(&t);
+    fs::create_dir(&dir)?;
+    let rev = dir.join(&t.revisions[0].id);
+    fs::create_dir(&rev)?;
+    if t.standalone {
+        source::copy_tree(&t.checkout, &rev.join("source"))?;
+        t.head = "standalone".into();
+        store.insert(&t)?;
+        return Ok(t);
+    }
+    let result = source::capture(&t.checkout, &rev.join("source"));
+    let manifest = match result {
+        Ok(m) => m,
+        Err(error) => {
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    };
+    fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
+    t.input_scope = packages::initial(&mut t, &rev.join("source"), &manifest);
+    t.head = manifest.head;
+    t.branch = checkout::branch(&t.checkout)?;
+    t.index = manifest.index;
+    store.insert(&t)?;
+    Ok(t)
+}
 
 /// An adaptation starts with an independent checkout capture and fresh authority.
 /// The original remains runnable, even if a build or delivery is interrupted.
@@ -181,7 +222,7 @@ pub fn adapt(store: &Store, original: &Task, input: &Value, private: bool) -> Re
             }
         }
     }
-    let task = store.bind(&config)?;
+    let task = open(store, &config, None)?;
     store.update_pair(&original.id, &task.id, |a, b| {
         ensure!(
             a.locked_id == original.locked_id && a.integration["active"] != true,

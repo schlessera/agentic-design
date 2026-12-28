@@ -1,6 +1,6 @@
 //! Turning a locked design into code in the checkout.
 use super::{Operation, Request};
-use crate::{implementation, model::Task, origin, status::OriginStatus};
+use crate::{delivery, dispatch, implementation, model::Task, status::OriginStatus};
 use anyhow::Result;
 use serde_json::Value;
 
@@ -35,7 +35,7 @@ fn announce(r: &Request, task: &Task) {
             .iter()
             .any(|e| e.kind == "implement" && e.origin_status == Some(OriginStatus::Pending))
     {
-        origin::wake(r.service, &task.id);
+        dispatch::wake(r.service, &task.id);
     }
 }
 
@@ -56,7 +56,7 @@ fn review(r: &mut Request, task: &Task) -> Result<Value> {
     let mut updated = implementation::review(store, task, r.input, r.private)?;
     announce(r, &updated);
     if r.input["passed"] == true {
-        implementation::refresh_readiness(store, &updated)?;
+        delivery::refresh_readiness(store, &updated)?;
         updated = store.get(&task.id)?;
     }
     implementation::inspect(store, &updated, r.private)

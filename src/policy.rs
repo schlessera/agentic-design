@@ -793,7 +793,7 @@ fn install(root: &Path, edit: &Edit) -> Result<()> {
 }
 
 fn integration(store: &Store, task: &Task, input: &Value, apply: bool) -> Result<Value> {
-    let _guard = crate::delivery::checkout_lock(store, task)?;
+    let _guard = crate::checkout::lock(&store.home, &task.checkout)?;
     let changes = edits(task, input)?;
     let checkout = &task.checkout;
     let snapshot = source::inspect(checkout)?;
@@ -1064,7 +1064,8 @@ mod tests {
         git(&["add", INSTRUCTIONS])?;
         let index = fs::read(checkout.join(".git/index"))?;
         let store = Store::open(home.path().to_owned(), 0)?;
-        let task = store.bind(&json!({"checkout":checkout,"trusted":true}))?;
+        let task =
+            crate::project::open(&store, &json!({"checkout":checkout,"trusted":true}), None)?;
         let mut input =
             json!({"settings":{"mandatory":true,"policy":"verified"},"instructions":true});
         let preview = |input: &Value| preview_integration(&store, &task, input);

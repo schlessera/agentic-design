@@ -21,7 +21,7 @@ fn confirmed(input: &Value) -> bool {
 
 fn status(_: &mut Request) -> Result<Value> {
     Ok(json!({
-        "version":crate::SERVICE_PROTOCOL,
+        "version":crate::runtime::SERVICE_PROTOCOL,
         "releaseVersion":env!("CARGO_PKG_VERSION"),
         "pid":std::process::id()
     }))

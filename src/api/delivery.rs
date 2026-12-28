@@ -3,7 +3,7 @@ use super::{Operation, Request};
 use crate::{
     delivery::{self, Confirmed},
     implementation::{self, Progress},
-    model::{Task, arg},
+    model::{Task, arg, candidate},
     policy, project,
     status::ImplementationStatus,
 };
@@ -148,7 +148,7 @@ fn verify(r: &mut Request, task: &Task) -> Result<Value> {
         if completed.is_err() {
             let _ = store.update(&task.id, |t| {
                 if t.implementation.status() == Some(ImplementationStatus::Verifying) && t.implementation["runId"] == generation {
-                    implementation::block(t, "Verification interrupted or superseded. Inspect the patch before retrying.");
+                    candidate::block(t, "Verification interrupted or superseded. Inspect the patch before retrying.");
                 }
                 Ok(())
             });

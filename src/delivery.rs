@@ -5,132 +5,26 @@ use crate::logs::process::LoggedCommand;
 use crate::status::{
     CaseStatus, CheckStatus, EvidenceStatus, ImplementationStatus, PatchStatus, RevisionStatus,
 };
-use crate::verification::{self, Lease, Receipt, Registry, Requirement, check};
+use crate::verification::{self, Receipt, Registry, Requirement, check};
 use crate::{
-    model::{Revision, Task, arg, id},
+    checkout::{self, Tree, atomic, branch, entry, git, hash, tree, tree_hash, validate_path},
+    implementation,
+    model::{Revision, Task, arg, candidate, id},
+    runs::{self, Lease},
     source,
     store::Store,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::ErrorKind,
     os::unix::fs::PermissionsExt,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::Command,
 };
-
-type Tree = BTreeMap<String, String>;
-
-fn hash(data: impl AsRef<[u8]>) -> String {
-    format!("{:x}", Sha256::digest(data))
-}
-
-fn digest(file: &Path) -> Result<String> {
-    let mut sha = Sha256::new();
-    std::io::copy(&mut File::open(file)?, &mut sha)?;
-    Ok(format!("{:x}", sha.finalize()))
-}
-
-fn validate_path(path: &str) -> Result<()> {
-    ensure!(
-        !path.is_empty()
-            && Path::new(path)
-                .components()
-                .all(|c| matches!(c, Component::Normal(name) if name != ".git")),
-        "Unsafe patch path {path}"
-    );
-    Ok(())
-}
-
-// The manifest has exactly the same mode/hash representation as source::capture.
-// Keep links as metadata. An operation that would change a link is rejected.
-fn entry(path: &Path) -> Result<Option<String>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if meta.is_symlink() {
-        return Ok(Some(format!("link:{}", fs::read_link(path)?.display())));
-    }
-    ensure!(meta.is_file(), "Expected a file at {}", path.display());
-    Ok(Some(format!(
-        "{:o}:{}",
-        meta.permissions().mode() & 0o777,
-        digest(path)?
-    )))
-}
-
-pub(crate) fn tree(root: &Path) -> Result<Tree> {
-    fn visit(root: &Path, dir: &Path, files: &mut Tree) -> Result<()> {
-        for item in fs::read_dir(dir)? {
-            let item = item?;
-            let path = item.path();
-            let rel = path
-                .strip_prefix(root)?
-                .to_str()
-                .context("Non-UTF8 path in patch")?;
-            validate_path(rel)?;
-            if item.file_type()?.is_dir() {
-                visit(root, &path, files)?;
-            } else {
-                files.insert(
-                    rel.into(),
-                    entry(&path)?.context("Missing file in snapshot")?,
-                );
-            }
-        }
-        Ok(())
-    }
-    let mut files = Tree::new();
-    visit(root, root, &mut files)?;
-    Ok(files)
-}
-
-pub(crate) fn tree_hash(files: &Tree) -> Result<String> {
-    Ok(hash(serde_json::to_vec(files)?))
-}
-
-fn git(at: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = Command::new("git")
-        .args(["--no-optional-locks", "-C"])
-        .arg(at)
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .args(args)
-        .logged_output(args[0])?;
-    ensure!(
-        output.status.success(),
-        "git {} failed: {}",
-        args[0],
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(output.stdout)
-}
-
-pub fn branch(at: &Path) -> Result<String> {
-    Ok(
-        String::from_utf8(git(at, &["rev-parse", "--symbolic-full-name", "HEAD"])?)?
-            .trim()
-            .to_owned(),
-    )
-}
-
-pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("Missing delivery directory")?;
-    let mut f = tempfile::NamedTempFile::new_in(dir)?;
-    f.write_all(bytes)?;
-    f.as_file().sync_all()?;
-    f.persist(path)?;
-    File::open(dir)?.sync_all()?;
-    Ok(())
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,7 +99,7 @@ impl Plan {
     }
 
     fn verifying(&self) -> bool {
-        self.run_id.as_deref().is_some_and(verification::running)
+        self.run_id.as_deref().is_some_and(runs::running)
     }
 
     fn receipt(&self) -> &Receipt {
@@ -247,7 +141,7 @@ impl Plan {
         reviewed(store, task, &self.revision_id)?;
         let board = if self.candidate_id.is_some() {
             crate::policy::check_delivery(store, task, &self.revision_id)?;
-            crate::implementation::target(store, task, self.candidate_id.as_deref())?
+            implementation::target(store, task, self.candidate_id.as_deref())?
         } else {
             task.clone()
         };
@@ -273,7 +167,7 @@ impl Plan {
         let gaps = board.gaps();
         ensure!(gaps.is_empty(), "Outstanding reviews: {}", gaps.join(", "));
         if self.candidate_id.is_some() {
-            let gaps = crate::implementation::gaps(task);
+            let gaps = candidate::gaps(task);
             ensure!(
                 gaps.is_empty(),
                 "Outstanding implementation checks: {}",
@@ -281,7 +175,7 @@ impl Plan {
             );
         } else {
             ensure!(
-                !crate::implementation::requires_candidate(task),
+                !implementation::requires_candidate(task),
                 "Request and verify an implementation before delivery."
             );
         }
@@ -346,7 +240,7 @@ impl Inputs {
         ensure!(
             tree_hash(&tree(&self.base)?)? == plan.before
                 && tree_hash(&tree(&self.result)?)? == plan.after
-                && digest(&self.dir.join("design.patch"))? == plan.design_hash,
+                && source::digest(&self.dir.join("design.patch"))? == plan.design_hash,
             "The reviewed source, base or patch changed. Review a new revision."
         );
         Ok(())
@@ -413,13 +307,13 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     let candidate = input["candidateId"].as_str();
     let projected;
     let board = if candidate.is_some() {
-        projected = crate::implementation::target(store, task, candidate)?;
+        projected = implementation::target(store, task, candidate)?;
         &projected
     } else {
         task
     };
     let r = reviewed(store, board, candidate.unwrap_or(rid))?;
-    let registry = if candidate.is_none() && crate::implementation::requires_candidate(task) {
+    let registry = if candidate.is_none() && implementation::requires_candidate(task) {
         None
     } else {
         Registry::load(store, board, rid, &r.id)?
@@ -433,7 +327,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     );
     let attempt = r.attempt.as_deref().context("No reviewed build")?;
     let original = store.root(task).join(attempt).join("changes.patch");
-    let design_hash = digest(&original)?;
+    let design_hash = source::digest(&original)?;
     let patch_id = hash(serde_json::to_vec(&(
         &task.id,
         rid,
@@ -499,7 +393,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     let patch = paths.dir.join("design.patch");
     source::diff(&paths.base, &paths.result, &patch)?;
     ensure!(
-        digest(&patch)? == design_hash,
+        source::digest(&patch)? == design_hash,
         "This source no longer matches the reviewed patch"
     );
     let plan = Plan {
@@ -861,8 +755,6 @@ fn capture_destination(plan: &Plan, work: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) use verification::{busy as verify_busy, cancel_task};
-
 pub(crate) struct Run {
     lease: Lease,
     task: Task,
@@ -881,7 +773,7 @@ pub(crate) fn start_verification(
     input: &Value,
     private: bool,
 ) -> Result<(Value, Run)> {
-    let _guard = checkout_lock(store, task)?;
+    let _guard = checkout::lock(&store.home, &task.checkout)?;
     let current = store.get(&task.id)?;
     ensure!(current.checkout == task.checkout, "Destination changed");
     let (paths, mut plan) = Inputs::load(store, &current, input)?;
@@ -963,7 +855,7 @@ impl Run {
         edit: impl FnOnce(&mut Receipt),
         finish: bool,
     ) -> Result<Option<Value>> {
-        let _guard = checkout_lock(store, &self.task)?;
+        let _guard = checkout::lock(&store.home, &self.task.checkout)?;
         self.lease.current()?;
         let (paths, mut plan) =
             Inputs::load(store, &self.task, &json!({"patchId":self.plan.patch_id}))?;
@@ -1092,7 +984,7 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
         .chain(run.diagnostics.iter().map(|argv| (None, argv.as_slice())));
     let mut checks = checks.peekable();
     while let Some((requirement, argv)) = checks.next() {
-        let mut item = run.lease.execute(store, &work, &logs, requirement, argv)?;
+        let mut item = verification::execute(&run.lease, store, &work, &logs, requirement, argv)?;
         let mut issue = None;
         for &(path, expected) in &protected {
             if entry(&work.join(path))?.as_ref() != expected {
@@ -1330,7 +1222,7 @@ fn store_before(paths: &Inputs, plan: &Plan) -> Result<()> {
             fs::create_dir_all(target.parent().unwrap())?;
             atomic(&target, &fs::read(paths.base.join(&edit.path))?)?;
             ensure!(
-                Some(digest(&target)?.as_str()) == edit.before.as_deref().map(contents),
+                Some(source::digest(&target)?.as_str()) == edit.before.as_deref().map(contents),
                 "Missing original contents for {}",
                 edit.path
             );
@@ -1400,7 +1292,7 @@ fn write(store: &Store, task: &Task, paths: &Inputs, plan: &mut Plan, undo: bool
             );
         }
         if let Some(run) = plan.run_id.take() {
-            verification::cancel(&run);
+            runs::cancel(&run);
         }
         plan.destination_checks = Receipt::default();
         plan.operation_id = Some(id());
@@ -1509,7 +1401,10 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
         && pos == Position::Before
         && !active;
     let patch = paths.dir.join("design.patch");
-    ensure!(digest(&patch)? == plan.design_hash, "Stored patch changed");
+    ensure!(
+        source::digest(&patch)? == plan.design_hash,
+        "Stored patch changed"
+    );
     let (feature, disputed, unfinished) = feature(plan, paths).unwrap_or_else(|err| {
         (
             String::new(),
@@ -1570,33 +1465,27 @@ fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool
     Ok(v)
 }
 
-pub(crate) struct CheckoutGuard(File);
-
-impl Drop for CheckoutGuard {
-    fn drop(&mut self) {
-        // A concurrent fork may briefly retain the same file description.
-        // Closing our descriptor alone would then leave the lock held.
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
-}
-
-pub(crate) fn checkout_lock(store: &Store, task: &Task) -> Result<CheckoutGuard> {
-    let locks = store.home.join("checkout-locks");
-    fs::create_dir_all(&locks)?;
-    let lock = File::create(locks.join(hash(task.checkout.as_os_str().as_encoded_bytes())))?;
-    // Acquire before opening a Store transaction. Serialize normal overlaps
-    // with an automatic refresh instead of spuriously rejecting the write.
-    fs2::FileExt::lock_exclusive(&lock).context("Cannot lock this checkout")?;
-    Ok(CheckoutGuard(lock))
-}
-
 pub fn status(store: &Store, task: &Task, patch_id: &str) -> Result<Value> {
-    let _guard = checkout_lock(store, task)?;
+    let _guard = checkout::lock(&store.home, &task.checkout)?;
     let current = store.get(&task.id)?;
     ensure!(current.checkout == task.checkout, "Destination changed");
     let task = &current;
     let (paths, plan) = Inputs::load(store, task, &json!({"patchId":patch_id}))?;
     report(store, task, &plan, &paths, true)
+}
+
+// A verdict can be the last outstanding requirement. Re-read the same
+// delivery journal as Apply without running project code or issuing a write.
+pub fn refresh_readiness(store: &Store, task: &Task) -> Result<()> {
+    let info = &task.implementation;
+    if candidate::active(task)
+        && info.status() != Some(ImplementationStatus::Verifying)
+        && let Some(id) = info["patchId"].as_str()
+    {
+        let report = status(store, task, id)?;
+        implementation::record(store, task, implementation::Progress::Reviewed, &report)?;
+    }
+    Ok(())
 }
 
 // A Git revert advances HEAD and can leave unrelated work in place. Check
@@ -1893,11 +1782,11 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
             let gaps = task.gaps();
             ensure!(gaps.is_empty(), "Outstanding reviews: {}", gaps.join(", "));
             ensure!(
-                candidate.is_some() || !crate::implementation::requires_candidate(task),
+                candidate.is_some() || !implementation::requires_candidate(task),
                 "Choose a reviewed implementation candidate"
             );
         }
-        projected = crate::implementation::target(store, task, candidate.as_deref())?;
+        projected = implementation::target(store, task, candidate.as_deref())?;
         board = &projected;
         reviewed(store, board, candidate.as_deref().unwrap_or(rid))?
     };
@@ -1918,8 +1807,8 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
 }
 
 // Hold the checkout and re-read the task, which may have moved while waiting.
-fn current(store: &Store, task: &Task) -> Result<(CheckoutGuard, Task)> {
-    let guard = checkout_lock(store, task)?;
+fn current(store: &Store, task: &Task) -> Result<(checkout::Guard, Task)> {
+    let guard = checkout::lock(&store.home, &task.checkout)?;
     let current = store.get(&task.id)?;
     ensure!(current.checkout == task.checkout, "Destination changed");
     Ok((guard, current))
@@ -1939,10 +1828,10 @@ pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         reviewed(store, task, design)?;
         let candidate = input["candidateId"].as_str();
         ensure!(
-            candidate.is_some() || !crate::implementation::requires_candidate(task),
+            candidate.is_some() || !implementation::requires_candidate(task),
             "Register checks for the reviewed implementation candidate"
         );
-        let board = crate::implementation::target(store, task, candidate)?;
+        let board = implementation::target(store, task, candidate)?;
         let target = candidate.unwrap_or(design);
         reviewed(store, &board, target)?;
         Registry::register(store, &board, design, target, input)
@@ -1978,7 +1867,7 @@ pub fn cancel_patch(store: &Store, task: &Task, input: &Value, private: bool) ->
         "Verification is no longer current"
     );
     store.participant(&task.id, private, input["claimId"].as_str(), |_| {
-        verification::cancel(run);
+        runs::cancel(run);
         Ok(())
     })?;
     report(store, &store.get(&task.id)?, &plan, &paths, private)
@@ -2071,7 +1960,8 @@ mod tests {
         fs::write(&picker, unfinished)?;
         fs::write(checkout.join("private.txt"), "unrelated\n")?;
         let store = Store::open(root.join("home"), 0)?;
-        let mut task = store.bind(&json!({"trusted":true,"checkout":checkout}))?;
+        let mut task =
+            crate::project::open(&store, &json!({"trusted":true,"checkout":checkout}), None)?;
         let baseline = store.snapshot(&task, &task.revisions[0]);
         let mut revision = Revision::draft("1b".into(), Some(task.revisions[0].id.clone()));
         let rid = revision.id.clone();
@@ -2130,7 +2020,7 @@ mod tests {
         task.revisions.push(revision);
         task.revisions.push(candidate);
         task.locked_id = Some(rid.clone());
-        crate::implementation::test_adopt(&mut task, &cid);
+        candidate::test_adopt(&mut task, &cid);
         store.update(&task.id, |t| {
             *t = task.clone();
             Ok(())

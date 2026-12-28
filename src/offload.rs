@@ -97,7 +97,7 @@ impl Target {
             }
         }
         cmd.arg("--experimental-strip-types")
-            .arg(crate::worker("scripts/network-offload.ts"));
+            .arg(crate::runtime::worker("scripts/network-offload.ts"));
         Ok(cmd)
     }
 
@@ -123,7 +123,7 @@ impl Target {
                     && store.get(&task.id)?.revisions[0].id == task.revisions[0].id,
                 "The draft belongs to an earlier baseline"
             );
-            crate::refresh::ensure_current(store, task)?;
+            crate::freshness::ensure_current(store, task)?;
         }
         crate::source::verify_projection(
             &store.working_copy(task, revision),

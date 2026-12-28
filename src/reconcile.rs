@@ -4,7 +4,6 @@
 use crate::logs::process::LoggedCommand;
 use crate::status::{CaseStatus, EventStatus, Flow, ReconciliationStatus, RevisionStatus};
 use crate::{
-    delivery,
     model::{Case, Event, Revision, Task, arg, id},
     source,
     store::Store,
@@ -159,7 +158,7 @@ pub fn feature(store: &Store, task: &Task, private: bool) -> Result<Value> {
             && let Ok(r) = t.revision(lock)
         {
             let mut active = reference(store, &t, r, private);
-            active["cases"] = store.view(&t, false)?["cases"].take();
+            active["cases"] = json!(store.cases(&t));
             if t.reconciliation["revisionId"] == *lock {
                 active["patchId"] = t.reconciliation["patchId"].clone();
             }
@@ -319,7 +318,7 @@ fn snapshot(store: &Store, t: &Task) -> Result<Value> {
         manifest == stored
             && manifest["head"] == t.head
             && manifest["index"] == t.index
-            && delivery::branch(&t.checkout)? == t.branch,
+            && crate::checkout::branch(&t.checkout)? == t.branch,
         "Delivery target changed. Refresh its source first."
     );
     Ok(
@@ -515,7 +514,7 @@ pub fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
                     );
                 } else {
                     let board = proposal_task(&owner, &key)?;
-                    entry["cases"] = store.view(&board, false)?["cases"].take();
+                    entry["cases"] = json!(store.cases(&board));
                 }
             }
         }
@@ -656,7 +655,7 @@ fn decide(
     if private {
         store.claimed(owner, input["claimId"].as_str(), None, |_| Ok(()))?;
     }
-    let _guard = delivery::checkout_lock(store, &owner_task)?;
+    let _guard = crate::checkout::lock(&store.home, &owner_task.checkout)?;
     store.update_pair(owner, contributor, change)
 }
 

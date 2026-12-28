@@ -1,9 +1,13 @@
 mod api;
 mod build_pool;
 mod catalog;
+mod checkout;
 mod ci;
+mod client;
 mod container;
 mod delivery;
+mod dispatch;
+mod freshness;
 mod hosts;
 mod implementation;
 mod jobs;
@@ -12,6 +16,7 @@ mod model;
 mod network;
 mod offload;
 mod origin;
+mod packages;
 mod policy;
 mod portable;
 mod project;
@@ -20,6 +25,9 @@ mod references;
 mod refresh;
 mod remote_build;
 mod render_pool;
+mod rounds;
+mod runs;
+mod runtime;
 mod scope;
 mod server;
 mod service;
@@ -28,22 +36,24 @@ mod status;
 mod storage;
 mod store;
 mod verification;
-mod workflow;
+mod view;
 mod write_scope;
 
 use anyhow::{Context, Result, bail, ensure};
+use client::{
+    Endpoint, confirmed, drain_service, prompt, running, service_unlocked, shutdown_complete, start,
+};
+use runtime::{design_home, root, worker};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     time::{Duration, Instant},
 };
-
-const SERVICE_PROTOCOL: u64 = 1;
 
 const HELP: &str = r#"Agentic Design
   design --version                 Print the installed release version
@@ -115,82 +125,6 @@ Operations
 Set DESIGN_HOME for an isolated local store. Only trust checkouts whose code you
 authorize to run. Delivery requires separate approval."#;
 
-pub fn root() -> PathBuf {
-    if let Some(dir) = env::var_os("DESIGN_ROOT") {
-        return dir.into();
-    }
-    if let Ok(exe) = env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        for dir in [parent.join("runtime"), parent.join("../runtime")] {
-            if dir.join("web/dist/index.html").is_file() {
-                return dir;
-            }
-        }
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-// Node refuses TypeScript entry points inside node_modules. The npm package
-// ships compiled JavaScript, while source and standalone installs use .ts.
-pub fn worker(script: &str) -> PathBuf {
-    let path = root().join(script);
-    if !Path::new(script).is_absolute()
-        && path.extension().is_some_and(|ext| ext == "ts")
-        && !path.exists()
-    {
-        let compiled = path.with_extension("js");
-        if compiled.is_file() {
-            return compiled;
-        }
-    }
-    path
-}
-
-#[derive(Deserialize)]
-struct Endpoint {
-    port: u16,
-    token: String,
-}
-
-impl Endpoint {
-    fn request(&self, op: &str, input: &Value) -> Result<Value> {
-        ensure!(
-            op.chars().all(|c| c.is_ascii_alphabetic() || c == '.'),
-            "Invalid operation"
-        );
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(if op == "service.status" {
-                2
-            } else {
-                700
-            })))
-            .build()
-            .new_agent();
-        let mut reply = agent
-            .post(format!("http://127.0.0.1:{}/api/{op}", self.port))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(
-                "x-design-request-id",
-                logs::request_id().unwrap_or_else(model::id),
-            )
-            .send_json(input)?;
-        let value: Value = reply
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_json()?;
-        ensure!(
-            reply.status().is_success(),
-            "{}",
-            value["error"].as_str().unwrap_or("Operation failed")
-        );
-        Ok(value)
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Candidate {
@@ -214,14 +148,6 @@ impl Candidate {
             self.mode
         )
     }
-}
-
-fn prompt(question: &str) -> Result<String> {
-    println!("{question}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    Ok(line.trim().to_owned())
 }
 
 fn resume(service: &Endpoint, task_id: &str) -> Result<()> {
@@ -277,127 +203,11 @@ fn resume(service: &Endpoint, task_id: &str) -> Result<()> {
     Ok(())
 }
 
-fn running(home: &Path) -> Option<(Endpoint, Value)> {
-    let ep: Endpoint = serde_json::from_slice(&fs::read(home.join("service.json")).ok()?).ok()?;
-    let status = ep.request("service.status", &json!({})).ok()?;
-    Some((ep, status))
-}
-
-// The endpoint is removed before the service drops its store and releases
-// the single-instance lock. An immediate restart needs both to be gone.
-fn shutdown_complete(home: &Path) -> io::Result<bool> {
-    Ok(!home.join("service.json").try_exists()? && service_unlocked(home)?)
-}
-
-fn service_unlocked(home: &Path) -> io::Result<bool> {
-    let lock = match fs::File::open(home.join("service.lock")) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
-        Err(e) => return Err(e),
-    };
-    match fs2::FileExt::try_lock_shared(&lock) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-// Never auto-start a service just to drain it. A launcher may already be
-// between taking startup.lock and publishing service.json. Foreground serve
-// takes only service.lock, so check both before reporting an idle machine.
-fn drain_service(home: &Path) -> Result<Value> {
-    let startup = fs::File::create(home.join("startup.lock"))?;
-    match fs2::FileExt::try_lock_exclusive(&startup) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-            return Ok(json!({"ready":false,"reason":"Service is starting"}));
-        }
-        Err(e) => return Err(e.into()),
-    }
-    if let Some(ep) = compatible_service(home)? {
-        return ep.request("service.drain", &json!({}));
-    }
-    if service_unlocked(home)? {
-        return Ok(json!({"ready":true}));
-    }
-    Ok(json!({"ready":false,"reason":"Service is starting or stopping"}))
-}
-
-fn compatible_service(home: &Path) -> Result<Option<Endpoint>> {
-    let Some((ep, status)) = running(home) else {
-        return Ok(None);
-    };
-    let version = status["releaseVersion"].as_str().unwrap_or("unknown");
-    ensure!(
-        version == env!("CARGO_PKG_VERSION") && status["version"] == SERVICE_PROTOCOL,
-        "Running service version {version} (protocol {}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
-        status["version"],
-        env!("CARGO_PKG_VERSION")
-    );
-    Ok(Some(ep))
-}
-
-fn start(home: &Path) -> Result<Endpoint> {
-    if let Some(ep) = compatible_service(home)? {
-        return Ok(ep);
-    }
-    ensure!(
-        env::var("DESIGN_PI_MANAGED").as_deref() != Ok("workspace"),
-        "The workspace Pi service stopped"
-    );
-    let start = fs::File::create(home.join("startup.lock"))?;
-    fs2::FileExt::lock_exclusive(&start)?;
-    if let Some(ep) = compatible_service(home)? {
-        return Ok(ep);
-    }
-    network::check_start(home)?;
-    let log = logs::process::JobOutput::open(&home.join("service.log"))?;
-    log.trim();
-    let mut child = Command::new(env::current_exe()?)
-        .arg("serve")
-        .env_remove("DESIGN_REQUEST_ID")
-        .env("DESIGN_HOME", home)
-        .current_dir(home)
-        .stdin(Stdio::null())
-        .stdout(log.writer()?)
-        .stderr(log.writer()?)
-        .process_group(0)
-        .spawn()?;
-    let since = Instant::now();
-    loop {
-        if let Some(ep) = compatible_service(home)? {
-            return Ok(ep);
-        }
-        ensure!(
-            child.try_wait()?.is_none() && since.elapsed() < Duration::from_secs(10),
-            "Service failed to start. See {}",
-            home.join("service.log").display()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 fn json_input(raw: &str) -> Result<Value> {
     Ok(if raw == "-" {
         serde_json::from_reader(io::stdin())?
     } else {
         serde_json::from_str(raw)?
-    })
-}
-
-fn confirmed(action: &str) -> Result<bool> {
-    let answer = prompt(&format!("{action} Type yes to confirm."))?;
-    if answer.eq_ignore_ascii_case("yes") {
-        Ok(true)
-    } else {
-        println!("Canceled.");
-        Ok(false)
-    }
-}
-
-fn design_home() -> Option<PathBuf> {
-    env::var_os("DESIGN_HOME").map(PathBuf::from).or_else(|| {
-        env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share/agentic-design"))
     })
 }
 
@@ -963,18 +773,4 @@ fn task_link(home: &Path, task: &Value, local: &str, options: &Value) -> Value {
     eprintln!("Kept the local link. {reason}");
     fallback["link"]["message"] = json!(reason);
     fallback
-}
-
-#[test]
-fn updater_checks_both_startup_paths_before_an_endpoint_exists() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    for name in ["startup.lock", "service.lock"] {
-        let lock = fs::File::create(home.path().join(name))?;
-        fs2::FileExt::lock_exclusive(&lock)?;
-        assert_eq!(drain_service(home.path())?["ready"], false);
-        fs2::FileExt::unlock(&lock)?;
-    }
-    assert_eq!(drain_service(home.path())?["ready"], true);
-    assert!(!home.path().join("service.json").exists());
-    Ok(())
 }

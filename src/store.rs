@@ -1,7 +1,7 @@
-use crate::status::{EventStatus, RefreshStatus, RevisionStatus};
+use crate::status::{EventStatus, RevisionStatus};
 use crate::{
-    model::{Observation, Revision, Task, WorkingCopy, arg, id},
-    source,
+    model::{Event, Observation, Revision, Task, arg, candidate, id},
+    runs, source,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -16,7 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PERMISSIONS: [&str; 2] = ["preview", "review"];
 const LEASE: Duration = Duration::from_secs(30);
 
 struct Link {
@@ -25,23 +24,6 @@ struct Link {
     last_seen: Instant,
     dispatched: Option<(String, Instant)>,
     offers: HashSet<String>,
-}
-
-/// A new working copy, made before the transaction that gives it to a
-/// revision. Removed if no revision takes it.
-pub(crate) struct Editor {
-    copy: WorkingCopy,
-    from: PathBuf,
-    dir: PathBuf,
-    taken: bool,
-}
-
-impl Drop for Editor {
-    fn drop(&mut self) {
-        if !self.taken {
-            let _ = fs::remove_dir_all(&self.dir);
-        }
-    }
 }
 
 fn fingerprint(value: &str) -> String {
@@ -157,6 +139,13 @@ fn save(db: &Connection, task: &Task) -> Result<()> {
     Ok(())
 }
 
+// A saved task never keeps an implementation request for a changed design.
+fn retire_stale(task: &mut Task) {
+    if candidate::invalidate(task) {
+        runs::cancel_task(&task.id);
+    }
+}
+
 impl Store {
     pub fn open(home: PathBuf, port: u16) -> Result<Self> {
         fs::create_dir_all(home.join("tasks"))?;
@@ -203,8 +192,8 @@ impl Store {
         };
         for key in store.ids()? {
             store.update(&key, |t| {
-                crate::hosts::recover(t);
-                crate::implementation::recover(t);
+                t.release_pi();
+                candidate::recover(t);
                 for r in &mut t.revisions {
                     if r.status == RevisionStatus::Building {
                         r.status = RevisionStatus::Interrupted;
@@ -223,7 +212,7 @@ impl Store {
         self.update(key, |t| {
             if t.workspace_pi && t.marker == marker {
                 self.links.lock().unwrap().remove(key);
-                crate::hosts::recover(t);
+                t.release_pi();
             }
             Ok(())
         })
@@ -252,7 +241,7 @@ impl Store {
     pub fn get(&self, task: &str) -> Result<Task> {
         let db = self.db.lock().unwrap();
         let mut current = load(&db, task)?;
-        if crate::implementation::expire(&mut current) {
+        if candidate::expire(&mut current) {
             save(&db, &current)?;
         }
         Ok(current)
@@ -284,7 +273,7 @@ impl Store {
         );
         for mut other in others(&tx, key)? {
             if unlink(&mut other) {
-                crate::implementation::invalidate(&mut other);
+                retire_stale(&mut other);
                 save(&tx, &other)?;
             }
         }
@@ -330,7 +319,7 @@ impl Store {
         let tx = db.transaction()?;
         let mut t = load(&tx, task)?;
         let result = change(&mut t)?;
-        crate::implementation::invalidate(&mut t);
+        retire_stale(&mut t);
         save(&tx, &t)?;
         tx.commit()?;
         Ok(result)
@@ -347,8 +336,8 @@ impl Store {
         let tx = db.transaction()?;
         let (mut a, mut b) = (load(&tx, first)?, load(&tx, second)?);
         let result = change(&mut a, &mut b)?;
-        crate::implementation::invalidate(&mut a);
-        crate::implementation::invalidate(&mut b);
+        retire_stale(&mut a);
+        retire_stale(&mut b);
         save(&tx, &a)?;
         save(&tx, &b)?;
         tx.commit()?;
@@ -519,434 +508,6 @@ impl Store {
         )
     }
 
-    pub fn bind(&self, input: &Value) -> Result<Task> {
-        self.bind_for_thread(input, None)
-    }
-
-    pub fn bind_for_thread(&self, input: &Value, thread: Option<&str>) -> Result<Task> {
-        ensure!(
-            input["trusted"] == true,
-            "Project execution requires explicit trust"
-        );
-        let checkout = Path::new(arg(input, "checkout")?).canonicalize()?;
-        let mut config = input.clone();
-        let automation = crate::policy::resolve(&self.home, &checkout, input)?;
-        config["policy"] = automation["delegationPolicy"].clone();
-        let mut t = Task::new(&config, checkout, String::new(), String::new())?;
-        t.auto_origin = thread.and_then(|id| crate::origin::binding(&self.home, &t, id));
-        t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
-        t.automation = automation;
-        let dir = self.root(&t);
-        fs::create_dir(&dir)?;
-        let rev = dir.join(&t.revisions[0].id);
-        fs::create_dir(&rev)?;
-        if t.standalone {
-            source::copy_tree(&t.checkout, &rev.join("source"))?;
-            t.head = "standalone".into();
-            self.insert(&t)?;
-            return Ok(t);
-        }
-        let result = source::capture(&t.checkout, &rev.join("source"));
-        let manifest = match result {
-            Ok(m) => m,
-            Err(error) => {
-                let _ = fs::remove_dir_all(dir);
-                return Err(error);
-            }
-        };
-        fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-        t.input_scope = crate::scope::Scope::initial(&mut t, &rev.join("source"), &manifest);
-        t.head = manifest.head;
-        t.branch = crate::delivery::branch(&t.checkout)?;
-        t.index = manifest.index;
-        self.insert(&t)?;
-        Ok(t)
-    }
-
-    fn reservation(&self, t: &Task, r: &Revision) -> Result<Value> {
-        let mut reply = json!({"id":r.id,"label":r.label,"status":r.status});
-        r.describe_review(&mut reply);
-        if r.status == RevisionStatus::Pending {
-            let obs = r
-                .observations
-                .iter()
-                .find(|o| o.kind == "render" && Some(&o.attempt) == r.attempt.as_ref())
-                .context("Missing review render")?;
-            if let Some(screen) = r.observations.iter().find(|o| {
-                o.kind == "render"
-                    && o.attempt == obs.attempt
-                    && o.context.get("view") == Some(&json!("screen"))
-            }) {
-                reply["screenImagePath"] = json!(self.image(t, screen)?);
-                reply["screenObservationId"] = json!(screen.id);
-            }
-            reply["observationId"] = json!(obs.id);
-            reply["imagePath"] = json!(self.image(t, obs)?);
-            reply["diffPath"] = json!(self.root(t).join(&obs.attempt).join("changes.patch"));
-        } else if r.editable() {
-            reply["dir"] = json!(self.working_copy(t, r));
-            if let Some(scope) = r.working_copy.as_ref().and_then(|c| c.scope.as_ref()) {
-                reply["inputScope"] = json!(scope);
-            }
-            reply["editorId"] = json!(r.working_copy.as_ref().map_or(&r.id, |c| &c.id));
-        }
-        Ok(reply)
-    }
-
-    pub(crate) fn resume_reserved(
-        &self,
-        task: &mut Task,
-        rid: &str,
-        claim: Option<&str>,
-        ready: &mut Vec<Editor>,
-    ) -> Result<Value> {
-        let r = task.revision(rid)?;
-        match self.replacement(task, r, claim) {
-            Some(from) => self.replace_editor(task, rid, claim, from, ready),
-            None => self.reservation(task, r),
-        }
-    }
-
-    /// The source for a new working copy, if this one cannot be continued.
-    fn replacement(&self, task: &Task, r: &Revision, claim: Option<&str>) -> Option<PathBuf> {
-        let owner = r.working_copy.as_ref().and_then(|d| d.owner.as_deref());
-        if r.status == RevisionStatus::Pending {
-            // A lost review image cannot authorize a reveal. Rebuild the
-            // sealed input, even if an old editor has since changed the draft.
-            self.reservation(task, r)
-                .is_err()
-                .then(|| self.snapshot(task, r))
-        } else if r.editable() && owner != claim {
-            // A disconnected agent may still have an editor or command open
-            // in the old directory. Keep its saved edits, then isolate writes.
-            Some(self.working_copy(task, r))
-        } else {
-            None
-        }
-    }
-
-    /// Make the working copies that `resume_reserved` will need. The copy can
-    /// take long, so call this before the transaction. It checks each again.
-    pub(crate) fn replacements(
-        &self,
-        task: &Task,
-        ids: &[String],
-        claim: Option<&str>,
-    ) -> Result<Vec<Editor>> {
-        let mut ready = Vec::new();
-        for rid in ids {
-            let r = task.revision(rid)?;
-            if let Some(from) = self.replacement(task, r, claim) {
-                ready.push(self.copy_editor(task, r, claim, from)?);
-            }
-        }
-        Ok(ready)
-    }
-
-    /// The same for `record_review`, which corrects a design that failed.
-    pub(crate) fn correction(
-        &self,
-        task: &Task,
-        input: &Value,
-        claim: Option<&str>,
-    ) -> Vec<Editor> {
-        let failed = input["passed"] == false || input["screenPassed"] == false;
-        input["revisionId"]
-            .as_str()
-            .filter(|rid| failed && !crate::implementation::current(task, rid))
-            .and_then(|rid| task.revision(rid).ok())
-            .filter(|r| r.status == RevisionStatus::Pending && !r.refreshed && r.label != "Current")
-            // The transaction explains why a review is not possible.
-            .and_then(|r| {
-                self.copy_editor(task, r, claim, self.snapshot(task, r))
-                    .ok()
-            })
-            .into_iter()
-            .collect()
-    }
-
-    pub fn record_review(
-        &self,
-        task: &mut Task,
-        input: &Value,
-        claim: Option<&str>,
-        ready: &mut Vec<Editor>,
-    ) -> Result<Value> {
-        let rid = arg(input, "revisionId")?;
-        let mut reply = task.review(input)?;
-        if reply["status"] == RevisionStatus::Failed {
-            if crate::implementation::current(task, rid) {
-                // A failed visual review still refers to a sealed candidate.
-                // Preserve it as the parent of an explicit, budgeted repair.
-                let revision = task.edit(rid)?;
-                revision.status = RevisionStatus::Rejected;
-                let finding = revision.error.clone().context("Missing review finding")?;
-                task.implementation["attempt"] = json!(revision.attempt);
-                crate::implementation::block(task, &finding);
-                reply["nextAction"] = json!("implementation.repair");
-                return Ok(reply);
-            }
-            // Correct the exact source the agent saw. Late edits to the
-            // previous working directory must not sneak into the retry.
-            let from = self.snapshot(task, task.revision(rid)?);
-            let patch = from.with_file_name("changes.patch");
-            task.edit(rid)?.rejected_digest = Some(source::digest(&patch)?);
-            reply["correction"] = self.replace_editor(task, rid, claim, from, ready)?;
-        }
-        Ok(reply)
-    }
-
-    fn copy_editor(
-        &self,
-        task: &Task,
-        r: &Revision,
-        claim: Option<&str>,
-        from: PathBuf,
-    ) -> Result<Editor> {
-        let copy = WorkingCopy {
-            scope: r.working_copy.as_ref().and_then(|c| c.scope.clone()),
-            id: id(),
-            owner: claim.map(String::from),
-        };
-        let dir = self.root(task).join(&copy.id);
-        fs::create_dir(&dir)?;
-        let editor = Editor {
-            copy,
-            from,
-            dir,
-            taken: false,
-        };
-        source::project(
-            &editor.from,
-            &editor.dir.join("source"),
-            editor.copy.scope.as_ref(),
-        )?;
-        Ok(editor)
-    }
-
-    fn replace_editor(
-        &self,
-        task: &mut Task,
-        rid: &str,
-        claim: Option<&str>,
-        from: PathBuf,
-        ready: &mut Vec<Editor>,
-    ) -> Result<Value> {
-        let r = task.revision(rid)?;
-        let scope = r.working_copy.as_ref().and_then(|c| c.scope.as_ref());
-        let mut editor = match ready
-            .iter()
-            .position(|e| e.from == from && e.copy.scope.as_ref() == scope)
-        {
-            Some(n) => ready.swap_remove(n),
-            None => self.copy_editor(task, r, claim, from)?,
-        };
-        editor.taken = true;
-        let r = task.edit(rid)?;
-        if r.status == RevisionStatus::Pending {
-            r.status = RevisionStatus::Interrupted;
-            r.error = Some("Review image unavailable. Rebuild this revision.".into());
-        }
-        // Even a partially reviewed attempt needs both views inspected
-        // again after a correction or a missing-image rebuild.
-        r.preview = None;
-        r.screen_preview = None;
-        r.review = None;
-        r.screen_review = None;
-        r.note = None;
-        r.screen_note = None;
-        r.host = None;
-        r.working_copy = Some(editor.copy.clone());
-        self.reservation(task, task.revision(rid)?)
-    }
-
-    // Allocate all labels in the receipt transaction. Copying a large checkout
-    // must not block other listeners. A retried reservation can finish any
-    // missing copies after a crash, without consuming another round or budget.
-    pub fn reserve_round(
-        &self,
-        task: &str,
-        event_id: &str,
-        claim: Option<&str>,
-        input: &Value,
-    ) -> Result<Value> {
-        let (snapshot, ids) = self.claimed(task, claim, None, |t| {
-            let e = t
-                .events
-                .iter()
-                .find(|e| e.id == event_id)
-                .context("Unknown event in task")?
-                .clone();
-            ensure!(
-                e.kind != "question" && e.reply.is_none(),
-                "This request is for discussion only"
-            );
-            ensure!(
-                e.kind != "implement",
-                "Use implementation.reserve for this request"
-            );
-            ensure!(
-                !matches!(e.kind.as_str(), "verify" | "recheck"),
-                "This event needs verification, not a new round"
-            );
-            t.received(event_id, claim)?;
-            let mut ids = e.slots();
-            let requested = input["count"].as_u64().map(|n| n as usize);
-            if let Some(n) = requested {
-                ensure!(
-                    (1..=26).contains(&n) && e.count.is_none_or(|v| v == n),
-                    "Count differs from the saved request"
-                );
-            }
-            if ids.is_empty() {
-                let count = requested.or(e.count).unwrap_or(1);
-                ensure!((1..=26).contains(&count), "Choose 1 to 26 alternatives");
-                let refinement = e.case_id.is_some();
-                // A stale parent could turn a sibling added during refresh
-                // into a deletion, even if it is outside this editor's scope.
-                let current = &t.revisions[0].id;
-                let usable = |r: &Revision| {
-                    r.role != "implementation" && !r.superseded && (&r.id == current || r.base_id.as_ref() == Some(current))
-                };
-                let base = if refinement {
-                    t.revision(
-                        t.locked_id
-                            .as_deref()
-                            .context("Lock a direction before state work")?,
-                    )?
-                } else if let Some(rid) = input["baseId"]
-                    .as_str()
-                    .or(e.revision_id.as_deref())
-                    .or_else(|| e.references.first()?.get("revisionId")?.as_str())
-                {
-                    let r = t.revision(rid)?;
-                    ensure!(r.visible(), "Base revision is not available");
-                    r
-                } else {
-                    t.revisions
-                        .iter()
-                        .rev()
-                        .find(|r| r.visible() && usable(r))
-                        .unwrap_or(&t.revisions[0])
-                };
-                ensure!(
-                    usable(base) && t.refresh.status() != Some(RefreshStatus::Building),
-                    "The source or direction changed. Choose the refreshed revision as baseId before reserving a round."
-                );
-                let (parent, prior_label) = (base.id.clone(), base.label.clone());
-                let round = t
-                    .revisions
-                    .iter()
-                    .filter_map(|r| crate::workflow::round_number(&r.label))
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                if !refinement && !t.automation.is_null() {
-                    crate::policy::reserve(&mut t.automation, count, t.decision == "agent")?;
-                }
-                for n in 0..count {
-                    let label = if refinement {
-                        prior_label.clone()
-                    } else {
-                        format!("{round}{}", (b'a' + n as u8) as char)
-                    };
-                    let mut r = Revision::draft(label, Some(parent.clone()));
-                    r.references = e.references.clone();
-                    r.base_id = Some(t.revisions[0].id.clone());
-                    r.case_id = e.case_id.clone();
-                    if refinement {
-                        r.previous_id = Some(parent.clone());
-                    }
-                    let info = &input["directions"][n];
-                    r.title = info["title"].as_str().map(String::from);
-                    r.intent = info["intent"].as_str().map(String::from);
-                    r.views = vec!["component".into()];
-                    if info["screen"] == true
-                        || t.view == "screen"
-                        || input["requireScreen"] == true
-                    {
-                        r.views.push("screen".into())
-                    }
-                    ids.push(r.id.clone());
-                    t.revisions.push(r);
-                }
-                let event = t.events.iter_mut().find(|e| e.id == event_id).unwrap();
-                event.result_ids = ids.clone();
-                event.result_id = ids.first().cloned();
-                event.count = Some(count);
-            }
-            ensure!(
-                requested.is_none_or(|n| n == ids.len()),
-                "A retry must reserve the original number of alternatives"
-            );
-            for key in &ids {
-                let r = t.revision(key)?;
-                if r.working_copy.is_none()
-                    && r.status == RevisionStatus::Draft
-                    && !self.root_for(task).join(key).join("source").exists()
-                {
-                    let scope = t.input_scope.clone();
-                    let r = t.edit(key)?;
-                    r.working_copy = Some(WorkingCopy {
-                        scope,
-                        id: r.id.clone(),
-                        owner: claim.map(String::from),
-                    });
-                }
-            }
-            Ok((t.clone(), ids))
-        })?;
-        self.materialize(&snapshot, &ids)?;
-        let mut ready = self.replacements(&snapshot, &ids, claim)?;
-        self.claimed(task, claim, None, |t| {
-            let slots = ids
-                .iter()
-                .map(|rid| self.resume_reserved(t, rid, claim, &mut ready))
-                .collect::<Result<Vec<_>>>()?;
-            let mut response = slots.first().context("No reserved alternatives")?.clone();
-            response["slots"] = json!(slots);
-            Ok(response)
-        })
-    }
-
-    pub(crate) fn materialize(&self, snapshot: &Task, ids: &[String]) -> Result<()> {
-        for key in ids {
-            let r = snapshot.revision(key)?;
-            if r.status != RevisionStatus::Draft {
-                continue;
-            }
-            let dest = self.working_copy(snapshot, r);
-            if dest.is_dir() {
-                continue;
-            }
-            let base = snapshot.revision(r.parent.as_deref().context("Missing parent")?)?;
-            let dir = dest.parent().unwrap();
-            fs::create_dir_all(dir)?;
-            let temp = tempfile::tempdir_in(dir)?;
-            let staged = temp.path().join("source");
-            source::project(
-                &self.snapshot(snapshot, base),
-                &staged,
-                r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
-            )?;
-            if let Err(e) = fs::rename(staged, &dest)
-                && !dest.is_dir()
-            {
-                return Err(e.into());
-            }
-        }
-        Ok(())
-    }
-
-    fn root_for(&self, task: &str) -> PathBuf {
-        self.home.join("tasks").join(task)
-    }
-
-    #[cfg(test)]
-    pub fn reserve(&self, task: &str, event_id: &str, claim: Option<&str>) -> Result<Value> {
-        self.reserve_round(task, event_id, claim, &json!({}))
-    }
-
     pub fn image(&self, t: &Task, o: &Observation) -> Result<PathBuf> {
         let hash = o.hash.as_deref().context("No image was captured")?;
         let path = self.root(t).join(format!("{hash}.png"));
@@ -994,222 +555,52 @@ impl Store {
         })
     }
 
-    // Include the live host lease and receiver offers as well as durable task
-    // state. An unchanged database row alone can't describe a connected agent.
-    pub fn view_cursor(&self, t: &Task, private: bool, activity: &Option<Value>) -> Result<String> {
-        let links = self.links.lock().unwrap();
-        let connected = active_claim(&links, t).is_some();
-        let offers = links
-            .values()
-            .filter(|link| link.active() && link.offers.contains(&t.id))
-            .count();
-        drop(links);
-        let mut hash = Sha256::new();
-        let auto = crate::origin::active(&self.home, t);
-        serde_json::to_writer(
-            &mut hash,
-            &(
-                &self.boot,
-                t.compact(|_| true),
-                private,
-                connected,
-                offers,
-                activity,
-                auto,
-            ),
-        )?;
-        Ok(format!("{:x}", hash.finalize()))
-    }
-
-    // The Studio picker needs a name, first brief and live project status.
-    // Do not materialize captures, preview grants or the remaining conversation.
-    pub fn project_row(&self, t: &Task) -> Result<Value> {
-        let connected = active_claim(&self.links.lock().unwrap(), t).is_some();
-        let mut row = json!({
-            "id":t.id,"name":t.name,"checkout":t.checkout,"story":t.story,"host":t.host,
-            "standalone":t.standalone,"connected":connected,"lockedId":t.locked_id,
-            "autoDelivery":crate::origin::active(&self.home, t),
-            "events":t.events.first().map(|e|json!({"text":e.text})).into_iter().collect::<Vec<_>>(),
-        });
-        if t.integration.is_object() {
-            row["integration"] = json!({
-                "targetTaskId":t.integration["targetTaskId"],"active":t.integration["active"],
-                "missing":t.integration["missing"]
-            });
-            crate::project::describe_status(self, t, &mut row)?;
-        }
-        if !t.standalone {
-            // A missing build profile must not hide an otherwise readable project.
-            let _ = crate::offload::describe(&self.home, &t.checkout, &mut row);
-        }
-        Ok(row)
-    }
-
-    /// Each story list is there once. The service puts all of them back for a
-    /// client that needs that, see `catalog::expand`.
-    pub fn view(&self, t: &Task, private: bool) -> Result<Value> {
-        let shown = |r: &Revision| private || t.baseline || r.label != "Current";
-        let short = t.compact(shown);
-        let mut v = json!(short);
-        v["implementationVersion"] = json!(1);
-        v.as_object_mut().unwrap().remove("implementationHistory");
-        if t.implementation.is_object() {
-            v["implementation"] = crate::implementation::public(self, t)?;
-        }
-        v.as_object_mut().unwrap().remove("autoOrigin");
-        if t.auto_origin.is_some() && crate::origin::active(&self.home, t) {
-            v["autoDelivery"] = json!(true);
-        }
-        v.as_object_mut().unwrap().remove("handoff");
-        v.as_object_mut().unwrap().remove("listenerKey");
-        if !private {
-            v.as_object_mut().unwrap().remove("originCheckout");
-        }
-        if t.handoff.is_some() {
-            v["transferred"] = json!(true);
-        }
-        if !private || t.handoff.is_some() {
-            v.as_object_mut().unwrap().remove("marker");
-        }
-        for event in v["events"].as_array_mut().unwrap() {
-            event.as_object_mut().unwrap().remove("receivedBy");
-            event.as_object_mut().unwrap().remove("requestHash");
-            event.as_object_mut().unwrap().remove("requestAliases");
-        }
-        let links = self.links.lock().unwrap();
-        let connected = active_claim(&links, t).is_some();
-        v["connected"] = json!(connected);
-        if t.host != "cli" && !connected && t.unfinished() {
-            v["nextAction"] = json!("host.reconnect");
-            v["offerCount"] = json!(
-                links
-                    .values()
-                    .filter(|link| link.active() && link.offers.contains(&t.id))
-                    .count()
-            );
-        }
-        drop(links);
-        if private && !connected && t.host == "pi" && t.mode == "persistent" && t.handoff.is_none()
-        {
-            v["hasAssignedWork"] = json!(
-                assigned(&self.db.lock().unwrap(), &t.id)?
-                    .iter()
-                    .any(|a| a.mode == "persistent" && a.unfinished())
-            );
-        }
-        v["permissions"] = json!(PERMISSIONS);
-        for (row, r) in v["revisions"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .zip(&t.revisions)
-        {
-            row.as_object_mut().unwrap().remove("workingCopy");
-            row.as_object_mut().unwrap().remove("rejectedDigest");
-            if r.visible()
-                && let (Some(a), Some(path)) = (&r.attempt, &r.preview)
-            {
-                row["url"] = json!(self.preview_url(a, path));
-                if let Some(p) = &r.screen_preview {
-                    row["screenUrl"] = json!(self.preview_url(a, p));
-                }
-            }
-            if private {
-                r.describe_review(row);
-            }
-            for (item, obs) in row["observations"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .zip(&r.observations)
-            {
-                if let Some(hash) = &obs.hash
-                    && !self.root(t).join(format!("{hash}.png")).is_file()
+    /// The cases of a task with the address of each one that can be shown.
+    pub fn cases(&self, t: &Task) -> Vec<Value> {
+        t.cases
+            .iter()
+            .map(|case| {
+                let mut row = json!(case);
+                if let Some(key) = &case.revision_id
+                    && let Ok(r) = t.revision(key)
+                    && r.visible()
+                    && let Some(a) = &r.attempt
+                    && let Some(path) = r.route(
+                        case.view.as_deref().unwrap_or("component"),
+                        case.story.as_deref().filter(|s| *s != t.story),
+                    )
                 {
-                    item["kind"] = json!("unavailable");
+                    row["url"] = json!(self.preview_url(a, path));
                 }
-            }
-            if !private {
-                for key in ["attempt", "preview"] {
-                    row.as_object_mut().unwrap().remove(key);
-                }
-                if !r.visible() {
-                    row["observations"] = json!([]);
-                } else {
-                    // Rejected attempts are useful for agent diagnostics,
-                    // but must never become options in the canvas picker.
-                    row["observations"]
-                        .as_array_mut()
-                        .unwrap()
-                        .retain(|o| o["attempt"].as_str() == r.attempt.as_deref());
-                }
-            }
-        }
-        let current = t
-            .locked_id
-            .as_deref()
-            .and_then(|k| t.revision(k).ok())
-            .or_else(|| {
-                t.revisions
-                    .iter()
-                    .rev()
-                    .find(|r| r.role != "implementation" && r.visible() && !r.superseded)
-            });
-        if let Some(r) = current {
-            v["catalog"] = json!(if shown(r) {
-                short.revision(&r.id)?.catalog.link(&r.id)
-            } else {
-                r.catalog.clone()
-            });
-            v["framework"] = json!(r.framework);
-            v["explorer"] = json!(r.explorer);
-            v["simulated"] = json!(r.simulated);
-            if t.locked_id.as_ref() == Some(&r.id)
-                && !r.superseded
-                && r.status == RevisionStatus::Ready
-            {
-                v["coverage"] = t.coverage(r);
-            }
-        }
-        for (row, case) in v["cases"].as_array_mut().unwrap().iter_mut().zip(&t.cases) {
-            if let Some(key) = &case.revision_id
-                && let Ok(r) = t.revision(key)
-                && r.visible()
-                && let Some(a) = &r.attempt
-                && let Some(path) = r.route(
-                    case.view.as_deref().unwrap_or("component"),
-                    case.story.as_deref().filter(|s| *s != t.story),
-                )
-            {
-                row["url"] = json!(self.preview_url(a, path));
-            }
-        }
-        let mut keep = t.revisions.iter().map(shown);
-        v["revisions"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|_| keep.next().unwrap_or_default());
-        v["gaps"] = if t.options["archive"].is_object() {
-            t.options["archive"]["gaps"].clone()
-        } else {
-            json!(t.gaps())
-        };
-        if !t.automation.is_null() {
-            v["automation"] = crate::policy::view(self, t)?;
-        }
-        if !t.standalone && crate::offload::describe(&self.home, &t.checkout, &mut v).is_err() {
-            // A damaged grant blocks new builds, but should never make the
-            // saved comparison or unrelated projects unavailable in Studio.
-            v["previewBuildError"] = json!(
-                "Cannot read this checkout's private build settings. Check the build permission on the checkout machine."
-            );
-        }
-        crate::project::describe(self, t, private, &mut v)?;
-        Ok(v)
+                row
+            })
+            .collect()
     }
 
     pub fn preview_url(&self, attempt: &str, path: &str) -> String {
         format!("http://{attempt}.localhost:{}{path}", self.port)
+    }
+
+    /// A value that is different after each start of the service.
+    pub fn boot(&self) -> &str {
+        &self.boot
+    }
+
+    /// Whether an agent is connected to this task, and how many other agents
+    /// offer to continue it.
+    pub fn connection(&self, t: &Task) -> (bool, usize) {
+        let links = self.links.lock().unwrap();
+        let offers = links
+            .values()
+            .filter(|link| link.active() && link.offers.contains(&t.id))
+            .count();
+        (active_claim(&links, t).is_some(), offers)
+    }
+
+    pub fn has_assigned_work(&self, key: &str) -> Result<bool> {
+        Ok(assigned(&self.db.lock().unwrap(), key)?
+            .iter()
+            .any(|a| a.mode == "persistent" && a.unfinished()))
     }
 
     // All binding changes acquire the database before the live connections,
@@ -1372,14 +763,19 @@ impl Store {
     }
 
     /// The next event for this session, from its own or an assigned task.
-    pub fn next_event(&self, task_id: &str, input: &Value) -> Result<Value> {
+    /// Returns its task and the claim to answer it with.
+    pub fn next_event(
+        &self,
+        task_id: &str,
+        input: &Value,
+    ) -> Result<Option<(Task, Event, String)>> {
         let db = self.db.lock().unwrap();
         let mut t = load(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
         let link = self.connected(&mut links, task_id, input)?;
         let mut routed = assigned(&db, task_id)?;
         for work in std::iter::once(&mut t).chain(&mut routed) {
-            if crate::implementation::expire(work) {
+            if candidate::expire(work) {
                 save(&db, work)?;
             }
         }
@@ -1401,12 +797,7 @@ impl Store {
         {
             link.dispatched = Some((event.id.clone(), Instant::now()));
         }
-        drop(links);
-        drop(db);
-        let Some((task, event, claim)) = next else {
-            return Ok(json!({"event":null}));
-        };
-        self.notice(task, event, &claim)
+        Ok(next.map(|(task, event, claim)| (task.clone(), event.clone(), claim)))
     }
 
     pub fn receive_event(&self, task_id: &str, input: &Value) -> Result<Value> {
@@ -1428,103 +819,6 @@ impl Store {
         let result = work.received(arg(input, "eventId")?, Some(&claim))?;
         save(&db, &work)?;
         Ok(result)
-    }
-
-    fn notice(&self, t: &Task, e: &crate::model::Event, claim: &str) -> Result<Value> {
-        crate::policy::can_dispatch(&t.automation)?;
-        crate::hosts::check_dispatch(t, e)?;
-        let mut value = e.receipt();
-        for reference in value["references"].as_array_mut().unwrap() {
-            if let Some(fields) = reference.as_object_mut() {
-                fields.remove("imagePath");
-                fields.remove("evidenceKind");
-            }
-            if let Some(rid) = reference["revisionId"].as_str()
-                && let Ok(r) = t.revision(rid)
-            {
-                reference["label"] = json!(r.label);
-                let obs = r.observations.iter().find(|o| {
-                    if let Some(selected) = reference["observationId"].as_str() {
-                        return o.id == selected;
-                    }
-                    // A generic review of a different story is not evidence
-                    // for the step the reviewer referenced.
-                    if let Some(step) = reference["step"].as_str().filter(|s| !s.is_empty())
-                        && !["step", "story"].iter().any(|field| {
-                            o.context.get(*field).and_then(Value::as_str) == Some(step)
-                        })
-                    {
-                        return false;
-                    }
-                    let view = reference["view"]
-                        .as_str()
-                        .or(e.view.as_deref())
-                        .unwrap_or(&t.view);
-                    let review = if view == "screen" {
-                        r.screen_review.as_deref()
-                    } else {
-                        r.review.as_deref()
-                    };
-                    review == Some(o.id.as_str())
-                });
-                if let Some(obs) = obs
-                    && let Ok(path) = self.image(t, obs)
-                {
-                    reference["imagePath"] = json!(path);
-                    reference["evidenceKind"] = json!(obs.kind);
-                } else {
-                    reference["evidenceKind"] = json!("unavailable");
-                }
-            }
-        }
-        value["claimId"] = json!(claim);
-        value["pendingReviews"] = json!(
-            t.revisions
-                .iter()
-                .filter(|r| r.refreshed && !r.superseded && r.status == RevisionStatus::Pending)
-                .map(|r| &r.id)
-                .collect::<Vec<_>>()
-        );
-        if e.comparison.is_none() {
-            value["comparison"] = t.view_settings.clone();
-        }
-        if e.view.is_none() {
-            value["view"] = json!(t.view);
-        }
-        if t.integration["sourceTaskId"].is_string() {
-            value["adaptation"] = t.integration.clone();
-        }
-        value["materials"] = json!(
-            t.materials
-                .iter()
-                .map(|m| json!({"id":m["id"],"title":m["title"],"source":m["source"]}))
-                .collect::<Vec<_>>()
-        );
-        if t.handoff.is_some() {
-            value["taskId"] = json!(t.id);
-            value["story"] = json!(t.story);
-            value["brief"] = json!(t.events.first().map(|b| &b.text));
-        }
-        value["authority"] = json!({
-            "policy": t.policy, "delegation": t.delegation, "decision": t.decision,
-            "reserved": t.reserved, "permissions": PERMISSIONS
-        });
-        if let Some(rid) = &e.revision_id {
-            let r = t.revision(rid)?;
-            value["label"] = json!(r.label);
-            if let Some(obs) = r
-                .observations
-                .iter()
-                .find(|o| Some(&o.id) == e.observation_id.as_ref())
-                && let Ok(path) = self.image(t, obs)
-            {
-                value["imagePath"] = json!(path);
-                value["evidenceKind"] = json!(obs.kind);
-            } else {
-                value["evidenceKind"] = json!("unavailable");
-            }
-        }
-        Ok(json!({"event":value}))
     }
 }
 
@@ -1640,47 +934,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_agent_gets_a_copy_made_before_the_transaction() -> Result<()> {
-        let sandbox = tempfile::tempdir()?;
-        let root = sandbox.path().canonicalize()?;
-        let store = Store::open(root.join("home"), 0)?;
-        let mut task = Task::new(&json!({}), root.clone(), "base".into(), "index".into())?;
-        let mut revision = Revision::draft("1a".into(), None);
-        revision.working_copy = Some(WorkingCopy {
-            scope: None,
-            id: revision.id.clone(),
-            owner: Some("first agent".into()),
-        });
-        let rid = revision.id.clone();
-        task.revisions.push(revision);
-        store.insert(&task)?;
-        let draft = store.root(&task).join(&rid).join("source");
-        fs::create_dir_all(&draft)?;
-        fs::write(draft.join("picker.txt"), "unfinished")?;
-
-        let ids = [rid.clone()];
-        let agent = Some("second agent");
-        assert!(
-            store
-                .replacements(&task, &ids, Some("first agent"))?
-                .is_empty()
-        );
-        let folders = || fs::read_dir(store.root(&task)).unwrap().count();
-        drop(store.replacements(&task, &ids, agent)?);
-        assert_eq!(folders(), 1, "An unused copy must not stay");
-
-        let mut ready = store.replacements(&task, &ids, agent)?;
-        fs::remove_dir_all(draft)?;
-        let editor = store.update(&task.id, |t| {
-            store.resume_reserved(t, &rid, agent, &mut ready)
-        })?;
-        drop(ready);
-        let dir = Path::new(arg(&editor, "dir")?);
-        assert_eq!(fs::read_to_string(dir.join("picker.txt"))?, "unfinished");
-        Ok(())
-    }
-
-    #[test]
     fn crash_before_feedback_commit() -> Result<()> {
         const CHILD_HOME: &str = "DESIGN_TEST_PRECOMMIT_HOME";
         const CRASH: i32 = 72;
@@ -1731,8 +984,9 @@ mod tests {
         let receipt = retry()?;
         assert_eq!(receipt, retry()?);
         let event_id = arg(&receipt, "id")?;
-        let second = store.reserve("picker", event_id, None)?;
-        assert_eq!(second, store.reserve("picker", event_id, None)?);
+        let reserve = || crate::rounds::reserve(&store, "picker", event_id, None, &json!({}));
+        let second = reserve()?;
+        assert_eq!(second, reserve()?);
         assert_eq!(second["label"], "2a");
         assert_eq!(
             fs::read_to_string(Path::new(arg(&second, "dir")?).join("picker.txt"))?,

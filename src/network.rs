@@ -76,7 +76,10 @@ pub fn dispatch(home: &Path, args: &[String]) -> Result<()> {
     );
     let error = Command::new(exe)
         .env("DESIGN_LAUNCHER", env::current_exe()?)
-        .env("DESIGN_LAUNCHER_ROOT", std::path::absolute(crate::root())?)
+        .env(
+            "DESIGN_LAUNCHER_ROOT",
+            std::path::absolute(crate::runtime::root())?,
+        )
         .env("DESIGN_ROOT", std::path::absolute(runtime)?)
         .args(args)
         .exec();
@@ -88,8 +91,8 @@ pub fn dispatch(home: &Path, args: &[String]) -> Result<()> {
 pub fn run(home: &Path, args: &[String]) -> Result<()> {
     let error = Command::new("node")
         .arg("--experimental-strip-types")
-        .arg(crate::worker("scripts/network.ts"))
-        .env("DESIGN_ROOT", std::path::absolute(crate::root())?)
+        .arg(crate::runtime::worker("scripts/network.ts"))
+        .env("DESIGN_ROOT", std::path::absolute(crate::runtime::root())?)
         .env("DESIGN_BIN", env::current_exe()?)
         .env("DESIGN_HOME", home)
         .env(

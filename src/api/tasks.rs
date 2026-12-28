@@ -2,9 +2,11 @@
 //! conversation between the reviewer and the agent.
 use super::{Operation, Request, change, confirm};
 use crate::{
+    dispatch,
     model::{Task, arg},
     origin, portable, project, refresh,
     status::{EventStatus, OriginStatus},
+    view,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -73,7 +75,7 @@ fn list(r: &mut Request) -> Result<Value> {
             continue;
         }
         tasks.push(if !r.private && input["projectIndex"] == true {
-            store.project_row(&t)?
+            view::row(store, &t)?
         } else if r.private && input["summary"] == true {
             json!({
                 "id":t.id,"name":t.name,"feature":t.feature,"story":t.story,
@@ -92,7 +94,7 @@ fn list(r: &mut Request) -> Result<Value> {
 
 fn bind(r: &Request, input: &Value) -> Result<Value> {
     let thread = input["originThread"].as_str().filter(|_| r.private);
-    start(r, r.store().bind_for_thread(input, thread)?)
+    start(r, project::open(r.store(), input, thread)?)
 }
 
 fn create(r: &mut Request) -> Result<Value> {
@@ -148,7 +150,7 @@ fn get(r: &mut Request, task: &Task) -> Result<Value> {
     }
     let activity = r.service.hosts.activity(&task.id);
     let cursor = if let Some(previous) = r.input["ifCursor"].as_str() {
-        let cursor = store.view_cursor(task, r.private, &activity)?;
+        let cursor = view::cursor(store, task, r.private, &activity)?;
         if previous == cursor {
             return Ok(json!({"unchanged":true,"cursor":cursor}));
         }
@@ -195,7 +197,7 @@ fn submit(r: &mut Request, task: &Task) -> Result<Value> {
     })?;
     r.trace["retry"] = json!(retry);
     if !r.private && receipt["originStatus"] == OriginStatus::Pending {
-        origin::wake(r.service, &task.id);
+        dispatch::wake(r.service, &task.id);
     }
     Ok(receipt)
 }

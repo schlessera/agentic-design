@@ -1,7 +1,7 @@
 use crate::status::{EventStatus, OriginStatus, RevisionStatus};
 use crate::{
     logs::process::ProcessLog,
-    model::{Event, Task, arg, id},
+    model::{Event, PERMISSIONS, Task, arg, candidate, id},
     policy,
     store::Store,
 };
@@ -22,8 +22,9 @@ use std::{
 // An inbox wake-up may start a paid turn before round.reserve runs. Check a
 // copy of the ledger here. Only the reservation transaction charges a round.
 pub fn check_dispatch(task: &Task, event: &Event) -> Result<()> {
+    policy::can_dispatch(&task.automation)?;
     if event.kind == "implement" {
-        return crate::implementation::allow_dispatch(task, event);
+        return candidate::allow_dispatch(task, event);
     }
     if task.decision == "agent"
         && matches!(event.kind.as_str(), "brief" | "feedback")
@@ -33,6 +34,110 @@ pub fn check_dispatch(task: &Task, event: &Event) -> Result<()> {
         policy::reserve(&mut task.automation.clone(), event.count.unwrap_or(1), true)?;
     }
     Ok(())
+}
+
+/// The next event for a connected session, with what its agent needs to act.
+pub fn next_event(store: &Store, key: &str, input: &Value) -> Result<Value> {
+    match store.next_event(key, input)? {
+        Some((task, event, claim)) => notice(store, &task, &event, &claim),
+        None => Ok(json!({"event":null})),
+    }
+}
+
+fn notice(store: &Store, t: &Task, e: &Event, claim: &str) -> Result<Value> {
+    check_dispatch(t, e)?;
+    let mut value = e.receipt();
+    for reference in value["references"].as_array_mut().unwrap() {
+        if let Some(fields) = reference.as_object_mut() {
+            fields.remove("imagePath");
+            fields.remove("evidenceKind");
+        }
+        if let Some(rid) = reference["revisionId"].as_str()
+            && let Ok(r) = t.revision(rid)
+        {
+            reference["label"] = json!(r.label);
+            let obs = r.observations.iter().find(|o| {
+                if let Some(selected) = reference["observationId"].as_str() {
+                    return o.id == selected;
+                }
+                // A generic review of a different story is not evidence
+                // for the step the reviewer referenced.
+                if let Some(step) = reference["step"].as_str().filter(|s| !s.is_empty())
+                    && !["step", "story"]
+                        .iter()
+                        .any(|field| o.context.get(*field).and_then(Value::as_str) == Some(step))
+                {
+                    return false;
+                }
+                let view = reference["view"]
+                    .as_str()
+                    .or(e.view.as_deref())
+                    .unwrap_or(&t.view);
+                let review = if view == "screen" {
+                    r.screen_review.as_deref()
+                } else {
+                    r.review.as_deref()
+                };
+                review == Some(o.id.as_str())
+            });
+            if let Some(obs) = obs
+                && let Ok(path) = store.image(t, obs)
+            {
+                reference["imagePath"] = json!(path);
+                reference["evidenceKind"] = json!(obs.kind);
+            } else {
+                reference["evidenceKind"] = json!("unavailable");
+            }
+        }
+    }
+    value["claimId"] = json!(claim);
+    value["pendingReviews"] = json!(
+        t.revisions
+            .iter()
+            .filter(|r| r.refreshed && !r.superseded && r.status == RevisionStatus::Pending)
+            .map(|r| &r.id)
+            .collect::<Vec<_>>()
+    );
+    if e.comparison.is_none() {
+        value["comparison"] = t.view_settings.clone();
+    }
+    if e.view.is_none() {
+        value["view"] = json!(t.view);
+    }
+    if t.integration["sourceTaskId"].is_string() {
+        value["adaptation"] = t.integration.clone();
+    }
+    value["materials"] = json!(
+        t.materials
+            .iter()
+            .map(|m| json!({"id":m["id"],"title":m["title"],"source":m["source"]}))
+            .collect::<Vec<_>>()
+    );
+    if t.handoff.is_some() {
+        value["taskId"] = json!(t.id);
+        value["story"] = json!(t.story);
+        value["brief"] = json!(t.events.first().map(|b| &b.text));
+    }
+    value["authority"] = json!({
+        "policy": t.policy, "delegation": t.delegation, "decision": t.decision,
+        "reserved": t.reserved, "permissions": PERMISSIONS
+    });
+    if let Some(rid) = &e.revision_id {
+        let r = t.revision(rid)?;
+        value["label"] = json!(r.label);
+        if let Some(obs) = r
+            .observations
+            .iter()
+            .find(|o| Some(&o.id) == e.observation_id.as_ref())
+            && let Ok(path) = store.image(t, obs)
+        {
+            value["imagePath"] = json!(path);
+            value["evidenceKind"] = json!(obs.kind);
+        } else {
+            value["evidenceKind"] = json!("unavailable");
+        }
+    }
+    Ok(json!({"event":value}))
 }
 
 fn available(task: &Task) -> Result<()> {
@@ -55,34 +160,6 @@ fn available(task: &Task) -> Result<()> {
         check_dispatch(task, event)?;
     }
     Ok(())
-}
-
-// The bound session lives only as long as its workspace-owned Pi process.
-// Also run this during store recovery after an unclean service exit.
-pub fn recover(task: &mut Task) {
-    if !task.workspace_pi {
-        return;
-    }
-    task.workspace_pi = false;
-    if task.handoff.is_some() {
-        return;
-    }
-    task.host = "cli".into();
-    task.session_id = id();
-    task.marker = id();
-    task.listener_key = None;
-    for event in &mut task.events {
-        if event.status == EventStatus::Received {
-            event.status = EventStatus::Saved;
-            event.received_by = None;
-        }
-    }
-    for revision in task.revisions.iter_mut().skip(1) {
-        if revision.status == RevisionStatus::Building {
-            revision.status = RevisionStatus::Interrupted;
-            revision.error = Some("Pi disconnected. Retry this preview.".into());
-        }
-    }
 }
 
 struct Session {
@@ -321,7 +398,7 @@ impl Hosts {
         self.0.lock().unwrap().activity.get(key).cloned()
     }
 
-    pub fn launch(&self, store: &Arc<Store>, key: &str, input: &Value) -> Result<Value> {
+    pub fn launch(&self, store: &Arc<Store>, key: &str, input: &Value) -> Result<Task> {
         let model = model(input)?;
         let mut state = self.0.lock().unwrap();
         ensure!(!state.shutdown, "Service shutting down");
@@ -339,7 +416,7 @@ impl Hosts {
             cmd.env("DESIGN_PI_MODEL", model);
         }
         cmd.arg("--experimental-strip-types")
-            .arg(crate::worker("adapters/hosts/pi-rpc.ts"))
+            .arg(crate::runtime::worker("adapters/hosts/pi-rpc.ts"))
             .args(["workspace", key])
             .current_dir(&task.checkout)
             .env("DESIGN_HOME", &store.home)
@@ -488,7 +565,7 @@ impl Hosts {
         key: &str,
         marker: &str,
         output: ChildStdout,
-        ready: &mpsc::Sender<Result<Value>>,
+        ready: &mpsc::Sender<Result<Task>>,
     ) -> Result<()> {
         for line in BufReader::new(output).lines() {
             let reply: Value =
@@ -510,17 +587,16 @@ impl Hosts {
                 .filter(|s| s.marker == marker)
                 .context("Pi launch cancelled")?;
             let task = store.get(key)?;
-            let view = store.view(&task, false)?;
             ensure!(
                 task.workspace_pi
                     && task.marker == marker
                     && reply["sessionId"] == task.session_id
-                    && view["connected"] == true,
+                    && store.connection(&task).0,
                 "Pi did not connect to the requested task"
             );
             session.ready = true;
             ready
-                .send(Ok(view))
+                .send(Ok(task))
                 .map_err(|_| anyhow::anyhow!("Pi launch cancelled"))?;
         }
         bail!("Pi supervisor exited. Check the Pi installation and run design logs --errors.")

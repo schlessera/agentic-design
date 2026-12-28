@@ -9,6 +9,11 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+pub mod candidate;
+mod saved;
+mod workflow;
+pub use workflow::round_number;
+
 pub fn id() -> String {
     Uuid::new_v4().simple().to_string()
 }
@@ -18,6 +23,9 @@ pub fn arg<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
         .filter(|s| !s.trim().is_empty())
         .with_context(|| format!("Missing {key}"))
 }
+
+/// What an agent may do without the reviewer.
+pub const PERMISSIONS: [&str; 2] = ["preview", "review"];
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -57,7 +65,7 @@ pub struct Task {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_checkout: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_origin: Option<crate::origin::Binding>,
+    pub auto_origin: Option<Binding>,
     pub head: String,
     pub branch: String,
     pub index: String,
@@ -107,6 +115,16 @@ pub struct Case {
     pub note: Option<String>,
     pub error: Option<String>,
     pub steps: Vec<Value>,
+}
+
+/// The T3 thread that a task was created in.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Binding {
+    pub thread: String,
+    pub grant: String,
+    // The latest message just before the active delivery. Stop history reads
+    // here, even when a long-running T3 turn keeps the message queued.
+    pub cursor: Option<(String, i64)>,
 }
 
 // A replacement listens on its own binding. It never inherits a second
@@ -407,6 +425,34 @@ impl Task {
             task.submit(&json!({"requestId":id(),"text":brief,"count":input["count"]}))?;
         }
         Ok(task)
+    }
+
+    // The bound session lives only as long as its workspace-owned Pi process.
+    // Also run this during store recovery after an unclean service exit.
+    pub fn release_pi(&mut self) {
+        if !self.workspace_pi {
+            return;
+        }
+        self.workspace_pi = false;
+        if self.handoff.is_some() {
+            return;
+        }
+        self.host = "cli".into();
+        self.session_id = id();
+        self.marker = id();
+        self.listener_key = None;
+        for event in &mut self.events {
+            if event.status == EventStatus::Received {
+                event.status = EventStatus::Saved;
+                event.received_by = None;
+            }
+        }
+        for revision in self.revisions.iter_mut().skip(1) {
+            if revision.status == RevisionStatus::Building {
+                revision.status = RevisionStatus::Interrupted;
+                revision.error = Some("Pi disconnected. Retry this preview.".into());
+            }
+        }
     }
 
     pub fn listener(&self) -> &str {

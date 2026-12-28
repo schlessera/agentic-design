@@ -3,18 +3,17 @@
 use crate::logs::process::LoggedCommand;
 use crate::status::{CaseStatus, EventStatus, Flow, PatchStatus, RefreshStatus, RevisionStatus};
 use crate::{
-    delivery,
+    freshness::{changes, compare},
     jobs::Jobs,
-    model::{Revision, Task},
+    model::{Revision, Task, round_number},
     service::Service,
     source,
     store::Store,
-    workflow::round_number,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
@@ -24,49 +23,6 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
-
-fn changes(store: &Store, task: &Task) -> Result<Value> {
-    let manifest = source::inspect(&task.checkout)?;
-    let branch = delivery::branch(&task.checkout)?;
-    compare(store, task, &manifest, &branch)
-}
-
-fn compare(store: &Store, task: &Task, manifest: &source::Manifest, branch: &str) -> Result<Value> {
-    let bytes = fs::read(store.manifest(task))?;
-    let different = bytes != serde_json::to_vec(manifest)?;
-    let mut files = BTreeSet::new();
-    if different {
-        let before: Value = serde_json::from_slice(&bytes)?;
-        let now = serde_json::to_value(manifest)?;
-        for map in [&before, &now] {
-            for path in map["files"]
-                .as_object()
-                .context("Missing file manifest")?
-                .keys()
-            {
-                if before["files"][path] != now["files"][path] {
-                    files.insert(path.clone());
-                }
-            }
-        }
-    }
-    Ok(json!({
-        "changed": different || branch != task.branch,
-        "changedFiles": files, "branch": branch, "head": manifest.head, "index": manifest.index,
-        "refresh": task.refresh
-    }))
-}
-
-pub fn ensure_current(store: &Store, task: &Task) -> Result<()> {
-    if !task.standalone {
-        ensure!(
-            task.refresh.status() != Some(RefreshStatus::Building)
-                && changes(store, task)?["changed"] == false,
-            "Checkout changed. Wait for the refreshed comparison before reviewing or locking."
-        );
-    }
-    Ok(())
-}
 
 // Applying our own patch must not start a second round of builds or invalidate
 // its undo record. The delivery operation owns the checkout until undo.
@@ -271,7 +227,7 @@ fn refresh(
     if auto && task.refresh["retryRequired"] == true {
         return Ok(());
     }
-    let guard = delivery::checkout_lock(store, &task)?;
+    let guard = crate::checkout::lock(&store.home, &task.checkout)?;
     if auto && applied(store, &task)? {
         return Ok(());
     }
@@ -443,14 +399,14 @@ fn rebuild(
     let dir = store.root(task).join(&next[0].id);
     fs::create_dir(&dir)?;
     let manifest = source::capture(&task.checkout, &dir.join("source"))?;
-    let scope = crate::scope::Scope::plan(task, &dir.join("source"));
+    let scope = crate::packages::plan(task, &dir.join("source"));
     if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
         return Err(anyhow::anyhow!(
             "Server preview scope changed. Check dependencies or reopen with options.fullProject."
         )
         .context(InterruptedRefresh));
     }
-    let branch = delivery::branch(&task.checkout)?;
+    let branch = crate::checkout::branch(&task.checkout)?;
     let captured = compare(store, task, &manifest, &branch)?;
     ensure!(
         captured["changed"] == true,
@@ -554,7 +510,7 @@ fn rebuild(
         }
     }
     // Never switch a comparison after another checkout save or a new round.
-    let _guard = delivery::checkout_lock(store, task)?;
+    let _guard = crate::checkout::lock(&store.home, &task.checkout)?;
     if target.is_some()
         && crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?
             != target
@@ -563,7 +519,7 @@ fn rebuild(
     }
     source::verify(&task.checkout, &manifest)?;
     ensure!(
-        branch == delivery::branch(&task.checkout)?,
+        branch == crate::checkout::branch(&task.checkout)?,
         "Branch changed during refresh. Retry."
     );
     // The saved task decides which baseline is current. Until then, the

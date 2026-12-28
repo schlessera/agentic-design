@@ -19,7 +19,7 @@ use std::{
 
 mod evidence;
 mod runner;
-pub(crate) use runner::{Lease, busy, cancel, cancel_task, running};
+pub(crate) use runner::execute;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -324,7 +324,7 @@ impl Registry {
             break;
         }
         plan.plan_id = plan.digest()?;
-        crate::delivery::atomic(&path, &serde_json::to_vec(&plan)?)?;
+        crate::checkout::atomic(&path, &serde_json::to_vec(&plan)?)?;
         Ok(plan.summary(design, target))
     }
 

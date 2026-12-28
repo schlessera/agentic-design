@@ -207,7 +207,7 @@ impl Service {
         if self.refreshes.active() {
             return Some("Source refresh in progress");
         }
-        if crate::delivery::verify_busy() {
+        if crate::runs::busy() {
             return Some("Patch verification in progress");
         }
         if self.deliveries.active() {

@@ -159,7 +159,7 @@ impl WorkerHandle {
         cmd.env("STORYBOOK_PROJECT_ROOT", src_dir)
             .env("DESIGN_PREVIEW_CACHE", cache_root)
             .arg("--experimental-strip-types")
-            .arg(crate::worker("adapters/explorers/worker.ts"))
+            .arg(crate::runtime::worker("adapters/explorers/worker.ts"))
             .current_dir(slot_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -1,11 +1,11 @@
 //! Rounds of alternatives: build, compare, review, lock and combine them.
 use super::{Operation, Request, change, evidence};
 use crate::{
-    implementation,
-    model::{Task, arg},
-    reconcile, refresh, source,
+    freshness,
+    model::{Task, arg, candidate},
+    reconcile, rounds, source,
     status::{EventStatus, RefreshStatus, RevisionStatus},
-    workflow,
+    view,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -14,8 +14,13 @@ const CONFIRM_LOCK: &str = "Confirm a direction using design lock";
 
 pub(super) const OPERATIONS: &[Operation] = &[
     Operation::task("round.reserve", |r, task| {
-        r.store()
-            .reserve_round(&task.id, arg(r.input, "eventId")?, r.claim(), r.input)
+        rounds::reserve(
+            r.store(),
+            &task.id,
+            arg(r.input, "eventId")?,
+            r.claim(),
+            r.input,
+        )
     }),
     Operation::task("preview.build", build),
     Operation::task("job.cancel", cancel),
@@ -24,7 +29,7 @@ pub(super) const OPERATIONS: &[Operation] = &[
         .workspace()
         .archived(),
     Operation::task("comparison.read", |r, task| {
-        workflow::comparison(r.store(), task, r.input)
+        view::comparison(r.store(), task, r.input)
     }),
     Operation::task("state.inventory", |r, task| {
         r.view(&change(r, task, !r.private, |t| t.inventory(r.input))?)
@@ -67,7 +72,7 @@ fn build(r: &mut Request, task: &Task) -> Result<Value> {
     r.trace_event(task);
     let rid = arg(r.input, "revisionId")?;
     if task.revision(rid)?.role == "implementation" {
-        refresh::ensure_current(r.store(), task)?;
+        freshness::ensure_current(r.store(), task)?;
     }
     r.service
         .jobs
@@ -86,7 +91,7 @@ fn compare(r: &mut Request, task: &Task) -> Result<Value> {
 }
 
 fn lock(r: &mut Request, task: &Task) -> Result<Value> {
-    refresh::ensure_current(r.store(), task)?;
+    freshness::ensure_current(r.store(), task)?;
     r.view(&change(r, task, !r.private, |t| {
         t.choose_direction(r.input, !r.private)
     })?)
@@ -95,7 +100,7 @@ fn lock(r: &mut Request, task: &Task) -> Result<Value> {
 // `design lock` asks the reviewer at the terminal, so this is their choice
 // although the CLI sends it.
 fn confirm_lock(r: &mut Request, task: &Task) -> Result<Value> {
-    refresh::ensure_current(r.store(), task)?;
+    freshness::ensure_current(r.store(), task)?;
     ensure!(r.input["confirm"] == true, CONFIRM_LOCK);
     r.view(&change(r, task, true, |t| {
         if let Some(expected) = r.input.get("expectedLockedId") {
@@ -118,23 +123,23 @@ fn unlock(r: &mut Request, task: &Task) -> Result<Value> {
 fn review(r: &mut Request, task: &Task) -> Result<Value> {
     r.trace_event(task);
     let (store, input, claim) = (r.store(), r.input, r.claim());
-    refresh::ensure_current(store, task)?;
+    freshness::ensure_current(store, task)?;
     if let Some(key) = input["screenObservationId"].as_str() {
         let screen = json!({"revisionId":input["revisionId"],"observationId":key});
         evidence::read(r, task, &screen, true)?;
     }
     evidence::read(r, task, input, true)?;
     let rid = arg(input, "revisionId")?;
-    let mut ready = store.correction(task, input, claim);
+    let mut ready = rounds::correction(store, task, input, claim);
     let (reply, released) = store.claimed(&task.id, claim, Some(rid), |t| {
         ensure!(
             t.refresh.status() != Some(RefreshStatus::Building),
             "Refresh is in progress"
         );
         let pending = t.revision(rid)?.status == RevisionStatus::Pending;
-        let review = store.record_review(t, input, claim, &mut ready)?;
+        let review = rounds::record_review(store, t, input, claim, &mut ready)?;
         if review["status"] == RevisionStatus::Ready {
-            implementation::reviewed(t, rid)?;
+            candidate::reviewed(t, rid)?;
         }
         r.trace["complete"] = json!(
             t.events

@@ -1,6 +1,6 @@
 //! A build projection is a set of readable inputs. Delivery separately pins
 //! the allowed delta, including any restrictions inherited from the project.
-use crate::{delivery, logs::process::LoggedCommand, model::Task, policy};
+use crate::{logs::process::LoggedCommand, model::Task, policy};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -231,55 +231,6 @@ impl Scope {
     }
 }
 
-/// Whether the most recent guidance about it limits this task to its stories.
-pub(crate) fn story_only(task: &Task) -> bool {
-    task.events
-        .iter()
-        .rev()
-        .filter(|e| matches!(e.kind.as_str(), "brief" | "feedback" | "refine"))
-        .find_map(|event| limits_to_stories(&event.text))
-        .unwrap_or(false)
-}
-
-/// Compare whole words, so "chat history only" never reads as "story only".
-fn limits_to_stories(text: &str) -> Option<bool> {
-    const LIMITS: [&str; 9] = [
-        "storybook only",
-        "only in storybook",
-        "only storybook",
-        "story only",
-        "stories only",
-        "only change stories",
-        "histoire only",
-        "only in histoire",
-        "only histoire",
-    ];
-    const LIFTS: [&str; 3] = ["not only stories", "not just stories", "not just storybook"];
-    let phrases = |list: &[&'static str]| -> Vec<Vec<&str>> {
-        list.iter().map(|p| p.split(' ').collect()).collect()
-    };
-    let (limits, lifts) = (phrases(&LIMITS), phrases(&LIFTS));
-    let text = text.to_lowercase();
-    let mut lifted = false;
-    for clause in text.split(|c: char| ",.;:!?()\n".contains(c)) {
-        let words: Vec<_> = clause
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-            .collect();
-        for at in 0..words.len() {
-            let starts = |list: &[Vec<&str>]| list.iter().any(|p| words[at..].starts_with(p));
-            if !starts(&limits) {
-                lifted |= starts(&lifts);
-            } else if at > 0 && matches!(words[at - 1], "not" | "longer") {
-                lifted = true;
-            } else {
-                return Some(true);
-            }
-        }
-    }
-    lifted.then_some(false)
-}
-
 fn inferred(task: &Task, story: bool) -> Result<Scope> {
     let component = task.options["component"].as_str().map(|name| {
         let package = task.options["package"].as_str().unwrap_or(".");
@@ -339,7 +290,7 @@ fn resolve_limits(root: &Path, task: &Task, input: &Value, explore: bool) -> Res
         .map(Scope::parse)
         .transpose()?
         .filter(active);
-    let story = story_only(task);
+    let story = task.story_only();
     if explore && !story && approved.is_none() && project.is_none() {
         return Ok(None);
     }
@@ -421,7 +372,7 @@ fn analyze(base: &Path, result: Option<&Path>, input: Value) -> Result<Value> {
     let mut command = Command::new("node");
     command
         .arg("--experimental-strip-types")
-        .arg(crate::worker("adapters/explorers/impact.ts"))
+        .arg(crate::runtime::worker("adapters/explorers/impact.ts"))
         .arg(base);
     if let Some(candidate) = result {
         command.arg(candidate);
@@ -443,8 +394,8 @@ pub fn discover(root: &Path, scope: &Value) -> Result<Value> {
 
 fn delta(base: &Path, result: &Path, scope: &Value, validate_only: bool) -> Result<Value> {
     let grant = Scope::parse(scope)?;
-    let before = delivery::tree(base)?;
-    let after = delivery::tree(result)?;
+    let before = crate::checkout::tree(base)?;
+    let after = crate::checkout::tree(result)?;
     let mut changes = BTreeSet::new();
     let mut violations = vec![];
     for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
@@ -518,8 +469,8 @@ fn delta(base: &Path, result: &Path, scope: &Value, validate_only: bool) -> Resu
         json!({"scope":scope,"changes":changes,"validateOnly":validate_only}),
     )?;
     if !validate_only {
-        facts["before"] = json!(delivery::tree_hash(&before)?);
-        facts["after"] = json!(delivery::tree_hash(&after)?);
+        facts["before"] = json!(crate::checkout::tree_hash(&before)?);
+        facts["after"] = json!(crate::checkout::tree_hash(&after)?);
         facts["changes"] = json!(changes);
     }
     Ok(facts)
@@ -603,33 +554,6 @@ mod tests {
             assert!(error.contains(message), "{message} missing in {error}");
         }
         Ok(())
-    }
-
-    #[test]
-    fn story_limits_need_whole_words_and_can_be_lifted() {
-        for text in [
-            "Show the picker on a phone in Storybook only.",
-            "Storybook-only: add an unavailable example",
-            "Only change stories",
-            "Not a redesign. Stories only.",
-        ] {
-            assert_eq!(limits_to_stories(text), Some(true), "{text}");
-        }
-        for text in [
-            "Show chat history only on desktop",
-            "Keep the history-only view",
-            "Tell the story, only shorter",
-            "Make the button larger",
-        ] {
-            assert_eq!(limits_to_stories(text), None, "{text}");
-        }
-        for text in [
-            "Not Storybook only. Change the component too.",
-            "This is no longer story-only",
-            "Change the component, not just stories",
-        ] {
-            assert_eq!(limits_to_stories(text), Some(false), "{text}");
-        }
     }
 
     #[test]

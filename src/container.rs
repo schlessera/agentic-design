@@ -241,7 +241,7 @@ pub(crate) fn valid_attempt(attempt: &str) -> bool {
 
 pub fn command(folder: &Path, script: &str, args: &[&str], attempt: &str) -> Result<Command> {
     ensure!(
-        script == ADAPTER || Path::new(script) == crate::root().join(ADAPTER),
+        script == ADAPTER || Path::new(script) == crate::runtime::root().join(ADAPTER),
         "Unsupported container adapter"
     );
     ensure!(
@@ -303,7 +303,7 @@ fn isolated(
     server: bool,
 ) -> Result<Command> {
     let user = user(server)?;
-    let home = crate::design_home().context("Set DESIGN_HOME")?;
+    let home = crate::runtime::design_home().context("Set DESIGN_HOME")?;
     // Older client-only sync commands activate a release and exit. There is
     // no follower to prepare its image until a local Docker job is requested.
     let dir = image_dir(&home)?;
@@ -314,10 +314,10 @@ fn isolated(
         ensure!(!server, "Waiting for the managed preview image");
         let status = Command::new("node")
             .arg("--experimental-strip-types")
-            .arg(crate::worker("scripts/network.ts"))
+            .arg(crate::runtime::worker("scripts/network.ts"))
             .arg("__preview")
             .env("DESIGN_HOME", &home)
-            .env("DESIGN_ROOT", crate::root())
+            .env("DESIGN_ROOT", crate::runtime::root())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .status()?;
