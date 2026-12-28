@@ -262,12 +262,13 @@ function findStorybookCore(dirs: string[]): { entry: string; pkgPath: string; ov
 
 // Applied after the project's own configuration, so its stories, addons and
 // preview annotations keep resolving from the real config directory.
-function previewPreset(run: { changes?: FileChanges; stories?: string[]; webpack: boolean }) {
+function previewPreset(run: { changes?: FileChanges; stories?: string[]; argTypes?: string; webpack: boolean }) {
   let changes = run.changes
   return {
     type: 'virtual',
     name: 'agentic-design-preview',
     ...(run.stories ? { stories: () => run.stories } : {}),
+    ...(run.argTypes ? { previewAnnotations: (files: string[] = []) => [...files, run.argTypes] } : {}),
     framework(value: any) {
       const framework = typeof value === 'string' ? { name: value } : value
       return framework?.name?.includes('vue')
@@ -302,6 +303,17 @@ function previewPreset(run: { changes?: FileChanges; stories?: string[]; webpack
   }
 }
 
+// Storybook drops an argument from the URL when it does not know its type. A
+// story names only the arguments that it sets, and this build leaves out the
+// component's documentation. The option's own values have the right types.
+async function writeArgTypes(dir: string, args: Options['args']) {
+  if (!args || !Object.keys(args).length) return undefined
+  const types = Object.entries(args).map(([name, value]) => [name, { type: { name: typeof value } }])
+  const file = join(dir, '.design-args-' + randomBytes(6).toString('hex') + '.mjs')
+  await writeFile(file, `export const argTypes = ${JSON.stringify(Object.fromEntries(types))}\n`, { flag: 'wx' })
+  return file
+}
+
 export async function buildStorybookFast(
   root: string,
   base: string,
@@ -309,6 +321,7 @@ export async function buildStorybookFast(
   opts: {
     configDir?: string
     stories?: string[]
+    args?: Options['args']
     state?: WarmState
     changes?: FileChanges
     useTempCore?: boolean
@@ -326,7 +339,8 @@ export async function buildStorybookFast(
   )
   if (!coreLoc) return void await cli()
 
-  const preset = { changes: opts.changes, stories: opts.stories, webpack: false }
+  const argTypes = await writeArgTypes(dirname(output), opts.args)
+  const preset = { changes: opts.changes, stories: opts.stories, argTypes, webpack: false }
   const start = performance.now()
   let exitCode: number | null = 0
   try {
@@ -381,6 +395,7 @@ export async function buildStorybookFast(
     exitCode = 1
     throw error
   } finally {
+    if (argTypes) await rm(argTypes, { force: true })
     if (exitCode !== null) {
       recordBuildTiming('storybook', 'build', 5, ['--preview-only', '--quiet'], start, exitCode)
     }
@@ -681,7 +696,7 @@ export async function buildTemporaryStorybookFast(
   componentName: string,
   renderer: string,
   installFn: (dir: string) => void,
-  opts: { cacheDir?: string; state?: WarmState; changes?: FileChanges } = {},
+  opts: { cacheDir?: string; state?: WarmState; changes?: FileChanges; args?: Options['args'] } = {},
 ): Promise<void> {
   const vue = pkg.framework === 'vue'
   const framework = vue ? ['vue'] : ['react', 'react-dom']
@@ -742,6 +757,7 @@ export async function buildTemporaryStorybookFast(
       state: harness.cleanup ? undefined : opts.state,
       // The only story is the generated one, so every edit can affect it.
       changes: opts.changes && { all: true, changed: [], deleted: [] },
+      args: opts.args,
       useTempCore: true,
     })
   } finally {

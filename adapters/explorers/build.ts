@@ -91,7 +91,7 @@ async function temporaryStorybook(root: string, base: string, pkg: Package, outp
   await buildTemporaryStorybookFast(
     root, base, pkg, output, component, componentName, renderer,
     dir => install(dir),
-    { cacheDir: runtime.cacheDir, state: runtime.state, changes: runtime.changes },
+    { cacheDir: runtime.cacheDir, state: runtime.state, changes: runtime.changes, args: options.args },
   )
   const catalog = await storybookCatalog(output, options)
   return catalog.map(entry => ({ ...entry, source: join(pkg.path, component), title: basename(component) + ' / Default' }))
@@ -106,7 +106,7 @@ function scopeChanges(changes: FileChanges | undefined, pkgPath: string): FileCh
 
 // Keep native stories, their decorators and relative imports at their original
 // paths. Only the list of stories to build changes.
-async function buildRequestedStories(root: string, base: string, output: string, pkg: Package, ids: string[], runtime: BuildRuntime) {
+async function buildRequestedStories(root: string, base: string, output: string, pkg: Package, ids: string[], options: Options, runtime: BuildRuntime) {
   const wanted = new Set(ids.map(id => id.split('--')[0]))
   const found = new Set<string>()
   const files: string[] = []
@@ -123,6 +123,7 @@ async function buildRequestedStories(root: string, base: string, output: string,
   await buildStorybookFast(root, base, output, {
     // Generated or explicitly overridden IDs need the complete native index.
     stories: found.size === wanted.size ? files : undefined,
+    args: options.args,
     state: runtime.state,
     changes: scopeChanges(runtime.changes, pkg.path),
   })
@@ -234,8 +235,8 @@ export async function build(
   try {
     const explorerPromise = (async () => {
       if (explorer === 'storybook') {
-        if (settings?.stories === 'requested') await buildRequestedStories(root, base, output, pkg, [wanted, ...(options.screen ? [options.screen] : [])], effectiveRuntime)
-        else await buildStorybookFast(root, base, output, { state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path) })
+        if (settings?.stories === 'requested') await buildRequestedStories(root, base, output, pkg, [wanted, ...(options.screen ? [options.screen] : [])], options, effectiveRuntime)
+        else await buildStorybookFast(root, base, output, { args: options.args, state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path) })
         return await storybookCatalog(output, options)
       } else if (explorer === 'histoire') {
         return await nativeHistoire(root, base, pkg, output, options, effectiveRuntime)

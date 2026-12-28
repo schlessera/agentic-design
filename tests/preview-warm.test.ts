@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
 import { promisify } from 'node:util'
+import { chromium } from 'playwright'
 import type { Built, Options } from '../adapters/explorers/catalog.ts'
 
 const run = promisify(execFile)
@@ -132,6 +133,37 @@ if (process.env.DESIGN_EXPLORER_TESTS === '1') {
     assert.equal(built.screenPath, built.path)
     assert.equal(built.simulated, false)
     assert.deepEqual(built.viewport, { width: 448, height: 912 })
+  })
+
+  // Storybook accepts an argument from the URL only when it knows the type.
+  test('A Storybook preview applies arguments that the story does not set', { timeout: 300000 }, async t => {
+    const browser = await chromium.launch()
+    t.after(() => browser.close())
+    const page = await browser.newPage()
+    page.setDefaultTimeout(10000)
+    const shown = async ({ site, built }: { site: string; built: Built }) => {
+      await page.unrouteAll()
+      await page.route('**/*', route => route.fulfill({ path: join(site, new URL(route.request().url()).pathname) }).catch(() => route.abort()))
+      await page.goto('http://preview.localhost' + built.path)
+      return page.locator('#storybook-root > *').innerText()
+    }
+    const react = await project(t, {
+      'package.json': { name: 'arguments', private: true, type: 'module',
+        dependencies: { react: '19.3.1', 'react-dom': '19.3.1' },
+        devDependencies: { storybook: '11.0.5', '@storybook/react-vite': '11.0.5', vite: '8.4.3', typescript: '5.9.3' } },
+      '.storybook/main.js': "export default { stories: ['../src/*.stories.jsx'], framework: '@storybook/react-vite' }\n",
+      'src/Badge.jsx': 'export const Badge = ({ label, active, size }) => <b>{JSON.stringify([label, active, size])}</b>\n',
+      'src/Badge.stories.jsx': "import { Badge } from './Badge.jsx'\nexport default { title: 'Badge', component: Badge }\nexport const Plain = {}\n",
+    })
+    assert.equal(await shown(await react.build({ args: { label: 'Hello', active: true, size: 3 } })), '["Hello",true,3]')
+    // The same process must not remember them.
+    const plain = await react.build({})
+    assert.equal(await shown(plain), '[null,null,null]')
+    assert.ok(!(await readdir(dirname(plain.site))).some(name => name.startsWith('.design-args')))
+
+    const vue = await project(t, vueApp)
+    const temporary = await vue.build({ explorer: 'temporary', component: 'src/Card.vue', useApp: false, args: { firstProp: 'Hello' } })
+    assert.match(await shown(temporary), /"firstProp": "Hello"/)
   })
 
   test('A warm Vue Storybook uses an imported props type that changed on its own', { timeout: 300000 }, async t => {
