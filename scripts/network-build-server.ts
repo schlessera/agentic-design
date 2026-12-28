@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import type { Device, Devices } from './network-auth.ts'
@@ -33,6 +33,19 @@ async function stop(root:string,attempt:string,folder?:string) {
     return
   }
   await rm(marker,{force:true})
+}
+
+// Whether the gateway that created this folder still runs. In a container each
+// gateway gets the same process ID, and after a restart any program can have it.
+async function running(pid:number,folder:string) {
+  if (pid === process.pid) return false
+  try { process.kill(pid,0) }
+  catch (err) { if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false }
+  try {
+    const {stdout} = await run('ps',['-o','lstart=','-p',String(pid)],{timeout:5000,env:{...process.env,LC_ALL:'C'}})
+    // ps reports whole seconds.
+    return !(Date.parse(stdout.trim()) > (await stat(folder)).mtimeMs + 2000)
+  } catch { return true }
 }
 
 // Only the fixed Rust Docker runner receives the unpacked source. It reads
@@ -85,9 +98,8 @@ export class BuildServer {
       }
       const match = /^(\d+)-([a-f0-9]{32})$/.exec(name)
       if (!match) continue
-      try { process.kill(Number(match[1]),0); continue }
-      catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') continue }
       const folder = join(this.root,name)
+      if (await running(Number(match[1]),folder)) continue
       try { await stop(this.root,match[2],folder) }
       finally { await rm(folder,{recursive:true,force:true,maxRetries:3}) }
     }

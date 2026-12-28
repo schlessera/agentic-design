@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { Devices, Shares } from '../scripts/network-auth.ts'
+import { BuildServer } from '../scripts/network-build-server.ts'
 import { Relay } from '../scripts/network-relay.ts'
 
 function fixture(t:TestContext) {
@@ -32,7 +34,7 @@ function fixture(t:TestContext) {
     assert.deepEqual(job.work.input,{taskId:share.id,watch:false})
     await respond(job.requestId,task)
   }
-  return {devices,pair,viewer,worker,grants,local,share,session,task,relay,signal,poll,call,respond,register}
+  return {home,devices,pair,viewer,worker,grants,local,share,session,task,relay,signal,poll,call,respond,register}
 }
 
 test('sharing requires separate device and task grants and isolates identical local IDs', async t=>{
@@ -199,4 +201,50 @@ test('a project listing conditionally refreshes the worker snapshot without waki
   assert.equal(refresh.work.input.watch,false)
   await respond(refresh.requestId,{unchanged:true,cursor})
   assert.equal(relay.list()[0].name,task.name)
+})
+
+test('a damaged copy of a shared task cannot stop the server and returns with its worker',async t=>{
+  const {home,devices,worker,session,share,task,relay,signal,register,pair,grants} = fixture(t)
+  await register()
+  const other = pair('desktop')
+  const second = new Shares(home + '/desktop',other).add('e'.repeat(32),false)
+  assert.notEqual(second.id,grants.add('a'.repeat(32),false).id)
+  const dir = join(home,'network/shared')
+  writeFileSync(join(dir,second.id),JSON.stringify({share:second,task:{...task,id:second.taskId}}))
+  relay.close()
+  truncateSync(join(dir,share.id),40)
+  for (const [name,age] of [['.'+'1'.repeat(32),120],['.'+'2'.repeat(32),0]] as const) {
+    writeFileSync(join(dir,name),'{')
+    utimesSync(join(dir,name),Date.now()/1000-age,Date.now()/1000-age)
+  }
+  const notices = t.mock.method(console,'error',()=>{})
+  const restarted = new Relay(home,devices)
+  t.after(()=>restarted.close())
+  assert.match(String(notices.mock.calls[0].arguments[0]),/damaged copy/)
+  assert.deepEqual(restarted.list().map(t=>t.id),[second.id])
+  assert.deepEqual(readdirSync(dir).sort(),['.'+'2'.repeat(32),second.id].sort())
+  const {jobs:[job]} = await restarted.worker(worker,'poll',{session,shares:[share],running:[]},signal) as {jobs:{requestId:string}[]}
+  await restarted.worker(worker,'result',{session,requestId:job.requestId,result:task},signal)
+  assert.deepEqual(restarted.list().map(t=>t.id).sort(),[share.id,second.id].sort())
+})
+
+test('a starting server removes interrupted uploads even when their process ID is in use again',async t=>{
+  const {home,devices} = fixture(t)
+  const binary = process.env.DESIGN_BIN
+  process.env.DESIGN_BIN = '/usr/bin/true'
+  t.after(()=>{ if (binary === undefined) delete process.env.DESIGN_BIN; else process.env.DESIGN_BIN = binary })
+  const root = join(home,'network/build-jobs')
+  const folder = (pid:number,digit:string) => {
+    const name = pid + '-' + digit.repeat(32)
+    mkdirSync(join(root,name,'src'),{recursive:true})
+    return name
+  }
+  folder(process.pid,'1') // As in a container, where every gateway has the same ID.
+  const other = spawn('sleep',['30'])
+  t.after(()=>{ other.kill() })
+  // The program started after this folder was last used, so it cannot own it.
+  utimesSync(join(root,folder(other.pid!,'2')),Date.now()/1000-60,Date.now()/1000-60)
+  const live = folder(process.ppid,'3')
+  await new BuildServer(home,devices).recover()
+  assert.deepEqual(readdirSync(root),[live])
 })
