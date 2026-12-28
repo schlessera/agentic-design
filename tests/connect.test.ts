@@ -320,3 +320,19 @@ exec "${process.execPath}" "${state}.mjs" "$@"
     mode: "persistent", host: "pi", sessionId: "test-session", connected: false,
   });
 });
+
+test("A pairing message that T3 rejects shows the reason of T3", { timeout: 20_000 }, async t => {
+  const p = setup(t);
+  const taskId = await p.open();
+  const connect = (mode: string) => p.launch(["t3", "--task", taskId, "--thread", "thread", "--pair",
+    ...proxy, mode, p.checkout, join(p.state, "message")]);
+  const refused = connect("refused");
+  await refused.waitFor(/T3 rejected t3_thread_send\. The thread is being moved\.\n.*not confirmed/);
+  assert.equal(await refused.stop(), 1);
+  // Posting the message by hand would not help here. Every request would fail.
+  const denied = connect("denied");
+  assert.equal((await denied.close)[0], 1);
+  assert.match(denied.log(), /higher permission mode than your T3 sign-in allows/);
+  assert.doesNotMatch(denied.log(), /not confirmed|post these two lines/);
+  assert.partialDeepStrictEqual(await p.call("task.get", { taskId }), { host: "cli", connected: false });
+});

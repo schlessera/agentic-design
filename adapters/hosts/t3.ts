@@ -58,6 +58,21 @@ const methods = new Set(["tools/list", "t3_environment_read", "t3_project_list",
 const argumentNames = ["environmentId", "projectId", "threadId", "cursor", "beforePosition", "limit", "maxCharsPerItem",
   "clientRequestId", "mode", "message", "action"];
 
+// Why T3 refused a call. The text comes from the user's own T3 server.
+function rejection(name: string, content: unknown) {
+  const text: unknown = Array.isArray(content) ? content.find(block => block?.type === "text")?.text : undefined;
+  let reason: { code?: unknown; message?: unknown } = {};
+  try { reason = JSON.parse(String(text)) ?? {}; } catch { /* Older T3 versions send plain text. */ }
+  // The sign-in was approved for a lower permission mode than the thread
+  // uses. Every later request would fail in the same way.
+  if (reason.code === "runtime_mode_escalation_denied") {
+    return new BindingError("This T3 thread has a higher permission mode than your T3 sign-in allows. " +
+      "Use a thread with a lower mode. Or remove the sign-in in T3 under Settings → Sharing & access, connect again and approve more access.");
+  }
+  const detail = String(reason.message ?? text ?? "").replace(/\p{C}/gu, " ").replace(/\s+/g, " ").trim().slice(0, 300);
+  return new Error(`T3 rejected ${name}. ${detail || "Check the binding and host permissions."}`);
+}
+
 export async function outsideAgent(client: Client, taskId?: string): Promise<Tools> {
   async function observe<T>(name: string, input: object, request: () => Promise<T>) {
     const started = performance.now();
@@ -89,7 +104,7 @@ export async function outsideAgent(client: Client, taskId?: string): Promise<Too
   if (!supported) throw new Error("T3 outside-agent connection needs explicit queue and clientRequestId");
   return <T>(name: string, input: object, signal?: AbortSignal): Promise<T> => observe(name, input, async () => {
     const result = await client.callTool({ name, arguments: { ...input } }, undefined, { signal });
-    if (result.isError) throw new Error(`T3 rejected ${name}. Check the binding and host permissions.`);
+    if (result.isError) throw rejection(name, result.content);
     if (result.structuredContent) return result.structuredContent as T;
     const block = Array.isArray(result.content) ? result.content[0] : undefined;
     if (block?.type !== "text") throw new Error(`Missing response from ${name}`);

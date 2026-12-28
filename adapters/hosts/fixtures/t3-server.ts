@@ -63,6 +63,11 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     assert.equal(params.name, "t3_thread_send");
     assert.equal(args.threadId, "thread");
     assert.equal(args.mode, "queue");
+    const refused = {
+      denied: { _tag: "OrchestratorMcpFailure", code: "runtime_mode_escalation_denied", message: "Thread runs above this limit." },
+      refused: { _tag: "OrchestratorMcpFailure", code: "invalid_request", message: "The thread\nis being moved." },
+    }[process.argv[2]];
+    if (refused) return { isError: true, content: [{ type: "text", text: JSON.stringify(refused) }] };
     if (origin) {
       assert.equal(thread.pendingQuestionRequestIds.length, 0);
       assert.ok(String(args.message).startsWith(`[${args.clientRequestId}]\n`));

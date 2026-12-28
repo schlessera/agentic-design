@@ -339,6 +339,7 @@ async function pairThread(
       }
     } catch (error) {
       if (signal.aborted || error instanceof BindingError) throw error;
+      if (!deadline.aborted) console.error(error instanceof Error ? error.message : String(error));
       console.error("Pairing was not confirmed. Check for a queued message before posting. Wait for it or cancel and reconnect later.");
     }
   }
