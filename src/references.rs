@@ -273,90 +273,101 @@ fn capture(store: &Store, task: &Task, input: &Value) -> Result<Value> {
     Ok(item)
 }
 
-pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) -> Result<Value> {
+fn library(store: &Store) -> PathBuf {
+    store.home.join("inspiration")
+}
+
+fn attach(store: &Store, task: &Task, material: Value) -> Result<Value> {
+    store.update(&task.id, |t| {
+        if let Some(item) = t.materials.iter().find(|item| item["id"] == material["id"]) {
+            return Ok(item.clone());
+        }
+        t.materials.push(material.clone());
+        Ok(material)
+    })
+}
+
+pub fn add(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    attach(store, task, capture(store, task, input)?)
+}
+
+/// Copy a saved reference from the shared library into this task.
+pub fn import(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    let library = library(store);
+    let item = load_library(&library, arg(input, "id")?)?;
+    copy_evidence(&item, &library, &store.root(task))?;
+    attach(store, task, item)
+}
+
+pub fn read(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
     let root = store.root(task);
-    let library = store.home.join("inspiration");
-    let key = || arg(input, "id");
-    match op {
-        "reference.add" | "reference.import" => {
-            let material = if op == "reference.add" {
-                capture(store, task, input)?
-            } else {
-                let item = load_library(&library, key()?)?;
-                copy_evidence(&item, &library, &root)?;
-                item
-            };
-            store.update(&task.id, |t| {
-                if let Some(item) = t.materials.iter().find(|item| item["id"] == material["id"]) {
-                    return Ok(item.clone());
-                }
-                t.materials.push(material.clone());
-                Ok(material)
-            })
-        }
-        "reference.list" => Ok(json!(task.materials)),
-        "reference.read" => {
-            let material = lookup(task, key()?)?;
-            let (path, image) = checked_file(&root, arg(material, "hash")?, "png")?;
-            let (_, structure) = checked_file(&root, arg(material, "structureHash")?, "json")?;
-            let mut result = json!({"material":material, "image":STANDARD.encode(image),
-                "structure":serde_json::from_slice::<Value>(&structure)?, "untrustedContent":true});
-            if private {
-                result["imagePath"] = json!(path);
-            }
-            Ok(result)
-        }
-        "reference.use" => store.update(&task.id, |t| {
-            let revision_id = arg(input, "revisionId")?;
-            let revision = t.revision(revision_id)?;
-            ensure!(private || revision.visible(), "Awaiting review");
-            let note = arg(input, "note")?;
-            ensure!(
-                note.len() <= 4000,
-                "Keep the influence note under 4000 bytes"
-            );
-            let key = key()?;
-            let item = t
-                .materials
-                .iter_mut()
-                .find(|item| item["id"] == key)
-                .context("Unknown reference for this task")?;
-            let usage = json!({"revisionId":revision_id,"note":note});
-            let uses = item["uses"]
-                .as_array_mut()
-                .context("Invalid usage record")?;
-            if !uses.contains(&usage) {
-                uses.push(usage);
-            }
-            Ok(item.clone())
-        }),
-        "reference.save" => {
-            let key = key()?;
-            let mut item = lookup(task, key)?.clone();
-            item["uses"] = json!([]);
-            fs::create_dir_all(&library)?;
-            copy_evidence(&item, &root, &library)?;
-            write(&library, key, "material", &serde_json::to_vec(&item)?)?;
-            Ok(item)
-        }
-        "reference.library" => {
-            if !library.exists() {
-                return Ok(json!([]));
-            }
-            let mut items = vec![];
-            for entry in fs::read_dir(&library)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|v| v == "material") {
-                    let key = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .context("Invalid library item")?;
-                    items.push(load_library(&library, key)?);
-                }
-            }
-            items.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
-            Ok(json!(items))
-        }
-        _ => bail!("Unknown reference operation"),
+    let material = lookup(task, arg(input, "id")?)?;
+    let (path, image) = checked_file(&root, arg(material, "hash")?, "png")?;
+    let (_, structure) = checked_file(&root, arg(material, "structureHash")?, "json")?;
+    let mut result = json!({"material":material, "image":STANDARD.encode(image),
+        "structure":serde_json::from_slice::<Value>(&structure)?, "untrustedContent":true});
+    if private {
+        result["imagePath"] = json!(path);
     }
+    Ok(result)
+}
+
+/// Record that a reference influenced a revision.
+pub fn record_use(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+    store.update(&task.id, |t| {
+        let revision_id = arg(input, "revisionId")?;
+        let revision = t.revision(revision_id)?;
+        ensure!(private || revision.visible(), "Awaiting review");
+        let note = arg(input, "note")?;
+        ensure!(
+            note.len() <= 4000,
+            "Keep the influence note under 4000 bytes"
+        );
+        let key = arg(input, "id")?;
+        let item = t
+            .materials
+            .iter_mut()
+            .find(|item| item["id"] == key)
+            .context("Unknown reference for this task")?;
+        let usage = json!({"revisionId":revision_id,"note":note});
+        let uses = item["uses"]
+            .as_array_mut()
+            .context("Invalid usage record")?;
+        if !uses.contains(&usage) {
+            uses.push(usage);
+        }
+        Ok(item.clone())
+    })
+}
+
+/// Save a reference to the library shared by all tasks.
+pub fn save(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    let library = library(store);
+    let key = arg(input, "id")?;
+    let mut item = lookup(task, key)?.clone();
+    item["uses"] = json!([]);
+    fs::create_dir_all(&library)?;
+    copy_evidence(&item, &store.root(task), &library)?;
+    write(&library, key, "material", &serde_json::to_vec(&item)?)?;
+    Ok(item)
+}
+
+pub fn list_library(store: &Store) -> Result<Value> {
+    let library = library(store);
+    if !library.exists() {
+        return Ok(json!([]));
+    }
+    let mut items = vec![];
+    for entry in fs::read_dir(&library)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|v| v == "material") {
+            let key = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .context("Invalid library item")?;
+            items.push(load_library(&library, key)?);
+        }
+    }
+    items.sort_by(|a, b| a["title"].as_str().cmp(&b["title"].as_str()));
+    Ok(json!(items))
 }

@@ -360,13 +360,7 @@ fn project_source(store: &Store, task: &Task, input: &Value, output: &Path) -> R
     ]))
 }
 
-pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) -> Result<Value> {
-    ensure!(arg(input, "taskId")? == task.id, "Task mismatch");
-    if op == "session.export" {
-        ensure!(private, "Session export is private");
-        return export_session(store, task);
-    }
-    ensure!(op == "artifact.export", "Unknown export");
+pub fn export_artifact(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
     let format = arg(input, "format")?;
     let filename = match format {
         "png" => "design.png",
@@ -470,7 +464,7 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn export_session(store: &Store, task: &Task) -> Result<Value> {
+pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
     ensure!(
         task.options.get("archive").is_none(),
         "Use the preserved archive to reopen recovered pages"
@@ -787,7 +781,8 @@ fn restore_source(base: &Path, patch: &Path, to: &Path) -> Result<()> {
     source::copy_tree(&candidate, to)
 }
 
-fn import_session(store: &Store, path: &Path, input: &Value) -> Result<Task> {
+pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
+    let path = &imported(input)?;
     let scratch = tempfile::tempdir_in(&store.home)?;
     let dir = scratch.path().join("session");
     zip("session-unpack", &dir, path)?;
@@ -988,7 +983,8 @@ fn link_site(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn import_archive(store: &Store, path: &Path, input: &Value) -> Result<Task> {
+pub fn import_archive(store: &Store, input: &Value) -> Result<Task> {
+    let path = &imported(input)?;
     let html = path
         .extension()
         .and_then(|v| v.to_str())
@@ -1081,7 +1077,7 @@ fn import_archive(store: &Store, path: &Path, input: &Value) -> Result<Task> {
     })
 }
 
-pub fn import(store: &Store, op: &str, input: &Value) -> Result<Task> {
+fn imported(input: &Value) -> Result<PathBuf> {
     ensure!(
         input["trusted"] == true,
         "Confirm trust before opening imported code"
@@ -1091,9 +1087,5 @@ pub fn import(store: &Store, op: &str, input: &Value) -> Result<Task> {
         path.is_file() && path.metadata()?.len() <= 512 * 1024 * 1024,
         "Expected an archive up to 512 MiB"
     );
-    match op {
-        "session.import" => import_session(store, &path, input),
-        "archive.import" => import_archive(store, &path, input),
-        _ => bail!("Unknown import"),
-    }
+    Ok(path)
 }

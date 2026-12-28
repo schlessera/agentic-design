@@ -1917,73 +1917,116 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
     Ok(out)
 }
 
-pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) -> Result<Value> {
-    let apply = matches!(op, "patch.apply" | "patch.authorizeApply");
-    let undo = matches!(op, "patch.undo" | "patch.authorizeUndo");
-    if apply || undo {
-        let interactive = matches!(op, "patch.authorizeApply" | "patch.authorizeUndo");
+// Hold the checkout and re-read the task, which may have moved while waiting.
+fn current(store: &Store, task: &Task) -> Result<(CheckoutGuard, Task)> {
+    let guard = checkout_lock(store, task)?;
+    let current = store.get(&task.id)?;
+    ensure!(current.checkout == task.checkout, "Destination changed");
+    Ok((guard, current))
+}
+
+/// Record the decision and review evidence for a delivery.
+pub fn record_delivery(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    let (_guard, task) = current(store, task)?;
+    delivery_record(store, &task, input)
+}
+
+/// Register the project checks that a patch must pass.
+pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    let (_guard, task) = current(store, task)?;
+    store.claimed(&task.id, input["claimId"].as_str(), None, |task| {
+        let design = arg(input, "revisionId")?;
+        reviewed(store, task, design)?;
+        let candidate = input["candidateId"].as_str();
         ensure!(
-            interactive == private && input["confirm"] == true,
-            "Apply and undo require explicit reviewer confirmation for the selected patch"
+            candidate.is_some() || !crate::implementation::requires_candidate(task),
+            "Register checks for the reviewed implementation candidate"
         );
-    }
-    if op == "patch.verify" {
-        let (_, run) = start_verification(store, task, input, private)?;
-        return finish_verification(store, run);
-    }
+        let board = crate::implementation::target(store, task, candidate)?;
+        let target = candidate.unwrap_or(design);
+        reviewed(store, &board, target)?;
+        Registry::register(store, &board, design, target, input)
+    })
+}
+
+pub fn prepare_patch(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+    let (_guard, task) = current(store, task)?;
+    let (paths, plan) = prepare(store, &task, input)?;
+    report(store, &store.get(&task.id)?, &plan, &paths, private)
+}
+
+pub fn inspect_patch(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
     if private
-        && op == "patch.inspect"
         && input["revisionId"].is_null()
         && input.get("candidateId").is_none()
         && input.get("planId").is_none()
     {
         return status(store, task, arg(input, "patchId")?);
     }
-    let _guard = checkout_lock(store, task)?;
-    let current = store.get(&task.id)?;
-    ensure!(current.checkout == task.checkout, "Destination changed");
-    let task = &current;
-    if op == "delivery.record" {
-        ensure!(private, "Request private records through the coding task");
-        return delivery_record(store, task, input);
-    }
-    if op == "verification.plan" {
-        ensure!(private, "Register project checks from the trusted CLI");
-        return store.claimed(&task.id, input["claimId"].as_str(), None, |task| {
-            let design = arg(input, "revisionId")?;
-            reviewed(store, task, design)?;
-            let candidate = input["candidateId"].as_str();
-            ensure!(
-                candidate.is_some() || !crate::implementation::requires_candidate(task),
-                "Register checks for the reviewed implementation candidate"
-            );
-            let board = crate::implementation::target(store, task, candidate)?;
-            let target = candidate.unwrap_or(design);
-            reviewed(store, &board, target)?;
-            Registry::register(store, &board, design, target, input)
-        });
-    }
-    let (paths, mut plan) = if op == "patch.prepare" {
-        prepare(store, task, input)?
-    } else {
-        Inputs::load(store, task, input)?
-    };
-    match op {
-        "patch.prepare" | "patch.inspect" => {}
-        "patch.cancel" => {
-            let run = arg(input, "runId")?;
-            ensure!(
-                plan.run_id.as_deref() == Some(run),
-                "Verification is no longer current"
-            );
-            store.participant(&task.id, private, input["claimId"].as_str(), |_| {
-                verification::cancel(run);
-                Ok(())
-            })?;
-        }
-        _ if apply || undo => write(store, task, &paths, &mut plan, undo)?,
-        _ => bail!("Unknown patch operation"),
-    }
+    let (_guard, task) = current(store, task)?;
+    let (paths, plan) = Inputs::load(store, &task, input)?;
+    report(store, &store.get(&task.id)?, &plan, &paths, private)
+}
+
+/// Stop the verification that the caller names.
+pub fn cancel_patch(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+    let (_guard, task) = current(store, task)?;
+    let (paths, plan) = Inputs::load(store, &task, input)?;
+    let run = arg(input, "runId")?;
+    ensure!(
+        plan.run_id.as_deref() == Some(run),
+        "Verification is no longer current"
+    );
+    store.participant(&task.id, private, input["claimId"].as_str(), |_| {
+        verification::cancel(run);
+        Ok(())
+    })?;
+    report(store, &store.get(&task.id)?, &plan, &paths, private)
+}
+
+/// How the reviewer confirmed a write: in Studio, or at the terminal prompt
+/// of `design apply` and `design undo`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Confirmed {
+    Studio,
+    Terminal,
+}
+
+pub fn apply_patch(
+    store: &Store,
+    task: &Task,
+    input: &Value,
+    private: bool,
+    by: Confirmed,
+) -> Result<Value> {
+    change_checkout(store, task, input, private, by, false)
+}
+
+pub fn undo_patch(
+    store: &Store,
+    task: &Task,
+    input: &Value,
+    private: bool,
+    by: Confirmed,
+) -> Result<Value> {
+    change_checkout(store, task, input, private, by, true)
+}
+
+fn change_checkout(
+    store: &Store,
+    task: &Task,
+    input: &Value,
+    private: bool,
+    by: Confirmed,
+    undo: bool,
+) -> Result<Value> {
+    ensure!(
+        private == (by == Confirmed::Terminal) && input["confirm"] == true,
+        "Apply and undo require explicit reviewer confirmation for the selected patch"
+    );
+    let (_guard, task) = current(store, task)?;
+    let (paths, mut plan) = Inputs::load(store, &task, input)?;
+    write(store, &task, &paths, &mut plan, undo)?;
     report(store, &store.get(&task.id)?, &plan, &paths, private)
 }
 
@@ -2100,10 +2143,15 @@ mod tests {
         Ok((sandbox, store, task, registration))
     }
 
+    fn verify(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+        let (_, run) = start_verification(store, task, input, private)?;
+        finish_verification(store, run)
+    }
+
     fn register(store: &Store, task: &Task, input: &Value) -> Result<Value> {
-        let registered = call(store, task, "verification.plan", input, true)?;
+        let registered = plan_checks(store, task, input)?;
         let mut request = json!({"revisionId":input["revisionId"],"candidateId":input["candidateId"],"planId":registered["planId"]});
-        let patch = call(store, task, "patch.prepare", &request, true)?;
+        let patch = prepare_patch(store, task, &request, true)?;
         request["patchId"] = patch["patchId"].clone();
         request["confirm"] = json!(true);
         Ok(request)
@@ -2112,13 +2160,7 @@ mod tests {
     #[test]
     fn replay_diagnostics_and_substitution_cannot_grant_readiness() -> Result<()> {
         let (_sandbox, store, task, mut registration) = fixture()?;
-        let inspection = call(
-            &store,
-            &task,
-            "patch.prepare",
-            &json!({"revisionId":task.locked_id}),
-            true,
-        )?;
+        let inspection = prepare_patch(&store, &task, &json!({"revisionId":task.locked_id}), true)?;
         let legacy = json!({"patchId":inspection["patchId"],"confirm":true});
         let (paths, mut journal) = Inputs::load(&store, &task, &legacy)?;
         journal.status = PatchStatus::Applying;
@@ -2127,35 +2169,34 @@ mod tests {
             .push(json!({"command":["node","--version"],"status":"passed"}));
         paths.save(&journal)?;
         assert_eq!(
-            call(&store, &task, "patch.inspect", &legacy, true)?["canApply"],
+            inspect_patch(&store, &task, &legacy, true)?["canApply"],
             false
         );
-        assert!(call(&store, &task, "patch.authorizeApply", &legacy, true).is_err());
-        assert!(call(&store, &task, "verification.plan", &registration, false).is_err());
+        assert!(apply_patch(&store, &task, &legacy, true, Confirmed::Terminal).is_err());
         registration["checks"][1]["argv"][2] = json!(
             "require('node:assert').ok(require('node:fs').existsSync('retired.md'),'missing assertion')"
         );
         let mut input = register(&store, &task, &registration)?;
-        let replay = call(&store, &task, "patch.verify", &input, false)?;
+        let replay = verify(&store, &task, &input, false)?;
         assert_eq!(replay["status"], "replayed");
         assert_eq!(replay["checks"][1]["status"], "missing");
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
-        assert!(call(&store, &task, "patch.authorizeApply", &input, true).is_err());
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
+        assert!(apply_patch(&store, &task, &input, true, Confirmed::Terminal).is_err());
         input["checkIds"] = json!(["old"]);
-        let failed = call(&store, &task, "patch.verify", &input, false)?;
+        let failed = verify(&store, &task, &input, false)?;
         assert_eq!(failed["checks"][2]["status"], "failed");
         assert!(!failed.to_string().contains("missing assertion"));
         input["commands"] = json!([["node", "--version"]]);
-        assert!(call(&store, &task, "patch.verify", &input, true).is_err());
+        assert!(verify(&store, &task, &input, true).is_err());
         input.as_object_mut().unwrap().remove("checkIds");
-        let rerun = call(&store, &task, "patch.verify", &input, true)?;
+        let rerun = verify(&store, &task, &input, true)?;
         assert_eq!(rerun["status"], "failed");
         assert_eq!(rerun["checks"][2]["status"], "failed");
         assert_eq!(rerun["checks"][3]["status"], "passed");
         registration["checks"][1]["argv"] = json!(["node", "--version"]);
-        assert!(call(&store, &task, "verification.plan", &registration, true).is_err());
+        assert!(plan_checks(&store, &task, &registration).is_err());
         registration["checks"].as_array_mut().unwrap().pop();
-        assert!(call(&store, &task, "verification.plan", &registration, true).is_err());
+        assert!(plan_checks(&store, &task, &registration).is_err());
         Ok(())
     }
 
@@ -2167,12 +2208,12 @@ mod tests {
         );
         let mut input = register(&store, &task, &registration)?;
         input["checkIds"] = json!(["picker", "old"]);
-        let report = call(&store, &task, "patch.verify", &input, true)?;
+        let report = verify(&store, &task, &input, true)?;
         assert_eq!(report["canApply"], false);
         assert_eq!(report["checks"][2]["status"], "failed");
         assert!(arg(&report["checks"][3], "detail")?.contains("retired.md"));
         input["checkIds"] = json!(["picker"]);
-        let rerun = call(&store, &task, "patch.verify", &input, true)?;
+        let rerun = verify(&store, &task, &input, true)?;
         assert_eq!(rerun["canApply"], false);
         assert_eq!(rerun["checks"][2]["status"], "failed");
         Ok(())
@@ -2183,48 +2224,42 @@ mod tests {
         let (_sandbox, store, task, mut registration) = fixture()?;
         let mut input = register(&store, &task, &registration)?;
         input["checkIds"] = json!(["picker", "old"]);
-        let checked = call(&store, &task, "patch.verify", &input, false)?;
+        let checked = verify(&store, &task, &input, false)?;
         assert_eq!(checked["canApply"], true, "{checked}");
         input["checkIds"] = json!(["old"]);
         let (running, run) = start_verification(&store, &task, &input, false)?;
         assert_eq!(running["status"], "verifying");
         assert_eq!(running["checks"][2]["status"], "pending");
         assert_eq!(
-            call(&store, &task, "patch.inspect", &input, false)?["canApply"],
+            inspect_patch(&store, &task, &input, false)?["canApply"],
             false
         );
         drop(run);
         let home = store.home.clone();
         drop(store);
         let store = Store::open(home, 0)?;
-        let report = call(&store, &task, "patch.inspect", &input, false)?;
+        let report = inspect_patch(&store, &task, &input, false)?;
         assert_eq!(report["checks"][1]["status"], "passed");
         assert_eq!(report["checks"][2]["status"], "interrupted");
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
-        assert_eq!(
-            call(&store, &task, "patch.verify", &input, false)?["canApply"],
-            true
-        );
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
+        assert_eq!(verify(&store, &task, &input, false)?["canApply"], true);
         let (running, run) = start_verification(&store, &task, &input, false)?;
         let mut cancel = input.clone();
         cancel["runId"] = running["runId"].clone();
-        call(&store, &task, "patch.cancel", &cancel, false)?;
+        cancel_patch(&store, &task, &cancel, false)?;
         assert!(finish_verification(&store, run).is_err());
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
-        assert_eq!(
-            call(&store, &task, "patch.verify", &input, false)?["canApply"],
-            true
-        );
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
+        assert_eq!(verify(&store, &task, &input, false)?["canApply"], true);
         registration["checks"][0]["purpose"] = json!("Recheck layout");
         let changed = register(&store, &task, &registration)?;
         assert_ne!(changed["patchId"], input["patchId"]);
         assert_eq!(
-            call(&store, &task, "patch.inspect", &input, false)?["canApply"],
+            inspect_patch(&store, &task, &input, false)?["canApply"],
             false
         );
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
         assert_eq!(
-            call(&store, &task, "patch.inspect", &changed, false)?["checks"][0]["status"],
+            inspect_patch(&store, &task, &changed, false)?["checks"][0]["status"],
             "missing"
         );
         Ok(())
@@ -2238,29 +2273,29 @@ mod tests {
             Ok(t.clone())
         })?;
         let host = json!({"host":"t3","sessionId":task.session_id,"marker":task.marker});
-        let session = store.inbox(&task.id, "host.connect", &host)?;
-        assert!(call(&store, &task, "verification.plan", &registration, true).is_err());
+        let session = store.connect(&task.id, &host)?;
+        assert!(plan_checks(&store, &task, &registration).is_err());
         registration["claimId"] = session["claimId"].clone();
         let mut input = register(&store, &task, &registration)?;
         input["checkIds"] = json!(["picker", "old"]);
         assert!(start_verification(&store, &task, &input, true).is_err());
         input["claimId"] = session["claimId"].clone();
         let (response, run) = start_verification(&store, &task, &input, true)?;
-        store.inbox(&task.id, "host.disconnect", &session)?;
+        store.disconnect(&task.id, &session)?;
         input["runId"] = response["runId"].clone();
-        assert!(call(&store, &task, "patch.cancel", &input, true).is_err());
+        assert!(cancel_patch(&store, &task, &input, true).is_err());
         let error = finish_verification(&store, run).unwrap_err();
         assert!(error.to_string().contains("host claim"), "{error}");
         assert!(start_verification(&store, &task, &input, true).is_err());
         input.as_object_mut().unwrap().remove("claimId");
-        let stopped = call(&store, &task, "patch.inspect", &input, false)?;
+        let stopped = inspect_patch(&store, &task, &input, false)?;
         assert_eq!(stopped["status"], "interrupted");
         assert_eq!(stopped["canApply"], false);
-        let reviewer = call(&store, &task, "patch.verify", &input, false)?;
+        let reviewer = verify(&store, &task, &input, false)?;
         assert_eq!(reviewer["canApply"], true, "{reviewer}");
         assert_eq!(reviewer["checks"][1]["tests"]["passed"], 2);
         assert!(reviewer["checks"][1]["tests"]["names"].is_null());
-        let local = call(&store, &task, "patch.inspect", &input, true)?;
+        let local = inspect_patch(&store, &task, &input, true)?;
         assert_eq!(
             local["checks"][1]["tests"]["names"],
             json!(["grid layout", "planner inputs"])
@@ -2275,7 +2310,7 @@ mod tests {
             json!("require('node:assert').ok(require('node:fs').existsSync('retired.md'))");
         let mut original = register(&store, &task, &registration)?;
         original["checkIds"] = json!(["old"]);
-        let failed = call(&store, &task, "patch.verify", &original, true)?;
+        let failed = verify(&store, &task, &original, true)?;
         assert_eq!(failed["checks"][2]["status"], "failed");
         let replacement = id();
         let repaired = store.update(&task.id, |t| {
@@ -2292,7 +2327,7 @@ mod tests {
         registration["candidateId"] = json!(replacement);
         let mut reduced = registration.clone();
         reduced["checks"].as_array_mut().unwrap().pop();
-        let err = call(&store, &repaired, "verification.plan", &reduced, true).unwrap_err();
+        let err = plan_checks(&store, &repaired, &reduced).unwrap_err();
         assert!(
             err.to_string().contains("Retain required check old"),
             "{err}"
@@ -2302,7 +2337,7 @@ mod tests {
             t.implementation["requestId"] = json!(id());
             Ok(t.clone())
         })?;
-        let err = call(&store, &repaired, "verification.plan", &reduced, true).unwrap_err();
+        let err = plan_checks(&store, &repaired, &reduced).unwrap_err();
         assert!(
             err.to_string().contains("Retain required check old"),
             "{err}"
@@ -2318,7 +2353,7 @@ mod tests {
         let (sandbox, store, task, registration) = fixture()?;
         let mut input = register(&store, &task, &registration)?;
         input["checkIds"] = json!(["picker", "old"]);
-        call(&store, &task, "patch.verify", &input, true)?;
+        verify(&store, &task, &input, true)?;
         // Git asks this program for changed files before each check of a write.
         // Hold the first one after the journal says that writing has started.
         let (waiting, resume) = (sandbox.path().join("waiting"), sandbox.path().join("go"));
@@ -2344,10 +2379,12 @@ printf 'token\0/\0'
             &task.checkout,
             &["config", "core.fsmonitor", ".git/monitor"],
         )?;
-        for (op, status) in [("patch.apply", "applied"), ("patch.undo", "undone")] {
+        for (undo, status) in [(false, "applied"), (true, "undone")] {
             let (answer, reply) = std::sync::mpsc::channel();
             let result = std::thread::scope(|s| -> Result<Value> {
-                let writer = s.spawn(|| call(&store, &task, op, &input, false));
+                let writer = s.spawn(|| {
+                    change_checkout(&store, &task, &input, false, Confirmed::Studio, undo)
+                });
                 while !waiting.exists() && !writer.is_finished() {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -2355,7 +2392,7 @@ printf 'token\0/\0'
                 let answered = reply.recv_timeout(std::time::Duration::from_secs(5));
                 fs::write(&resume, "")?;
                 let result = writer.join().unwrap()?;
-                assert_eq!(answered, Ok(true), "{op} blocked another request");
+                assert_eq!(answered, Ok(true), "{status} blocked another request");
                 Ok(result)
             })?;
             assert_eq!(result["status"], status);
@@ -2376,13 +2413,13 @@ printf 'token\0/\0'
         let selected = "module.exports = 'title=Next message layout=grid debug=true'\n";
         let unfinished = "module.exports = 'title=Next message layout=list debug=true'\n";
         let mut input = register(&store, &task, &registration)?;
-        let initial = call(&store, &task, "patch.inspect", &input, true)?;
+        let initial = inspect_patch(&store, &task, &input, true)?;
         assert_eq!(initial["disputed"], json!(["picker.js", "private.txt"]));
         input["taskEdits"] =
             json!({"picker.js":[{"before":"title=Model","after":"title=Next message"}]});
         input["exclude"] = json!(["private.txt"]);
         input["checkIds"] = json!(["picker", "old"]);
-        let review = call(&store, &task, "patch.prepare", &input, true)?;
+        let review = prepare_patch(&store, &task, &input, true)?;
         assert_eq!(review["disputed"], json!([]));
         assert!(
             arg(&review, "designDiff")?
@@ -2393,38 +2430,38 @@ printf 'token\0/\0'
                 .contains("+module.exports = 'title=Next message layout=grid debug=false")
         );
         assert!(!arg(&review, "featureDiff")?.contains("private.txt"));
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
-        let verified = call(&store, &task, "patch.verify", &input, true)?;
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
+        let verified = verify(&store, &task, &input, true)?;
         assert_eq!(verified["status"], "verified", "{verified}");
         assert_eq!(verified["canApply"], true);
-        assert!(call(&store, &task, "patch.apply", &input, true).is_err());
+        assert!(apply_patch(&store, &task, &input, true, Confirmed::Studio).is_err());
         fs::write(&picker, "external\n")?;
         assert_eq!(
-            call(&store, &task, "patch.inspect", &input, false)?["status"],
+            inspect_patch(&store, &task, &input, false)?["status"],
             "drifted"
         );
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
         fs::write(&picker, unfinished)?;
         let (paths, mut plan) = Inputs::load(&store, &task, &input)?;
         store_before(&paths, &plan)?;
         plan.status = PatchStatus::Applying;
         paths.save(&plan)?;
         install_one(&plan, &plan.files[0], &paths.result, false)?;
-        let recovery = call(&store, &task, "patch.inspect", &input, false)?;
+        let recovery = inspect_patch(&store, &task, &input, false)?;
         assert_eq!(recovery["status"], "recovery");
         let remaining = arg(&recovery, "recoveryDiff")?;
         assert!(remaining.contains("picker.test.js") && remaining.contains("retired.md"));
         assert!(
             !remaining.contains("diff --git a/picker.js") && !remaining.contains("private.txt")
         );
-        assert!(call(&store, &task, "patch.apply", &input, false).is_err());
+        assert!(apply_patch(&store, &task, &input, false, Confirmed::Studio).is_err());
         for file in &plan.files[1..] {
             install_one(&plan, file, &paths.result, false)?;
         }
         drop(store);
         let store = Store::open(root.join("home"), 0)?;
         assert_eq!(
-            call(&store, &task, "patch.apply", &input, false)?["status"],
+            apply_patch(&store, &task, &input, false, Confirmed::Studio)?["status"],
             "applied"
         );
         assert_eq!(fs::read_to_string(&picker)?, selected);
@@ -2433,16 +2470,13 @@ printf 'token\0/\0'
         let mut diagnostic = input.clone();
         diagnostic.as_object_mut().unwrap().remove("checkIds");
         diagnostic["commands"] = json!([["node", "-e", "process.exit(1)"]]);
-        let failed = call(&store, &task, "patch.verify", &diagnostic, true)?;
+        let failed = verify(&store, &task, &diagnostic, true)?;
         assert_eq!(failed["destinationVerified"], false);
         assert_eq!(failed["canUndo"], true);
         drop(store);
         let store = Store::open(root.join("home"), 0)?;
-        assert_eq!(
-            call(&store, &task, "patch.inspect", &input, true)?["canUndo"],
-            true
-        );
-        let undone = call(&store, &task, "patch.undo", &input, false)?;
+        assert_eq!(inspect_patch(&store, &task, &input, true)?["canUndo"], true);
+        let undone = undo_patch(&store, &task, &input, false, Confirmed::Studio)?;
         assert_eq!(undone["status"], "undone", "{undone}");
         assert_eq!(fs::read_to_string(&picker)?, unfinished);
         assert!(retired.exists());

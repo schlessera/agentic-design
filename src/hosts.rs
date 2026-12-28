@@ -177,7 +177,7 @@ fn pi_default(checkout: &Path) -> Option<String> {
 
 // List configured models without network access. A missing or hung Pi only
 // leaves the choice to Pi's default.
-fn pi_models(task: &Task) -> Value {
+pub fn pi_models(task: &Task) -> Value {
     let mut cmd = Command::new("pi");
     cmd.args(["--offline", "--list-models"])
         .current_dir(&task.checkout)
@@ -241,115 +241,88 @@ impl Hosts {
         self.0.lock().unwrap().sessions.contains_key(task)
     }
 
-    pub fn call(
-        &self,
-        store: &Arc<Store>,
-        task: &Task,
-        op: &str,
-        input: &Value,
-        private: bool,
-    ) -> Result<Value> {
+    pub fn status(&self, task: &Task, private: bool) -> Value {
         let key = &task.id;
-        match op {
-            "host.status" => {
-                // Pairing a conversation can itself start a paid turn. Let the
-                // listener check the same limits before sending its marker.
-                let attach_error = available(task).err().map(|error| error.to_string());
-                let state = self.0.lock().unwrap();
-                let session = state.sessions.get(key);
-                let mut status = json!({
-                    "running":session.is_some(), "ready":session.is_some_and(|s| s.ready),
-                    "error":state.errors.get(key), "attachError":attach_error,
-                    "activity":state.activity.get(key)
-                });
-                drop(state);
-                if !private {
-                    status["piDefault"] = json!(pi_default(&task.checkout));
-                }
-                Ok(status)
-            }
-            "host.piModels" => {
-                ensure!(!private, "List Pi models in the workspace");
-                Ok(pi_models(task))
-            }
-            "host.attach" => {
-                ensure!(
-                    private,
-                    "Attach from the coding session in the original checkout"
-                );
-                let host = arg(input, "host")?;
-                let session_id = arg(input, "sessionId")?;
-                let marker = arg(input, "marker")?;
-                let checkout = Path::new(arg(input, "checkout")?);
-                let mode = input
-                    .get("mode")
-                    .map_or(Ok("temporary"), |_| arg(input, "mode"))?;
-                let workspace = input["workspace"] == true;
-                ensure!(
-                    matches!(host, "pi" | "t3")
-                        && matches!(mode, "temporary" | "persistent")
-                        && !marker.contains(['\n', '\r'])
-                        && !session_id.contains(['\n', '\r']),
-                    "Invalid session, marker or connection mode"
-                );
-                let mut state = self.0.lock().unwrap();
-                ensure!(!state.shutdown, "Service shutting down");
-                let owner = state.sessions.get(key);
-                if workspace {
-                    ensure!(
-                        host == "pi"
-                            && mode == "temporary"
-                            && owner.is_some_and(|s| s.marker == marker),
-                        "Pi launch expired or changed"
-                    );
-                } else {
-                    ensure!(owner.is_none(), "Workspace Pi is starting");
-                }
-                let bound = store.update(key, |t| {
-                    available(t)?;
-                    let path = checkout.canonicalize()?;
-                    ensure!(
-                        checkout.is_absolute()
-                            && (path == t.checkout
-                                || host == "t3" && t.origin_checkout.as_ref() == Some(&path)),
-                        "Attach from the original checkout"
-                    );
-                    t.host = host.into();
-                    t.session_id = session_id.into();
-                    t.marker = marker.into();
-                    t.auto_origin = None;
-                    for event in &mut t.events {
-                        event.origin_status = None;
-                    }
-                    t.mode = mode.into();
-                    t.workspace_pi = workspace;
-                    Ok(t.clone())
-                })?;
-                state.errors.remove(key);
-                drop(state);
-                store.view(&bound, true)
-            }
-            "host.launchPi" | "host.stopPi" => {
-                ensure!(
-                    !private && input["confirm"] == true,
-                    "Confirm this Pi action in the workspace"
-                );
-                if op == "host.launchPi" {
-                    self.launch(store, key, model(input)?)
-                } else {
-                    self.finish(store, key, None, None)?;
-                    store.view(&store.get(key)?, false)
-                }
-            }
-            _ => bail!("Unknown host operation"),
+        // Pairing a conversation can itself start a paid turn. Let the
+        // listener check the same limits before sending its marker.
+        let attach_error = available(task).err().map(|error| error.to_string());
+        let state = self.0.lock().unwrap();
+        let session = state.sessions.get(key);
+        let mut status = json!({
+            "running":session.is_some(), "ready":session.is_some_and(|s| s.ready),
+            "error":state.errors.get(key), "attachError":attach_error,
+            "activity":state.activity.get(key)
+        });
+        drop(state);
+        if !private {
+            status["piDefault"] = json!(pi_default(&task.checkout));
         }
+        status
+    }
+
+    pub fn attach(&self, store: &Store, task: &Task, input: &Value) -> Result<Task> {
+        let key = &task.id;
+        let host = arg(input, "host")?;
+        let session_id = arg(input, "sessionId")?;
+        let marker = arg(input, "marker")?;
+        let checkout = Path::new(arg(input, "checkout")?);
+        let mode = input
+            .get("mode")
+            .map_or(Ok("temporary"), |_| arg(input, "mode"))?;
+        let workspace = input["workspace"] == true;
+        ensure!(
+            matches!(host, "pi" | "t3")
+                && matches!(mode, "temporary" | "persistent")
+                && !marker.contains(['\n', '\r'])
+                && !session_id.contains(['\n', '\r']),
+            "Invalid session, marker or connection mode"
+        );
+        let mut state = self.0.lock().unwrap();
+        ensure!(!state.shutdown, "Service shutting down");
+        let owner = state.sessions.get(key);
+        if workspace {
+            ensure!(
+                host == "pi" && mode == "temporary" && owner.is_some_and(|s| s.marker == marker),
+                "Pi launch expired or changed"
+            );
+        } else {
+            ensure!(owner.is_none(), "Workspace Pi is starting");
+        }
+        let bound = store.update(key, |t| {
+            available(t)?;
+            let path = checkout.canonicalize()?;
+            ensure!(
+                checkout.is_absolute()
+                    && (path == t.checkout
+                        || host == "t3" && t.origin_checkout.as_ref() == Some(&path)),
+                "Attach from the original checkout"
+            );
+            t.host = host.into();
+            t.session_id = session_id.into();
+            t.marker = marker.into();
+            t.auto_origin = None;
+            for event in &mut t.events {
+                event.origin_status = None;
+            }
+            t.mode = mode.into();
+            t.workspace_pi = workspace;
+            Ok(t.clone())
+        })?;
+        state.errors.remove(key);
+        Ok(bound)
+    }
+
+    pub fn stop(&self, store: &Store, key: &str) -> Result<Task> {
+        self.finish(store, key, None, None)?;
+        store.get(key)
     }
 
     pub fn activity(&self, key: &str) -> Option<Value> {
         self.0.lock().unwrap().activity.get(key).cloned()
     }
 
-    fn launch(&self, store: &Arc<Store>, key: &str, model: Option<String>) -> Result<Value> {
+    pub fn launch(&self, store: &Arc<Store>, key: &str, input: &Value) -> Result<Value> {
+        let model = model(input)?;
         let mut state = self.0.lock().unwrap();
         ensure!(!state.shutdown, "Service shutting down");
         ensure!(

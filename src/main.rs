@@ -1,3 +1,4 @@
+mod api;
 mod build_pool;
 mod catalog;
 mod ci;
@@ -21,6 +22,7 @@ mod remote_build;
 mod render_pool;
 mod scope;
 mod server;
+mod service;
 mod source;
 mod status;
 mod storage;
@@ -452,7 +454,7 @@ fn main() -> Result<()> {
             command == "connect" && matches!(args.get(1).map(String::as_str), Some("t3" | "pi"));
         if home.is_dir() {
             logs::start(&home, false);
-            logs::cli(&args, started, "started");
+            logs::cli(&args, started, "started", api::name);
         }
         let mut node = Command::new("node");
         node.arg("--experimental-strip-types")
@@ -506,10 +508,15 @@ fn main() -> Result<()> {
     logs::start(&home, command == "serve");
     let result = logs::scoped(Some(request_id), || {
         if matches!(command, "client" | "worker" | "server" | "mcp" | "serve") {
-            logs::cli(&args, started, "started");
+            logs::cli(&args, started, "started", api::name);
         }
         let result = run(&args, command, home);
-        logs::cli(&args, started, if result.is_err() { "error" } else { "ok" });
+        logs::cli(
+            &args,
+            started,
+            if result.is_err() { "error" } else { "ok" },
+            api::name,
+        );
         result
     });
     logs::flush();
@@ -623,7 +630,7 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             let key = second()?;
             let action = args.get(2).context("Supply an action. See design --help")?;
             ensure!(
-                reviewer_action(action),
+                api::confirmable(action),
                 "Unsupported decision. See design --help"
             );
             let mut input = args
@@ -956,19 +963,6 @@ fn task_link(home: &Path, task: &Value, local: &str, options: &Value) -> Value {
     eprintln!("Kept the local link. {reason}");
     fallback["link"]["message"] = json!(reason);
     fallback
-}
-
-fn reviewer_action(action: &str) -> bool {
-    matches!(
-        action,
-        "decision.set"
-            | "direction.unlock"
-            | "reconciliation.propose"
-            | "reconciliation.accept"
-            | "implementation.review"
-            | "host.launchPi"
-            | "host.stopPi"
-    )
 }
 
 #[test]

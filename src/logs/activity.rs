@@ -8,34 +8,8 @@ use std::{
     time::Instant,
 };
 
-// Reject arbitrary path components and CLI arguments even on failed calls.
-pub fn operation(op: &str) -> &str {
-    const OPS:&str = "workspace.pair studio.url workspace.info service.status service.drain service.backup
-        storage.report storage.prune task.delete
-        task.list task.bind task.get task.candidates task.resume task.refresh task.changes
-        workspace.url workspace.embed archive.import session.import session.export
-        project.create project.defaults project.discover project.adapt project.counterpart
-        host.connect host.disconnect host.next host.received host.attach host.status host.offer host.piModels host.launchPi host.stopPi
-        reviewer.confirm decision.set comparison.set comparison.read direction.lock direction.unlock direction.confirm
-        implementation.request implementation.inspect implementation.reserve implementation.repair
-        implementation.cancel implementation.resume implementation.review verification.plan patch.cancel
-        state.inventory state.review state.capture state.reviewBatch state.captureBatch feature.inspect feature.borrow
-        reconciliation.propose reconciliation.inspect reconciliation.review reconciliation.accept
-        reference.add reference.list reference.read reference.use reference.save reference.library reference.import
-        policy.get policy.inspect policy.reserveSpend policy.settleSpend policy.reportSpend
-        integration.status integration.preview integration.apply integration.authorizeApply
-        artifact.export delivery.record patch.prepare patch.verify patch.inspect patch.apply patch.undo
-        patch.authorizeApply patch.authorizeUndo preview.build preview.capture preview.foundations
-        feedback.submit feedback.reply observation.record evidence.read round.reserve job.cancel review.record
-        studio.activity logs.query updates.status updates.start";
-    if OPS.split_ascii_whitespace().any(|name| name == op) {
-        op
-    } else {
-        "unknown"
-    }
-}
-
-pub fn cli(args: &[String], start: Instant, outcome: &str) {
+/// `name` turns an argument into the name of a known operation.
+pub fn cli(args: &[String], start: Instant, outcome: &str, name: fn(&str) -> &'static str) {
     let get = |i| args.get(i).map(String::as_str).unwrap_or_default();
     let command = match get(0) {
         name @ ("serve" | "server" | "worker" | "client" | "mcp" | "studio" | "ci" | "discover"
@@ -65,7 +39,11 @@ pub fn cli(args: &[String], start: Instant, outcome: &str) {
     }
     if command == "call" || command == "client" && subcommand == "call" {
         let n = if command == "call" { 1 } else { 3 };
-        let op = operation(get(n));
+        let op = match get(n) {
+            // Handled without the service.
+            op @ ("logs.query" | "updates.status" | "updates.start") => op,
+            op => name(op),
+        };
         if op == "logs.query"
             || fields["ssh"] != true
                 && outcome == "ok"
@@ -295,7 +273,7 @@ pub fn api(op: &str, input: &Value, reply: &Result<Value>, mut fields: Value, st
     }
     let state = response["status"].as_str().unwrap_or_default();
     fields["source"] = json!("core");
-    fields["op"] = json!(operation(op));
+    fields["op"] = json!(op);
     fields["durationMs"] = json!(duration);
     fields["status"] = json!(if reply.is_ok() { 200 } else { 409 });
     fields["outcome"] = json!(if denied {
@@ -376,9 +354,6 @@ pub fn api(op: &str, input: &Value, reply: &Result<Value>, mut fields: Value, st
         if let Some(value) = input[key].as_bool() {
             fields[key] = json!(value)
         }
-    }
-    if op == "reviewer.confirm" {
-        fields["action"] = json!(operation(input["action"].as_str().unwrap_or_default()));
     }
     let receipt = match op {
         "feedback.submit" | "feedback.reply" => {
