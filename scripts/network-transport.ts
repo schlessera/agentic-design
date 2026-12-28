@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { request, type IncomingMessage } from 'node:http'
-import { request as requestTLS } from 'node:https'
+import { Agent, createServer, request, type IncomingMessage, type RequestListener } from 'node:http'
+import { Agent as AgentTLS, request as requestTLS } from 'node:https'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
@@ -46,6 +46,17 @@ export const limit = 64 * 1024 * 1024
 export function requestId(value:unknown) {
   return typeof value === 'string' && /^[a-f0-9]{32}$/.test(value) ? value : undefined
 }
+// A snapshot can take many minutes on a slow connection. Node would cut every
+// upload after five. End one that stalls, or that takes longer than an hour.
+export function uploadServer(handle:RequestListener, stall = 60_000, total = 3_600_000) {
+  return createServer({requestTimeout:total,headersTimeout:Math.min(60_000,total)},(req,res) => {
+    if (req.method === 'POST') {
+      req.socket.setTimeout(stall)
+      req.once('end',() => req.socket.setTimeout(0))
+    }
+    handle(req,res)
+  })
+}
 export class HttpError extends Error {
   status:number
   constructor(status:number, message:string) { super(message); this.status = status }
@@ -70,27 +81,65 @@ export async function json(stream:AsyncIterable<Uint8Array>, max = limit) {
 
 type Server = Pick<Profile,'origin'> & Partial<Pick<Profile,'token'>> & {requestId?:string}
 
+// Close idle connections before the five-second limit of a Node server, so that
+// a request never starts on a connection the server is just closing.
+const idle = {keepAlive:true,timeout:4000}
+const agent = new Agent(idle), agentTLS = new AgentTLS(idle)
+
 // fetch has a separate five-minute response-header deadline. A container
 // build can take ten minutes before the first byte of its result is ready.
-async function postBuild(url:URL,headers:Record<string,string>,body:Buffer,signal:AbortSignal) {
-  signal.throwIfAborted()
-  const send = url.protocol === 'https:' ? requestTLS : request
+// The timeout restarts while data moves, so a slow connection can finish a
+// large transfer. A stalled one, or a silent server, still ends.
+async function send(url:URL,headers:Record<string,string>,body:Buffer,timeout:number,signal?:AbortSignal) {
+  signal?.throwIfAborted()
+  const deadline = new AbortController()
+  const active = signal ? AbortSignal.any([signal,deadline.signal]) : deadline.signal
+  const timer = setTimeout(() => deadline.abort(new DOMException('The server did not respond in time','TimeoutError')),timeout)
+  function* upload() {
+    for (let i=0;i<body.length;i+=65536) {
+      timer.refresh()
+      yield body.subarray(i,i+65536)
+    }
+  }
+  async function* download(incoming:IncomingMessage) {
+    try {
+      for await (const chunk of incoming) {
+        timer.refresh()
+        yield chunk
+      }
+    } catch (error) { throw active.aborted ? active.reason : error }
+  }
+  const tls = url.protocol === 'https:'
   const incoming = await new Promise<IncomingMessage>((resolve,reject) => {
-    send(url,{method:'POST',headers,agent:false,signal},resolve)
-      .once('error',error => reject(signal.aborted ? signal.reason : error))
-      .end(body)
+    const req = (tls ? requestTLS : request)(url,{method:'POST',agent:tls ? agentTLS : agent,signal:active,
+      headers:{...headers,'content-length':body.length}},response => {
+      // A refused upload has its answer. Do not send the rest of it.
+      response.once('end',() => { if (!req.writableFinished) req.destroy() })
+      resolve(response)
+    })
+    req.on('error',error => {
+      clearTimeout(timer)
+      const code = (error as NodeJS.ErrnoException).code
+      reject(active.aborted ? active.reason : new Error('Cannot reach the server. Check its address and TLS connection.' +
+        (code ? ' (' + code + ')' : ''),{cause:error}))
+    })
+    Readable.from(upload(),{objectMode:false}).pipe(req)
+  })
+  const content = Readable.from(download(incoming),{objectMode:false}).once('close',() => {
+    clearTimeout(timer)
+    incoming.destroy()
   })
   const status = incoming.statusCode ?? 502
   if (status >= 300 && status < 400) {
-    incoming.destroy()
-    throw new HttpError(status,'Preview server redirect refused')
+    content.destroy()
+    throw new HttpError(status,'Server redirect refused')
   }
   const responseHeaders = new Headers()
   for (let i=0;i<incoming.rawHeaders.length;i+=2)
     responseHeaders.append(incoming.rawHeaders[i],incoming.rawHeaders[i+1])
   const empty = status === 204 || status === 205
-  if (empty) incoming.resume()
-  return new Response(empty ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>,{status,headers:responseHeaders})
+  if (empty) content.resume()
+  return new Response(empty ? null : Readable.toWeb(content) as ReadableStream<Uint8Array>,{status,headers:responseHeaders})
 }
 
 export async function post(server:Server, path:string, input:unknown, timeout = 720_000, signal?:AbortSignal) {
@@ -99,11 +148,8 @@ export async function post(server:Server, path:string, input:unknown, timeout = 
   const headers = {'content-type':binary ? 'application/octet-stream' : 'application/json',
     ...(server.requestId ? {'x-design-request-id':server.requestId} : {}),
     ...(server.token ? {authorization:'Bearer ' + server.token} : {})}
-  const deadline = AbortSignal.timeout(timeout)
-  const active = signal ? AbortSignal.any([signal,deadline]) : deadline
-  const response = binary
-    ? await postBuild(new URL(server.origin + path),headers,input,active)
-    : await fetch(server.origin + path, {method:'POST',redirect:'error',headers,body:JSON.stringify(input),signal:active})
+  const response = await send(new URL(server.origin + path),headers,
+    binary ? input : Buffer.from(JSON.stringify(input)),timeout,signal)
   if (!response.ok) {
     const body = await json(response.body!).catch(() => ({}))
     throw new HttpError(response.status, typeof body.error === 'string' ? body.error : 'Server returned ' + response.status)

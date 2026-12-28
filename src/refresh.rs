@@ -18,6 +18,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
     os::unix::fs::MetadataExt,
+    path::Path,
     process::Command,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -93,37 +94,46 @@ fn applied(store: &Store, task: &Task) -> Result<bool> {
 // branch, HEAD, index blobs and paths. Stat dirty files too: a second save
 // usually leaves Git's status unchanged. Decisions always use full hashes.
 fn hint(task: &Task) -> Option<u64> {
-    let output = Command::new("git")
-        .current_dir(&task.checkout)
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--no-renames",
-            "--untracked-files=all",
-            "-z",
-        ])
-        .logged_output("status")
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    fn observe(root: &Path, hash: &mut DefaultHasher) -> Option<()> {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args([
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--no-renames",
+                "--untracked-files=all",
+                "-z",
+            ])
+            .logged_output("status")
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        output.stdout.hash(hash);
+        for row in output.stdout.split(|b| *b == 0) {
+            let (path, submodule) = match row.first() {
+                None | Some(b'#') => continue,
+                Some(b'?') => (row.get(2..)?, false),
+                Some(b'1') => (
+                    row.splitn(9, |b| *b == b' ').nth(8)?,
+                    row.get(5) == Some(&b'S'),
+                ),
+                _ => return None,
+            };
+            let file = root.join(std::str::from_utf8(path).ok()?);
+            if submodule && file.join(".git").exists() {
+                observe(&file, hash)?;
+            } else if let Ok(meta) = file.symlink_metadata() {
+                (meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec()).hash(hash);
+            }
+        }
+        Some(())
     }
     let mut hash = DefaultHasher::new();
     task.revisions[0].id.hash(&mut hash);
-    output.stdout.hash(&mut hash);
-    for row in output.stdout.split(|b| *b == 0) {
-        let path = match row.first() {
-            None | Some(b'#') => continue,
-            Some(b'?') => row.get(2..)?,
-            Some(b'1') => row.splitn(9, |b| *b == b' ').nth(8)?,
-            _ => return None,
-        };
-        let file = task.checkout.join(std::str::from_utf8(path).ok()?);
-        if let Ok(meta) = file.symlink_metadata() {
-            (meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec()).hash(&mut hash);
-        }
-    }
+    observe(&task.checkout, &mut hash)?;
     Some(hash.finish())
 }
 

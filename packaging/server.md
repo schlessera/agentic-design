@@ -207,7 +207,7 @@ design worker projects builds .
 Authorizing a checkout applies to **all future preview builds for that checkout**, including automatic refreshes and agent drafts.
 
 **What gets sent (and what stays blocked):**
-- Each build sends a snapshot containing tracked files, uncommitted changes, non-ignored untracked files, the draft, and build settings. Git history and the staging index stay local.
+- Each build sends a snapshot containing tracked files, uncommitted changes, non-ignored untracked files, the files of Git submodules, the draft, and build settings. Git history and the staging index stay local.
 - Relative symlinks inside the snapshot are supported when they point directly to regular files or directories.
 - External or chained symlinks and common private or generated paths (`.npmrc`, `.env`, `*.pem`, `node_modules`) block the build automatically. There is no secret-content scanner, so keep sensitive files out of preview inputs.
 
@@ -355,6 +355,35 @@ You can upgrade directly from 0.3.0 through 0.7.0. Those updaters switch the bin
 - **Zero-disruption Studio tabs:** Network Studio tabs can stay open. Recent editing pauses server activation for 15 seconds, and once the server restarts, open tabs reconnect automatically with open projects, previews, and unsent drafts intact.
 - **Instant fallback:** If an upgrade ever needs recovery, stop managed processes and run commands with `DESIGN_SKIP_UPGRADE=1` (for example `DESIGN_SKIP_UPGRADE=1 design --version`) to bypass staged releases and fall back to the original installation. Keep your base installation in place, and run `design update` separately to refresh project skills.
 - **Bounded disk use:** Once an updated machine has started and reached its server, it keeps the active release and the one it replaced, and removes older releases. A release that a running MCP server, host listener or other process still uses stays until a later update or restart. Clients clean up when `sync --yes` finishes.
+
+### Continue a stalled rollout
+
+A rollout waits for one machine at a time. While it waits, no newer release can start. This is deliberate: it stops a bad release at the first machine. To continue, find that machine and fix what holds it.
+
+Run `design server versions` on the server. While `running` is `true`, `next` holds the ID of the machine that the rollout waits for, or `server`. Find that ID under `workers`:
+
+| What it shows | Cause | What to do |
+| :--- | :--- | :--- |
+| `online: false` | The worker process stopped or cannot reach the server. | Start the worker again, or check its network connection. |
+| `phase: "failed"` | The download, the check of the package or the Docker preview image failed. The machine tries again every minute. | Read the cause on that machine (see below), fix it and wait for the next try. |
+| `phase: "waiting for idle"` | Work is still active. `reason` says which. | Finish or cancel that work, or close the local Studio tab. |
+| `phase: "available"` and `automatic: false` | The worker was restarted without `--auto-update`. | Run `design worker NAME sync --yes` on it. |
+| `next: "server"` and `serverApproved: false` | The server needs approval. | Run `design server sync --yes`, or start the update from Studio. |
+
+To read the cause of a failure on the machine itself:
+
+```sh
+# The full message, for a worker or server installed with systemd
+journalctl --user -u agentic-design-worker --since -1h
+journalctl --user -u agentic-design-server --since -1h
+
+# A short error code, for every kind of setup
+design logs --errors --event update.stage --since 1h
+```
+
+Without systemd, the full message is in the terminal that runs the worker or server.
+
+If the machine is gone or cannot be fixed now, remove it from the rollout with `design server revoke DEVICE_ID`. The rollout then continues with the next machine. Revoking also ends that worker's shared tasks and its permission to build on the server. To use it again, unshare its tasks, forget the old profile, pair it with a new invitation, then share its tasks and allow its builds again.
 
 ---
 

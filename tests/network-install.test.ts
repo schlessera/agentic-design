@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { latest, newer, retire, stage } from '../scripts/network-install.ts'
@@ -222,4 +222,27 @@ test('keeps the active release, the one it replaced and releases that a process 
   rmSync(join(network, 'previous'))
   assert.deepEqual(await retire(home), ['0.0.7'])
   assert.deepEqual(readdirSync(releases).sort(), ['.staging-new', '0.0.10', '0.0.11', '0.0.8', 'notes'])
+})
+
+test('a linked data folder starts the managed release, but a linked release is refused', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'design-linked-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const home = join(root, 'data')
+  const release = join(home, 'network/releases/99.0.0')
+  mkdirSync(join(release, 'runtime/scripts'), { recursive: true, mode: 0o700 })
+  writeFileSync(join(release, 'runtime/scripts/network.js'), '')
+  writeFileSync(join(release, 'design'), '#!/bin/sh\necho "managed $DESIGN_ROOT $1"\n', { mode: 0o700 })
+  writeFileSync(join(home, 'network/active'), '99.0.0\n', { mode: 0o600 })
+  symlinkSync(home, join(root, 'link'))
+  const run = (folder: string) => spawnSync(resolve('target/debug/design'), ['--version'],
+    { env: { ...process.env, DESIGN_HOME: join(root, folder), DESIGN_SKIP_UPGRADE: undefined }, encoding: 'utf8' })
+  for (const folder of ['data', 'link'])
+    assert.equal(run(folder).stdout, `managed ${join(release, 'runtime')} --version\n`)
+  renameSync(release, join(root, 'elsewhere'))
+  symlinkSync(join(root, 'elsewhere'), release)
+  for (const folder of ['data', 'link']) {
+    const { status, stderr } = run(folder)
+    assert.equal(status, 1)
+    assert.match(stderr, /private managed release/)
+  }
 })

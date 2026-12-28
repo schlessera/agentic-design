@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { type IncomingMessage, type ServerResponse } from 'node:http'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { announceGateway, Devices, type Device, type Profile } from './network-auth.ts'
@@ -8,7 +8,7 @@ import { agentCall, agentTools, localDeliveryFields } from './network-agent.ts'
 import { BuildServer } from './network-build-server.ts'
 import { failure, record } from './network-logs.ts'
 import { Relay } from './network-relay.ts'
-import { Core, HttpError, json, limit, post, requestId, rpc } from './network-transport.ts'
+import { Core, HttpError, json, limit, post, requestId, rpc, uploadServer } from './network-transport.ts'
 import { version, type Fleet } from './network-update.ts'
 import type { serverOptions } from './network-options.ts'
 
@@ -359,7 +359,7 @@ export async function listen(settings:Settings, backend:Central|Profile, since =
     for (const [op,batch] of timings) record('network.timings',{source,op,...batch})
     timings.clear()
   }
-  const server = createServer((req,res) => {
+  const server = uploadServer((req,res) => {
     const started = performance.now()
     const trace:Trace = {op:'network.unknown'}
     res.once('close',() => {

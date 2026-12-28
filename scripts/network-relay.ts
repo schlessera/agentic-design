@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { z } from 'zod/v4'
 import type { Device, Devices } from './network-auth.ts'
@@ -25,6 +25,9 @@ const view = z.looseObject({
   events:z.array(z.looseObject({id:hex,text:z.string()})), revisions:z.array(z.looseObject({id:hex,label:z.string()})),
 })
 const snapshot = z.strictObject({share:grant,task:view})
+function parse(saved:string) {
+  try { return snapshot.parse(JSON.parse(saved)) } catch { return }
+}
 const absent = () => new HttpError(404,'This worker task is no longer shared.')
 const offline = () => new HttpError(503,'Worker disconnected. Check the task on reconnect before retrying.')
 const lease = 8_000
@@ -55,12 +58,26 @@ export class Relay {
     // service capabilities. An independent restart begins with everyone offline.
     const devicesById = new Map(devices.list().filter(d=>d.share).map(d=>[d.id,d]))
     for (const id of readdirSync(this.dir)) {
+      if (/^\.[0-9a-f]{32}$/.test(id)) {
+        // An interrupted write leaves its private copy behind.
+        const path = join(this.dir,id)
+        if (Date.now() - (statSync(path,{throwIfNoEntry:false})?.mtimeMs ?? Infinity) > 60_000) rmSync(path,{force:true})
+        continue
+      }
       if (!grant.shape.id.safeParse(id).success) continue
       const device = devicesById.get(id.split('-')[1])
       if (!device || !devices.active(device.id)) { rmSync(join(this.dir,id),{force:true}); continue }
       const saved = readFileSync(join(this.dir,id),'utf8')
-      const {task,share} = snapshot.parse(JSON.parse(saved))
-      if (share.id !== id || task.id !== share.taskId) throw new Error('Invalid shared task snapshot')
+      const parsed = parse(saved)
+      if (parsed?.share.id !== id || parsed.task.id !== parsed.share.taskId) {
+        // This is only a copy for an offline worker, which sends it again when
+        // it connects. One damaged copy must not keep every project offline.
+        record('worker.snapshot',{source:'server',taskId:id,deviceId:device.id,outcome:'error',reason:'invalid'})
+        console.error('Removed the damaged copy of shared task ' + id + '. It returns when its worker connects.')
+        rmSync(join(this.dir,id),{force:true})
+        continue
+      }
+      const {share,task} = parsed
       this.link(device).entries.set(id,{share,task,saved})
     }
     this.timer = setInterval(()=>this.expire(),1000).unref()

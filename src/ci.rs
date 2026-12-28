@@ -14,6 +14,7 @@ use std::{
 };
 
 const RULES: &str = ".agentic-design/ci.json";
+const SUBMODULE: &str = "160000 commit ";
 type Tree = BTreeMap<String, String>; // path -> executable mode and Git object digest
 
 #[derive(Deserialize)]
@@ -154,6 +155,13 @@ fn resolve(files: &Tree, from: &str, target: &str) -> Option<String> {
     let name = normalize(from, target)?;
     if files.contains_key(&name) {
         return Some(name);
+    }
+    // A submodule is one input, pinned by its commit.
+    if let Some((folder, _)) = files
+        .iter()
+        .find(|(path, entry)| entry.starts_with(SUBMODULE) && Path::new(&name).starts_with(path))
+    {
+        return Some(folder.clone());
     }
     let mut candidates = Vec::new();
     for base in [name.as_str(), name.strip_suffix(".js").unwrap_or(&name)] {
@@ -318,9 +326,29 @@ fn record_for(input: &Value, root: &Path, head: &str, evidence: &str) -> Result<
     Ok(serde_json::from_slice(&data)?)
 }
 
+// The files that a submodule's commit puts below `folder`, with those of any
+// submodules inside it.
+fn submodule_files(dir: &Path, folder: &str, commit: &str, files: &mut Tree) -> Result<()> {
+    for (path, entry) in read_tree(dir, commit)? {
+        let name = format!("{folder}/{path}");
+        if let Some(commit) = entry.strip_prefix(SUBMODULE) {
+            submodule_files(&dir.join(path), &name, commit, files)?;
+        } else {
+            files.insert(name, entry);
+        }
+    }
+    Ok(())
+}
+
 // Index the reviewed files in the same disposable object database as the
 // proposed merge. This includes untracked dependencies used by the preview.
-fn reviewed_tree(root: &Path, snapshot: &Path, evidence: &str) -> Result<(String, Tree)> {
+fn reviewed_tree(
+    root: &Path,
+    checkout: &Path,
+    snapshot: &Path,
+    evidence: &str,
+    merged: &Tree,
+) -> Result<(String, Tree)> {
     let dir = format!("--git-dir={}", root.display());
     let work = format!("--work-tree={}", snapshot.display());
     git(
@@ -332,6 +360,20 @@ fn reviewed_tree(root: &Path, snapshot: &Path, evidence: &str) -> Result<(String
         .to_owned();
     let mut files = read_tree(root, &id)?;
     files.remove(evidence);
+    // The snapshot holds a submodule's files, the merge only its commit. They
+    // are the same input when the reviewer saw exactly the files of that commit.
+    for (folder, entry) in merged {
+        let Some(commit) = entry.strip_prefix(SUBMODULE) else {
+            continue;
+        };
+        let inside = |path: &String| Path::new(path).starts_with(folder);
+        let mut expected = Tree::new();
+        let known = submodule_files(&checkout.join(folder), folder, commit, &mut expected).is_ok();
+        if known && files.iter().filter(|(path, _)| inside(path)).eq(&expected) {
+            files.retain(|path, _| !inside(path));
+            files.insert(folder.clone(), entry.clone());
+        }
+    }
     Ok((id, files))
 }
 
@@ -366,7 +408,7 @@ fn verify(input: &Value, snapshot: Option<&Path>) -> Result<Value> {
     before.remove(evidence);
     after.remove(evidence);
     let reviewed = snapshot
-        .map(|path| reviewed_tree(root, path, evidence))
+        .map(|path| reviewed_tree(root, &checkout, path, evidence, &after))
         .transpose()?;
     let mut report = json!({"passed":true,"base":base,"head":head,"merge":merge,"repository":repository,
         "reviewerSource":"self-reported","cases":[],"errors":[]});

@@ -126,8 +126,10 @@ test('recovery drops an orphaned upload even if Docker is offline, leaving live 
   writeFileSync(join(cwd,'docker'),'#!/bin/sh\nexit 1\n',{mode:0o700})
   const dead = spawn(process.execPath,['-e',''])
   await once(dead,'close')
+  const other = spawn(process.execPath,['-e','setInterval(() => {}, 1000)'])
+  t.after(() => other.kill())
   const orphan = dead.pid+'-'+attempt
-  const live = process.pid+'-'+randomBytes(16).toString('hex')
+  const live = other.pid+'-'+randomBytes(16).toString('hex')
   for (const dir of [orphan,live]) {
     mkdirSync(join(root,dir,'src'),{recursive:true})
     writeFileSync(join(root,dir,'src','index.html'),'private')
