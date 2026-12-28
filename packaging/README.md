@@ -138,6 +138,23 @@ Before replacing an installation:
 
 Removing an installation leaves your `DESIGN_HOME` data directory untouched.
 
+### See and free disk space
+
+```sh
+# Space per category and per design
+design storage
+
+# Show what can be rebuilt or is stored twice, then ask before removing it
+design prune
+
+# Show what one design owns, then ask before deleting it permanently
+design delete TASK_ID
+```
+
+- **`design prune`** removes build caches, finished working copies that match a saved revision, the sources and previews of builds that were replaced, and leftovers of interrupted work. It stores identical files once. Every revision keeps its source, preview, evidence and delivery record. A working copy that no saved revision contains in full is kept and listed.
+- **`design delete`** removes the design with its revisions, previews, evidence and delivery records. The checkout does not change, and patches the design applied stay in it, but `design undo` can no longer revert them. A project started with `design new` or imported into the data directory is deleted with its last design, so export it first if you need it. Exports and downloads stay.
+- Both wait up to 30 seconds for running requests and builds, then stop with the reason. A folder without a design record may be the only copy of something, so `design storage` lists its size and nothing removes it.
+
 ---
 
 ## Agent tools

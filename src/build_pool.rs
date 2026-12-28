@@ -382,6 +382,17 @@ impl BuildPool {
         self.ready.notify_all();
     }
 
+    /// Stop the workers and forget their workspaces, so that the cache folder
+    /// can go. No build may be running.
+    pub fn clear(&self) {
+        let slots = std::mem::take(&mut self.inner.lock().unwrap().slots);
+        for entry in slots.into_values().flatten() {
+            if let Ok(mut slot) = entry.slot.lock() {
+                slot.reset_worker();
+            }
+        }
+    }
+
     fn acquire_slot(
         &self,
         cache_root: &Path,

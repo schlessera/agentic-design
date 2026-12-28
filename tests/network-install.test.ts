@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test, type TestContext } from 'node:test'
 import { gunzipSync, gzipSync } from 'node:zlib'
-import { latest, newer, stage } from '../scripts/network-install.ts'
+import { latest, newer, retire, stage } from '../scripts/network-install.ts'
 
 const registry = 'https://registry.npmjs.org/'
 const cli = '@schlessera/agentic-design'
@@ -182,4 +183,43 @@ test('rejects unsafe installation paths before downloading anything', async t =>
   symlinkSync(root, releases)
   await assert.rejects(stage(home, version), /private release directory/)
   assert.deepEqual(requests, [])
+})
+
+test('keeps the active release, the one it replaced and releases that a process still uses', async t => {
+  const { home, releases } = fixture(t)
+  assert.deepEqual(await retire(home), [])
+  const network = join(home, 'network')
+  const release = (...names: string[]) => {
+    for (const name of names) {
+      mkdirSync(join(releases, name, 'runtime'), { recursive: true, mode: 0o700 })
+      writeFileSync(join(releases, name, 'runtime/run.js'), "console.log('ready'); setInterval(() => {}, 1000)")
+    }
+  }
+  // The check covers every process on this machine, so use versions that were never released.
+  release('0.0.2', '0.0.7', '0.0.8', '0.0.9', '0.0.10', '0.0.11', 'notes', '.staging-old', '.staging-new')
+  const past = new Date(Date.now() - 48 * 60 * 60 * 1000)
+  utimesSync(join(releases, '.staging-old'), past, past)
+
+  // Without a valid active release nothing is known to be replaceable.
+  for (const active of ['', 'latest', '../0.0.10']) {
+    writeFileSync(join(network, 'active'), active)
+    assert.deepEqual(await retire(home), [])
+  }
+  assert.equal(readdirSync(releases).length, 9)
+
+  const host = spawn(process.execPath, [join(releases, '0.0.7/runtime/run.js')], { stdio: ['ignore', 'pipe', 'inherit'] })
+  t.after(() => host.kill())
+  await once(host.stdout, 'data')
+  // 0.0.9 was downloaded but never ran, so 0.0.8 is the release to return to.
+  writeFileSync(join(network, 'active'), '0.0.10\n')
+  writeFileSync(join(network, 'previous'), '0.0.8\n')
+  assert.deepEqual((await retire(home)).sort(), ['0.0.2', '0.0.9'])
+  assert.deepEqual(readdirSync(releases).sort(), ['.staging-new', '0.0.10', '0.0.11', '0.0.7', '0.0.8', 'notes'])
+
+  // Updaters before this one left no record of the release they replaced.
+  host.kill()
+  await once(host, 'close')
+  rmSync(join(network, 'previous'))
+  assert.deepEqual(await retire(home), ['0.0.7'])
+  assert.deepEqual(readdirSync(releases).sort(), ['.staging-new', '0.0.10', '0.0.11', '0.0.8', 'notes'])
 })

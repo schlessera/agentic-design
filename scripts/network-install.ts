@@ -1,7 +1,9 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
+import { promisify } from 'node:util'
 import { createGunzip } from 'node:zlib'
 import { runSync } from './network-transport.ts'
 
@@ -194,4 +196,42 @@ export async function stage(home: string, version: string): Promise<void> {
   } finally {
     rmSync(temp, { recursive: true, force: true })
   }
+}
+
+function installed(path: string) {
+  try {
+    return stable(readFileSync(path, 'utf8').trim())
+  } catch { /* A missing or invalid record names no release. */ }
+}
+
+// Keep the active release and the one it replaced for a rollback. MCP servers,
+// host listeners and other nodes load files from the release they started with
+// until they restart, so keep every release that a process still names.
+export async function retire(home: string): Promise<string[]> {
+  const network = join(home, 'network')
+  const releases = join(network, 'releases')
+  const active = installed(join(network, 'active'))
+  if (!active || !lstatSync(releases, { throwIfNoEntry: false })) return []
+  privateDirectory(releases)
+  const names = readdirSync(releases)
+  const older = names.filter(name => {
+    try { return newer(active, name) } catch { return false }
+  }).sort((a, b) => newer(a, b) ? -1 : 1)
+  const replaced = installed(join(network, 'previous'))
+  const previous = replaced && older.includes(replaced) ? replaced : older[0]
+  const { stdout } = await promisify(execFile)('ps', ['-A', '-ww', '-o', 'args='],
+    { timeout: 10_000, maxBuffer: 64 * MiB })
+  const removed = older.filter(name => name !== previous && !stdout.includes('/network/releases/' + name + '/'))
+  // An interrupted download or removal leaves its folder behind.
+  const day = 24 * 60 * 60 * 1000
+  const partial = names.filter(name => name.startsWith('.staging-') &&
+    Date.now() - lstatSync(join(releases, name)).mtimeMs > day)
+  for (const name of removed) {
+    // Never leave part of a release under its version.
+    const temp = '.staging-' + name + '-' + Date.now()
+    renameSync(join(releases, name), join(releases, temp))
+    partial.push(temp)
+  }
+  for (const name of partial) await rm(join(releases, name), { recursive: true, force: true })
+  return removed
 }

@@ -445,18 +445,28 @@ pub fn verify_projection(
 // Only after durable acceptance. Retain any late edits, unexpected files or
 // permission changes. A different editor and the sealed tree are untouched.
 pub fn release_editor(draft: &Path, snapshot: &Path, scope: Option<&crate::scope::Scope>) {
+    if let Some(retired) = retire_editor(draft, snapshot, scope) {
+        let _ = fs::remove_dir_all(retired);
+    }
+}
+
+/// Detach a draft that the sealed tree fully covers and return its new path.
+/// Move first, so a write after the comparison cannot be lost unseen.
+pub(crate) fn retire_editor(
+    draft: &Path,
+    snapshot: &Path,
+    scope: Option<&crate::scope::Scope>,
+) -> Option<PathBuf> {
     if draft == snapshot || !draft.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return;
+        return None;
     }
     let retired = draft.with_file_name(format!("released-{}", crate::model::id()));
-    if fs::rename(draft, &retired).is_err() {
-        return;
-    }
+    fs::rename(draft, &retired).ok()?;
     if verify_projection(&retired, snapshot, scope).is_ok() {
-        let _ = fs::remove_dir_all(&retired);
-    } else {
-        let _ = fs::rename(retired, draft);
+        return Some(retired);
     }
+    let _ = fs::rename(retired, draft);
+    None
 }
 
 fn collect_tree_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

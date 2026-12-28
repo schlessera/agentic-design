@@ -183,3 +183,16 @@ test('the generated stdio MCP registration starts a working agent server', async
     await client.close()
   }
 })
+
+test('the MCP registration names the original installation, not a managed release', (t) => {
+  const p = fixture(t)
+  const launcher = join(p.root, 'installed')
+  mkdirSync(launcher)
+  writeFileSync(join(launcher, 'design.mjs'), '')
+  Object.assign(p.env, { DESIGN_LAUNCHER: join(launcher, 'design'), DESIGN_LAUNCHER_ROOT: launcher })
+  const server = () => JSON.parse(p.run(['connect', 'mcp', '--json'])).mcpServers['agentic-design']
+  assert.deepEqual(server(), { command: process.execPath, args: [join(launcher, 'design.mjs'), 'mcp'] })
+  // The standalone archive has no JavaScript launcher.
+  rmSync(join(launcher, 'design.mjs'))
+  assert.deepEqual(server(), { command: join(launcher, 'design'), args: ['mcp'] })
+})

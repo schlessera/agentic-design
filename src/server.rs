@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, RwLockWriteGuard},
     time::{Duration, Instant},
 };
 use tower::ServiceExt;
@@ -57,7 +57,7 @@ impl Background {
 pub struct Service {
     pub(crate) store: Arc<Store>,
     pub(crate) jobs: Jobs,
-    hosts: crate::hosts::Hosts,
+    pub(crate) hosts: crate::hosts::Hosts,
     pub(crate) origins: crate::origin::Dispatcher,
     deliveries: Background,
     verification_starts: Mutex<()>,
@@ -108,22 +108,66 @@ impl Service {
         }
     }
 
-    fn busy_reason(&self) -> Result<Option<&'static str>> {
-        // Inspect live work, not durable draft/refresh flags left by a crash.
+    // Inspect live work, not durable draft/refresh flags left by a crash.
+    fn job_reason(&self) -> Option<&'static str> {
         if self.previews.active() || self.editor_cleanup.try_write().is_err() {
-            return Ok(Some("Preview build in progress"));
+            return Some("Preview build in progress");
         }
         if self.refreshes.active() {
-            return Ok(Some("Source refresh in progress"));
+            return Some("Source refresh in progress");
+        }
+        if crate::delivery::verify_busy() {
+            return Some("Patch verification in progress");
+        }
+        if self.deliveries.active() {
+            return Some("Studio feedback delivery in progress");
+        }
+        None
+    }
+
+    /// Hold back new requests once no request or job is using saved files.
+    /// Keep the guard only while files move. Every open Studio waits for it.
+    pub(crate) fn pause(&self) -> Result<RwLockWriteGuard<'_, Option<Instant>>> {
+        let since = Instant::now();
+        loop {
+            let reason = match self.drain.try_write() {
+                Ok(drain) => {
+                    ensure!(
+                        drain.is_none_or(|t| t.elapsed() > Duration::from_secs(30)),
+                        "Updating the service. Retry shortly."
+                    );
+                    match self.job_reason() {
+                        None => return Ok(drain),
+                        Some(reason) => reason,
+                    }
+                }
+                Err(_) => "Service request in progress",
+            };
+            ensure!(
+                since.elapsed() < Duration::from_secs(30),
+                "{reason}. Retry once it finishes."
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn forget(&self, task: &str) {
+        self.codes
+            .lock()
+            .unwrap()
+            .retain(|_, (workspace, _)| workspace.scope != task);
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|_, workspace| workspace.scope != task);
+    }
+
+    fn busy_reason(&self) -> Result<Option<&'static str>> {
+        if let Some(reason) = self.job_reason() {
+            return Ok(Some(reason));
         }
         if self.hosts.running() {
             return Ok(Some("Workspace Pi is running"));
-        }
-        if crate::delivery::verify_busy() {
-            return Ok(Some("Patch verification in progress"));
-        }
-        if self.deliveries.active() {
-            return Ok(Some("Studio feedback delivery in progress"));
         }
         if self
             .local_workspace
@@ -177,6 +221,14 @@ impl Service {
             }
             *drain = Some(Instant::now());
             return Ok(json!({"ready":true}));
+        }
+        // These wait for other requests, so they cannot hold the guard themselves.
+        if token == self.secret && input["confirm"] == true {
+            match op {
+                "storage.prune" => return crate::storage::prune(self, true),
+                "task.delete" => return crate::storage::delete(self, input, true),
+                _ => {}
+            }
         }
         let drain = self.drain.read().unwrap();
         ensure!(
@@ -287,6 +339,9 @@ impl Service {
                         "pid":std::process::id()
                     }));
                 }
+                "storage.report" if private => return crate::storage::report(store),
+                "storage.prune" if private => return crate::storage::prune(self, false),
+                "task.delete" if private => return crate::storage::delete(self, input, false),
                 "service.backup" if private => {
                     let dest = PathBuf::from(arg(input, "path")?);
                     ensure!(dest.is_absolute(), "Use an absolute backup path");

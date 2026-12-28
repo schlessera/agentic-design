@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -33,6 +33,8 @@ test('a worker requests the stable release, idle nodes restart and report the sa
   await assert.rejects(rpc({...client,origin:url.origin},'/network/upgrade',{confirm:true}),/Access denied/)
   staged(server.DESIGN_HOME)
   staged(worker.DESIGN_HOME)
+  const releases = join(server.DESIGN_HOME,'network/releases')
+  for (const old of ['0.0.1','0.0.2']) mkdirSync(join(releases,old),{mode:0o700})
   await start(worker,'worker','hub')
   writeFileSync(join(p.checkout,'picker.txt'),'wait')
   const task = await p.call('task.bind',{checkout:p.checkout,trusted:true,story:'picker'})
@@ -44,8 +46,11 @@ test('a worker requests the stable release, idle nodes restart and report the sa
   await wait(()=>fleet.versions().server.phase === 'waiting for idle')
   assert.equal((await p.call('service.status')).pid,old.pid)
   assert.equal(existsSync(join(server.DESIGN_HOME,'network/active')),false)
+  assert.equal(readdirSync(releases).length,3)
   await p.call('job.cancel',{taskId,revisionId:task.revisions[0].id})
   await wait(()=>fleet.versions().server.version===future && fleet.versions().workers[0].version===future)
+  // The updated server keeps one older release and removes the rest.
+  await wait(()=>readdirSync(releases).sort().join() === ['0.0.2',future].join())
   assert.equal(cli(server,['--version']),'design ' + future)
   assert.equal(cli(worker,['--version']),'design ' + future)
   assert.equal(cli({...server,DESIGN_SKIP_UPGRADE:'1'} as typeof server,['--version']),'design ' + version)

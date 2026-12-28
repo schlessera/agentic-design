@@ -237,6 +237,10 @@ impl Hosts {
         !self.0.lock().unwrap().sessions.is_empty()
     }
 
+    pub fn launched(&self, task: &str) -> bool {
+        self.0.lock().unwrap().sessions.contains_key(task)
+    }
+
     pub fn call(
         &self,
         store: &Arc<Store>,
