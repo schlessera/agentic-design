@@ -1,0 +1,116 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, lint and Rust tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+      - name: Install tools
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          npm ci
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: npm run typecheck
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build
+          path: |
+            target/debug/design
+            web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  tests:
+    name: Tests · ${{ matrix.name }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default 1/2
+            run: node scripts/test.ts --test-shard=1/2
+          - name: default 2/2
+            run: node scripts/test.ts --test-shard=2/2
+          - name: explorers
+            setup: npm install --global bun@1.4.4
+            run: >-
+              DESIGN_EXPLORER_TESTS=1 node scripts/test.ts --test-concurrency=2
+              tests/explorers*.test.ts tests/preview-warm.test.ts tests/scoped-design.test.ts
+          - name: containers
+            setup: docker build -f packaging/container/Dockerfile -t agentic-design-preview:2 .
+            run: >-
+              DESIGN_CONTAINER_TESTS=1 node scripts/test.ts --test-concurrency=2
+              tests/container.test.ts tests/delivery-container.test.ts tests/network-build.test.ts
+              tests/network-image.test.ts tests/remote-runner.test.ts
+          # The packaged SDK installs offline, so fill npm's cache first.
+          - name: packaged SDK
+            setup: |
+              rustup toolchain install stable --profile minimal --component rust-docs
+              rustup default stable
+              npm run package
+              node -e "import('./starters/create.ts').then(m => m.create(process.argv[1],'react',{explorer:'storybook'}))" "$RUNNER_TEMP/starter"
+              npm install --prefix "$RUNNER_TEMP/starter" --ignore-scripts --no-audit --no-fund
+            run: DESIGN_REACT_EMBED_TESTS=1 node scripts/test.ts tests/embed-react.test.ts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build
+      - name: Install dependencies and Chromium
+        run: |
+          chmod +x target/debug/design
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Prepare
+        if: matrix.setup
+        run: ${{ matrix.setup }}
+      - name: Test
+        run: ${{ matrix.run }}
+
+  # One fixed name for branch protection, whatever the matrix contains.
+  passed:
+    name: All checks
+    if: always()
+    needs: [build, tests]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.build.result }} ${{ needs.tests.result }}" = 'success success'

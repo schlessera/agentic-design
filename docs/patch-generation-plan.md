@@ -215,7 +215,7 @@ Use [Brain Kit’s native checks](../scripts/brain-kit-verify.ts), both `storybo
 
 If a pilot fails, disable new implementation dispatch, retain inspection and recovery, and leave affected deliveries blocked with a reason. Do not retry paid work automatically on upgrade.
 
-Run the [release checks](../.github/workflows/release.yml) from the checkout root with the documented toolchain and Chromium installed. Use separate opt-in runs for real explorers, Bun and Docker. Keep live paid-agent evaluation outside the default test suite.
+Pull requests run the [checks workflow](../.github/workflows/checks.yml), including real explorers, Bun and Docker. To run the same checks yourself, start from the checkout root with the documented toolchain and Chromium installed. Real explorers, Bun and Docker need the separate commands below. Keep live paid-agent evaluation outside the default test suite.
 
 ```sh
 npm ci
@@ -226,8 +226,8 @@ cargo clippy --locked --all-targets -- -D warnings
 npm run typecheck
 npm test
 
-DESIGN_EXPLORER_TESTS=1 node --test tests/explorers*.test.ts tests/scoped-design.test.ts
-DESIGN_CONTAINER_TESTS=1 node --test tests/container.test.ts tests/delivery-container.test.ts tests/network-build.test.ts
+DESIGN_EXPLORER_TESTS=1 npm test -- tests/explorers*.test.ts tests/preview-warm.test.ts tests/scoped-design.test.ts
+DESIGN_CONTAINER_TESTS=1 npm test -- tests/container.test.ts tests/delivery-container.test.ts tests/network-build.test.ts
 ```
 
 ## Pilot results · 2026-12-17
