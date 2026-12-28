@@ -249,4 +249,23 @@ These are single observations on a shared test machine. First review starts at t
 
 **E1** initially rejected a leading documentation comment as shared setup. The corrected scope parser has a regression test. The first verification lacked the repository's pinned font cache and skipped 14 tests. Restoring the checked cache allowed all 14 to run. The evaluator also needed to wait for the requested theme before reading computed styles.
 
-**E2** passed on the first implementation. **E3** needed one repair after an assertion overlooked the higher-priority streaming notice. The replacement assertion verifies both the queue notice and the retained accessible effort label. **E4** needed a narrower layout during exploration before design approval. Its first implementation passed. Host reconnect and dispatch used scripted Pi and T3 fixtures. Live paid dispatch was not exercised.
+**E2** passed on the first implementation. **E3** needed one repair after an assertion overlooked the higher-priority streaming notice. The replacement assertion verifies both the queue notice and the retained accessible effort label. **E4** needed a narrower layout during exploration before design approval. Its first implementation passed. Host reconnect and dispatch used scripted Pi and T3 fixtures. The [live delivery](#live-delivery--2026-12-28) came later.
+
+## Live delivery · 2026-12-28
+
+Paid turns through `design connect t3` with a separate data folder, the packaged build, the static starter and a Claude Sonnet 5.6 thread in T3 Code. A script acted as the reviewer through the paired SDK. No patch was applied, and the checkout and index stayed unchanged.
+
+| Ref | Step | Time until the agent had it | Outcome |
+| --- | --- | ---: | --- |
+| LD1 | Brief for two directions | 11 s | Both built, inspected and reviewed. The agent replaced one render that cut off the image. |
+| LD2 | Feedback whose queued message a person removed in T3 | – | Offered again after 30 s. After the second removal the listener stopped offering it and said so. The feedback stayed saved. |
+| LD3 | The same feedback after a reconnect | 2 s | Delivered once and answered with a new revision. |
+| LD4 | State check of the approved design | 4 s | 4 of 14 states failed, because the picker cut off its longest option. After one more revision all 18 states passed. |
+| LD5 | Implementation | 2 s | All 18 renders matched. The agent stopped, because the project had no test, and asked for a wider scope. |
+| LD6 | Implementation with a wider scope | 2 s | One failed check, one repair, then a passed check. Verified after the engineering review. |
+
+The turns used 73 model calls, 0.27 million tokens written to the cache, 7.3 million read from the cache and 48,000 output tokens. That is at most 8 USD at 5 USD per million input tokens and 25 USD per million output tokens.
+
+**Found and fixed:** T3 refuses every message to a thread whose permission mode is higher than the sign-in allows. The connection hid that reason. **Found and open:** a question of the agent about an implementation appears in T3 but not in Studio ([#82](https://github.com/schlessera/agentic-design/issues/82)).
+
+Pi 1.12.0 loads the packaged extension and connects to a new design. Paid Pi turns are not exercised yet ([#65](https://github.com/schlessera/agentic-design/issues/65)).
