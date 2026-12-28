@@ -482,7 +482,8 @@ fn main() -> Result<()> {
                     Some("install" | "status" | "uninstall")
                 )))
     {
-        return network::run(&std::path::absolute(home)?, &args);
+        let home = home.canonicalize().or_else(|_| std::path::absolute(home))?;
+        return network::run(&home, &args);
     }
     if command == "__logs" && !home.is_dir() {
         return Ok(());

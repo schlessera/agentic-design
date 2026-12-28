@@ -51,6 +51,10 @@ pub fn dispatch(home: &Path, args: &[String]) -> Result<()> {
     if Some(target) <= stable(env!("CARGO_PKG_VERSION")) {
         return Ok(());
     }
+    // The data folder itself may be a link. Nothing below it may be one.
+    let home = &home.canonicalize()?;
+    let network = home.join("network");
+    let active = network.join("active");
     let releases = network.join("releases");
     let release = releases.join(version);
     let exe = release.join("design");
