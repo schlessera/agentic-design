@@ -344,7 +344,7 @@ Running `upgrade --yes` on either the server or a worker sets the same shared ta
 
 ### Docker preview updates
 
-Starting with 0.7.1, servers with active `--builds` grants and machines that build locally prepare the image from the verified release. Machines that only send builds elsewhere skip Docker. The updater reuses unchanged images, runs a small offline preview and checks the image ID before switching when idle. It keeps previous images and leaves manual tags `:1` and `:2` intact. Studio shows preparation or failure per machine. Failed builds leave the current release running and retry after one minute.
+Starting with 0.7.1, servers with active `--builds` grants and machines that build locally prepare the image from the verified release. Machines that only send builds elsewhere skip Docker. The updater reuses unchanged images, runs a small offline preview and checks the image ID before switching when idle. It keeps previous images and leaves the tags that you built yourself, such as `:3`, as they are. Studio shows preparation or failure per machine. Failed builds leave the current release running and retry after one minute.
 
 You can upgrade directly from 0.3.0 through 0.7.0. Those updaters switch the binary first, so the new server or worker prepares the image on startup. Studio stays available while Docker previews wait. A client without a running worker prepares its image on the first local Docker preview. Releases before 0.3.0 need a normal installation first.
 

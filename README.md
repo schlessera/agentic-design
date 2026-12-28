@@ -200,7 +200,11 @@ Open the private one-use link printed in your terminal to open a local checkout,
 | [Connecting an agent](adapters/hosts/README.md) | Guided setup for Codex or Claude in T3 Code, Pi terminal, managed Pi sessions, and task handoff |
 | [Automation and budgets](docs/automation.md) | Mandatory visual checks, delegation policies, exploration limits, and hard spending ceilings |
 | [Product specification](docs/product-spec.md) | End-to-end workflows, acceptance checks, and scope commitments |
-| [Architecture](docs/architecture.md) | Rust service design, operation contract, host bridges, preview isolation, and CI verification |
+| [Architecture](docs/architecture.md) | How the service stores state, isolates source, builds previews, and delivers patches |
+| [Milestones](docs/milestones.md) | What each release added and what comes next |
+| [Changelog](CHANGELOG.md) | Changes per release |
+| [Contributing](CONTRIBUTING.md) | Setup, test suites, and code structure |
+| [Security](SECURITY.md) | What the tool trusts and how to report a vulnerability |
 | [Research and decisions](docs/research/README.md) | Design decisions, competitive survey, and the [interactive Brain Kit walkthrough](docs/research/brain-kit-walkthrough.html) |
 
 ---

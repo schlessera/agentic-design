@@ -33,7 +33,7 @@ Under [D44](README.md#watching-a-round-take-shape), treat a preference as guidan
 
 ## Canvas options
 
-**Update after D82.** The workspace now targets Vue. The [current architecture](../architecture.md#a1--local-runtime) proposes testing Vue Flow against a custom DOM board. This supersedes the React Flow recommendation in D3 and T1 below. The original comparison and test criteria remain here for reference.
+**Update after D82.** The workspace now targets Vue. The [architecture plan](17-architecture-plan.md#a1--local-runtime) proposes testing Vue Flow against a custom DOM board. This supersedes the React Flow recommendation in D3 and T1 below. The original comparison and test criteria remain here for reference.
 
 | Option | What it supplies | Fit |
 | --- | --- | --- |
