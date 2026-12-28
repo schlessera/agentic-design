@@ -4,7 +4,7 @@ mod activity;
 pub(crate) mod process;
 mod query;
 
-pub use activity::{activity, api, cli, flush_timings, operation, reason};
+pub use activity::{activity, api, cli, flush_timings, reason};
 pub use query::{cli_query, query};
 
 use anyhow::{Result, ensure};

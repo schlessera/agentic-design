@@ -1290,123 +1290,144 @@ impl Store {
         bail!("The task or agent connection changed. Choose again.")
     }
 
-    pub fn inbox(&self, task_id: &str, op: &str, input: &Value) -> Result<Value> {
+    /// Open the inbox of the coding session that a task is attached to.
+    pub fn connect(&self, task_id: &str, input: &Value) -> Result<Value> {
         let db = self.db.lock().unwrap();
         let mut t = load(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
-        if op == "host.connect" {
+        ensure!(
+            t.handoff.is_none()
+                && input["host"] == t.host
+                && input["sessionId"] == t.session_id
+                && input["marker"] == t.marker
+                && t.host != "cli",
+            "Host binding mismatch"
+        );
+        if input["ifDisconnected"] == true {
             ensure!(
-                t.handoff.is_none()
-                    && input["host"] == t.host
-                    && input["sessionId"] == t.session_id
-                    && input["marker"] == t.marker
-                    && t.host != "cli",
-                "Host binding mismatch"
+                !links.get(&t.id).is_some_and(Link::active),
+                "Another host connection is active"
             );
-            if input["ifDisconnected"] == true {
-                ensure!(
-                    !links.get(&t.id).is_some_and(Link::active),
-                    "Another host connection is active"
-                );
-            }
-            let connection = format!("{}.{}", self.boot, id());
-            // Only a listener surviving a service restart can keep its claim.
-            let claim = if let Some(previous) = input["resumeClaimId"].as_str() {
-                ensure!(
-                    !links.contains_key(&t.id)
-                        && input["ifDisconnected"] == true
-                        && t.listener_key.as_ref() == Some(&fingerprint(previous)),
-                    "Inactive host connection"
-                );
-                previous.to_owned()
-            } else {
-                id()
-            };
-            t.listener_key = Some(fingerprint(&claim));
-            save(&db, &t)?;
-            for other in links.values_mut() {
-                other.offers.remove(task_id);
-            }
-            links.insert(
-                t.id.clone(),
-                Link {
-                    connection: connection.clone(),
-                    claim: claim.clone(),
-                    last_seen: Instant::now(),
-                    dispatched: None,
-                    offers: HashSet::new(),
-                },
-            );
-            return Ok(json!({"connectionId":connection,"claimId":claim,"mode":t.mode}));
         }
+        let connection = format!("{}.{}", self.boot, id());
+        // Only a listener surviving a service restart can keep its claim.
+        let claim = if let Some(previous) = input["resumeClaimId"].as_str() {
+            ensure!(
+                !links.contains_key(&t.id)
+                    && input["ifDisconnected"] == true
+                    && t.listener_key.as_ref() == Some(&fingerprint(previous)),
+                "Inactive host connection"
+            );
+            previous.to_owned()
+        } else {
+            id()
+        };
+        t.listener_key = Some(fingerprint(&claim));
+        save(&db, &t)?;
+        for other in links.values_mut() {
+            other.offers.remove(task_id);
+        }
+        links.insert(
+            t.id.clone(),
+            Link {
+                connection: connection.clone(),
+                claim: claim.clone(),
+                last_seen: Instant::now(),
+                dispatched: None,
+                offers: HashSet::new(),
+            },
+        );
+        Ok(json!({"connectionId":connection,"claimId":claim,"mode":t.mode}))
+    }
+
+    // Every inbox request keeps the connection alive.
+    fn connected<'a>(
+        &self,
+        links: &'a mut HashMap<String, Link>,
+        task_id: &str,
+        input: &Value,
+    ) -> Result<&'a mut Link> {
         let conn = arg(input, "connectionId")?;
         ensure!(
             conn.split('.').next() == Some(&self.boot),
             "Service restarted"
         );
         let link = links
-            .get_mut(&t.id)
+            .get_mut(task_id)
             .filter(|link| link.connection == conn && link.active())
             .context("Inactive host connection")?;
         link.last_seen = Instant::now();
-        match op {
-            "host.disconnect" => {
-                t.listener_key = Some(id());
-                save(&db, &t)?;
-                links.remove(&t.id);
-                Ok(json!({"status":"disconnected"}))
+        Ok(link)
+    }
+
+    pub fn disconnect(&self, task_id: &str, input: &Value) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, task_id)?;
+        let mut links = self.links.lock().unwrap();
+        self.connected(&mut links, task_id, input)?;
+        t.listener_key = Some(id());
+        save(&db, &t)?;
+        links.remove(task_id);
+        Ok(json!({"status":"disconnected"}))
+    }
+
+    /// The next event for this session, from its own or an assigned task.
+    pub fn next_event(&self, task_id: &str, input: &Value) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, task_id)?;
+        let mut links = self.links.lock().unwrap();
+        let link = self.connected(&mut links, task_id, input)?;
+        let mut routed = assigned(&db, task_id)?;
+        for work in std::iter::once(&mut t).chain(&mut routed) {
+            if crate::implementation::expire(work) {
+                save(&db, work)?;
             }
-            "host.next" => {
-                let mut routed = assigned(&db, task_id)?;
-                for work in std::iter::once(&mut t).chain(&mut routed) {
-                    if crate::implementation::expire(work) {
-                        save(&db, work)?;
-                    }
-                }
-                let next = std::iter::once(&t).chain(&routed).find_map(|work| {
-                    let claim = link.claim_for(work)?;
-                    let event = work.events.iter().find(|e| {
-                        e.status == EventStatus::Saved
-                            || (e.status == EventStatus::Received
-                                && e.received_by.as_ref() != Some(&claim))
-                    })?;
-                    Some((work, event, claim))
-                });
-                // Allow delivery to finish before host.received. Repeated polls
-                // of a blocked conversation must not renew this window forever.
-                if let Some((_, event, _)) = &next
-                    && link
-                        .dispatched
-                        .as_ref()
-                        .is_none_or(|(id, _)| id != &event.id)
-                {
-                    link.dispatched = Some((event.id.clone(), Instant::now()));
-                }
-                drop(links);
-                drop(db);
-                let Some((task, event, claim)) = next else {
-                    return Ok(json!({"event":null}));
-                };
-                self.notice(task, event, &claim)
-            }
-            "host.received" => {
-                let target = input["eventTaskId"].as_str().unwrap_or(task_id);
-                let mut work = if target == task_id {
-                    t
-                } else {
-                    load(&db, target)?
-                };
-                ensure!(
-                    work.listener() == task_id,
-                    "Event belongs to a different listener"
-                );
-                let claim = link.claim_for(&work).context("Inactive host connection")?;
-                let result = work.received(arg(input, "eventId")?, Some(&claim))?;
-                save(&db, &work)?;
-                Ok(result)
-            }
-            _ => bail!("Unknown host operation"),
         }
+        let next = std::iter::once(&t).chain(&routed).find_map(|work| {
+            let claim = link.claim_for(work)?;
+            let event = work.events.iter().find(|e| {
+                e.status == EventStatus::Saved
+                    || (e.status == EventStatus::Received && e.received_by.as_ref() != Some(&claim))
+            })?;
+            Some((work, event, claim))
+        });
+        // Allow delivery to finish before host.received. Repeated polls
+        // of a blocked conversation must not renew this window forever.
+        if let Some((_, event, _)) = &next
+            && link
+                .dispatched
+                .as_ref()
+                .is_none_or(|(id, _)| id != &event.id)
+        {
+            link.dispatched = Some((event.id.clone(), Instant::now()));
+        }
+        drop(links);
+        drop(db);
+        let Some((task, event, claim)) = next else {
+            return Ok(json!({"event":null}));
+        };
+        self.notice(task, event, &claim)
+    }
+
+    pub fn receive_event(&self, task_id: &str, input: &Value) -> Result<Value> {
+        let db = self.db.lock().unwrap();
+        let t = load(&db, task_id)?;
+        let mut links = self.links.lock().unwrap();
+        let link = self.connected(&mut links, task_id, input)?;
+        let target = input["eventTaskId"].as_str().unwrap_or(task_id);
+        let mut work = if target == task_id {
+            t
+        } else {
+            load(&db, target)?
+        };
+        ensure!(
+            work.listener() == task_id,
+            "Event belongs to a different listener"
+        );
+        let claim = link.claim_for(&work).context("Inactive host connection")?;
+        let result = work.received(arg(input, "eventId")?, Some(&claim))?;
+        save(&db, &work)?;
+        Ok(result)
     }
 
     fn notice(&self, t: &Task, e: &crate::model::Event, claim: &str) -> Result<Value> {
@@ -1556,20 +1577,20 @@ mod tests {
         let task = Task::new(&config, root, "base".into(), "index".into())?;
         store.insert(&task)?;
         let id = &task.id;
-        let mut lease = store.inbox(id, "host.connect", &config)?;
-        store.inbox(id, "host.next", &lease)?;
+        let mut lease = store.connect(id, &config)?;
+        store.next_event(id, &lease)?;
         assert!(store.agent_busy()?);
         {
             let mut links = store.links.lock().unwrap();
             let link = links.get_mut(id).unwrap();
             link.dispatched.as_mut().unwrap().1 -= LEASE;
         }
-        store.inbox(id, "host.next", &lease)?;
+        store.next_event(id, &lease)?;
         assert!(!store.agent_busy()?);
         lease["eventId"] = json!(task.events[0].id);
-        store.inbox(id, "host.received", &lease)?;
+        store.receive_event(id, &lease)?;
         assert!(store.agent_busy()?);
-        store.inbox(id, "host.connect", &config)?;
+        store.connect(id, &config)?;
         assert!(
             !store.agent_busy()?,
             "The new listener has not taken ownership"

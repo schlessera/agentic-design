@@ -371,7 +371,7 @@ pub fn can_dispatch(policy: &Value) -> Result<()> {
     Ok(())
 }
 
-fn reserve_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<Value> {
+pub fn reserve_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<Value> {
     let key = arg(input, "requestId")?;
     let max = amount(&input["maxCents"], "maxCents")?;
     ensure!(max > 0, "Missing positive request maximum");
@@ -405,7 +405,19 @@ fn reserve_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<
     Ok(receipt)
 }
 
-fn settle_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<Value> {
+/// Replace an uncapped task's ledger with costs that the host reports.
+pub fn report_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<Value> {
+    ensure!(
+        policy["limits"]["ceilingCents"].is_null(),
+        "Cannot replace a capped task's cost ledger"
+    );
+    ensure!(input["spend"].is_object(), "Missing spend report");
+    policy["spend"] = reported_spend(&input["spend"])?;
+    route(policy, personal)?;
+    Ok(policy["spend"].clone())
+}
+
+pub fn settle_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<Value> {
     let key = arg(input, "requestId")?;
     let actual = amount(&input["actualCents"], "actualCents")?;
     let spend = &mut policy["spend"];
@@ -840,56 +852,57 @@ fn integration(store: &Store, task: &Task, input: &Value, apply: bool) -> Result
     Ok(reply)
 }
 
-pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) -> Result<Value> {
-    match op {
-        "policy.get" => view(store, task),
-        "policy.inspect" if private => {
-            // Read a large checkout before other requests have to wait.
-            let checkout = observed(task, arg(input, "revisionId")?)?;
-            let current = store.claimed(&task.id, input["claimId"].as_str(), None, |t| {
-                inspect(store, t, input, checkout)?;
-                Ok(t.clone())
-            })?;
-            view(store, &current)
-        }
-        "policy.reserveSpend" | "policy.settleSpend" | "policy.reportSpend" if private => store
-            .claimed(&task.id, input["claimId"].as_str(), None, |t| {
-                let personal = settings(&store.home, PERSONAL)?;
-                let policy = &mut t.automation;
-                match op {
-                    "policy.reserveSpend" => reserve_spend(policy, &personal, input),
-                    "policy.settleSpend" => settle_spend(policy, &personal, input),
-                    _ => {
-                        ensure!(
-                            policy["limits"]["ceilingCents"].is_null(),
-                            "Cannot replace a capped task's cost ledger"
-                        );
-                        ensure!(input["spend"].is_object(), "Missing spend report");
-                        policy["spend"] = reported_spend(&input["spend"])?;
-                        route(policy, &personal)?;
-                        Ok(policy["spend"].clone())
-                    }
-                }
-            }),
-        "integration.status" => {
-            let project = settings(&task.checkout, PROJECT)?;
-            let installed =
-                read(&task.checkout, INSTRUCTIONS)?.is_some_and(|f| f.text.contains(GUIDE));
-            Ok(
-                json!({"settings":project_settings(&project),"instructions":installed,
-                "hookAvailable":false,"hostChanges":[]}),
-            )
-        }
-        "integration.preview" => integration(store, task, input, false),
-        "integration.authorizeApply" | "integration.apply" => {
-            ensure!(
-                private == (op == "integration.authorizeApply") && input["confirm"] == true,
-                "Integration requires explicit reviewer confirmation for the selected plan"
-            );
-            integration(store, task, input, true)
-        }
-        _ => bail!("Unknown or unavailable operation {op}"),
-    }
+/// Record an inspection of the current design against the project's policy.
+pub fn record_inspection(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    // Read a large checkout before other requests have to wait.
+    let checkout = observed(task, arg(input, "revisionId")?)?;
+    let current = store.claimed(&task.id, input["claimId"].as_str(), None, |t| {
+        inspect(store, t, input, checkout)?;
+        Ok(t.clone())
+    })?;
+    view(store, &current)
+}
+
+/// Apply one of the `*_spend` functions to a task's cost ledger.
+pub fn update_spend(
+    store: &Store,
+    task: &Task,
+    input: &Value,
+    change: fn(&mut Value, &Value, &Value) -> Result<Value>,
+) -> Result<Value> {
+    store.claimed(&task.id, input["claimId"].as_str(), None, |t| {
+        let personal = settings(&store.home, PERSONAL)?;
+        change(&mut t.automation, &personal, input)
+    })
+}
+
+pub fn integration_status(task: &Task) -> Result<Value> {
+    let project = settings(&task.checkout, PROJECT)?;
+    let installed = read(&task.checkout, INSTRUCTIONS)?.is_some_and(|f| f.text.contains(GUIDE));
+    Ok(
+        json!({"settings":project_settings(&project),"instructions":installed,
+        "hookAvailable":false,"hostChanges":[]}),
+    )
+}
+
+pub fn preview_integration(store: &Store, task: &Task, input: &Value) -> Result<Value> {
+    integration(store, task, input, false)
+}
+
+/// Write the previewed plan. `terminal` marks the confirmation that
+/// `design integrate` asks for. Otherwise the reviewer confirms in Studio.
+pub fn apply_integration(
+    store: &Store,
+    task: &Task,
+    input: &Value,
+    private: bool,
+    terminal: bool,
+) -> Result<Value> {
+    ensure!(
+        private == terminal && input["confirm"] == true,
+        "Integration requires explicit reviewer confirmation for the selected plan"
+    );
+    integration(store, task, input, true)
 }
 
 #[cfg(test)]
@@ -1054,41 +1067,41 @@ mod tests {
         let task = store.bind(&json!({"checkout":checkout,"trusted":true}))?;
         let mut input =
             json!({"settings":{"mandatory":true,"policy":"verified"},"instructions":true});
-        let run = |op, input: &Value, private| call(&store, &task, op, input, private);
-        let plan = run("integration.preview", &input, true)?;
+        let preview = |input: &Value| preview_integration(&store, &task, input);
+        let apply = |input: &Value, private, terminal| {
+            apply_integration(&store, &task, input, private, terminal)
+        };
+        let plan = preview(&input)?;
         assert!(!checkout.join(PROJECT).exists());
         assert!(plan["diff"].as_str().unwrap().contains("policy.inspect"));
         input["planId"] = plan["planId"].clone();
-        assert!(run("integration.authorizeApply", &input, true).is_err());
+        assert!(apply(&input, true, true).is_err());
         input["confirm"] = json!(true);
-        assert!(run("integration.apply", &input, true).is_err());
-        assert!(run("integration.authorizeApply", &input, false).is_err());
+        assert!(apply(&input, true, false).is_err());
+        assert!(apply(&input, false, true).is_err());
         input["instructions"] = json!(false);
-        assert!(run("integration.authorizeApply", &input, true).is_err());
-        input["planId"] = run("integration.preview", &input, true)?["planId"].clone();
-        run("integration.authorizeApply", &input, true)?;
+        assert!(apply(&input, true, true).is_err());
+        input["planId"] = preview(&input)?["planId"].clone();
+        apply(&input, true, true)?;
         assert_eq!(
             fs::read_to_string(checkout.join(INSTRUCTIONS))?,
             "Keep this line."
         );
         let mut only_guide = json!({"instructions":true,"confirm":true});
-        only_guide["planId"] = run("integration.preview", &only_guide, false)?["planId"].clone();
+        only_guide["planId"] = preview(&only_guide)?["planId"].clone();
         fs::write(checkout.join(INSTRUCTIONS), "Keep this new line.")?;
-        assert!(run("integration.apply", &only_guide, false).is_err());
-        only_guide["planId"] = run("integration.preview", &only_guide, false)?["planId"].clone();
-        run("integration.apply", &only_guide, false)?;
-        assert_eq!(run("integration.preview", &only_guide, true)?["diff"], "");
-        assert_eq!(
-            run("integration.status", &json!({}), false)?["instructions"],
-            true
-        );
+        assert!(apply(&only_guide, false, false).is_err());
+        only_guide["planId"] = preview(&only_guide)?["planId"].clone();
+        apply(&only_guide, false, false)?;
+        assert_eq!(preview(&only_guide)?["diff"], "");
+        assert_eq!(integration_status(&task)?["instructions"], true);
         assert!(
             fs::read_to_string(checkout.join(INSTRUCTIONS))?.starts_with("Keep this new line.")
         );
         assert_eq!(index, fs::read(checkout.join(".git/index"))?);
         fs::remove_file(checkout.join(INSTRUCTIONS))?;
         symlink(PROJECT, checkout.join(INSTRUCTIONS))?;
-        assert!(run("integration.preview", &only_guide, true).is_err());
+        assert!(preview(&only_guide).is_err());
         Ok(())
     }
 }

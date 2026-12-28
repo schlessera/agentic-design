@@ -3,7 +3,7 @@
 use crate::status::{EventStatus, OriginStatus};
 use crate::{
     model::{Event, Task},
-    server::Service,
+    service::Service,
     store::Store,
 };
 use anyhow::{Context, Result};

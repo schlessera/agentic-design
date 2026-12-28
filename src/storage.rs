@@ -6,7 +6,7 @@ use crate::{
     Endpoint,
     model::{Revision, Task, arg, id},
     scope::Scope,
-    server::Service,
+    service::Service,
     source,
     store::Store,
 };

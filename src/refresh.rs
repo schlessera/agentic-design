@@ -6,7 +6,7 @@ use crate::{
     delivery,
     jobs::Jobs,
     model::{Revision, Task},
-    server::Service,
+    service::Service,
     source,
     store::Store,
     workflow::round_number,
@@ -147,6 +147,8 @@ fn hint(task: &Task) -> Option<u64> {
     Some(hash.finish())
 }
 
+const STANDALONE: &str = "Choose a project with a Git checkout";
+
 struct Poll {
     started: Instant,
     hint: Option<u64>,
@@ -211,20 +213,17 @@ pub fn watch(service: &Arc<Service>, task: &Task) {
     });
 }
 
-pub fn call(
-    store: &Store,
-    jobs: &Jobs,
-    task: &Task,
-    op: &str,
-    input: &Value,
-    private: bool,
-) -> Result<Value> {
-    ensure!(!task.standalone, "Choose a project with a Git checkout");
-    if op == "task.changes" {
-        return changes(store, task);
-    }
-    refresh(store, jobs, task, input["claimId"].as_str(), false)?;
-    store.view(&store.get(&task.id)?, private)
+/// Rebuild Current and its open alternatives from the present source.
+pub fn update(store: &Store, jobs: &Jobs, task: &Task, claim: Option<&str>) -> Result<Task> {
+    ensure!(!task.standalone, STANDALONE);
+    refresh(store, jobs, task, claim, false)?;
+    store.get(&task.id)
+}
+
+/// List source changes since Current was built.
+pub fn inspect(store: &Store, task: &Task) -> Result<Value> {
+    ensure!(!task.standalone, STANDALONE);
+    changes(store, task)
 }
 
 fn refresh(

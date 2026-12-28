@@ -138,7 +138,7 @@ fn reference(store: &Store, t: &Task, r: &Revision, private: bool) -> Value {
     row
 }
 
-fn feature(store: &Store, task: &Task, private: bool) -> Result<Value> {
+pub fn feature(store: &Store, task: &Task, private: bool) -> Result<Value> {
     let mut tasks = vec![];
     let mut directions = vec![];
     for key in store.ids()? {
@@ -179,7 +179,7 @@ fn feature(store: &Store, task: &Task, private: bool) -> Result<Value> {
     )
 }
 
-fn borrow(store: &Store, t: &Task, input: &Value) -> Result<Value> {
+pub fn borrow(store: &Store, t: &Task, input: &Value) -> Result<Value> {
     let other = arg(input, "otherTaskId")?;
     let rid = arg(input, "revisionId")?;
     let request = arg(input, "requestId")?;
@@ -390,7 +390,7 @@ fn choose_owner(a: &Task, b: &Task, desired: Option<&str>, private: bool) -> Res
     Ok(chosen.id == a.id)
 }
 
-fn propose(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+pub fn propose(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
     let other = arg(input, "otherTaskId")?;
     if private {
         store.claimed(&task.id, input["claimId"].as_str(), None, |_| Ok(()))?;
@@ -485,7 +485,7 @@ fn prepare_proposal(
     Ok(proposal.into_value())
 }
 
-fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
+pub fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
     let mut entry = t.reconciliation.clone().into_value();
     let Some(owner_id) = entry["ownerId"].as_str() else {
         return Ok(entry);
@@ -541,7 +541,7 @@ fn check_proposal(a: &Task, b: &Task, key: &str) -> Result<()> {
     Ok(())
 }
 
-fn review(store: &Store, a: &mut Task, b: &mut Task, input: &Value) -> Result<Value> {
+fn review_case(store: &Store, a: &mut Task, b: &mut Task, input: &Value) -> Result<Value> {
     let key = arg(input, "revisionId")?;
     check_proposal(a, b, key)?;
     let mut board = proposal_task(a, key)?;
@@ -559,7 +559,7 @@ fn review(store: &Store, a: &mut Task, b: &mut Task, input: &Value) -> Result<Va
     Ok(a.reconciliation.clone().into_value())
 }
 
-fn accept(
+fn accept_pair(
     store: &Store,
     a: &mut Task,
     b: &mut Task,
@@ -638,32 +638,38 @@ fn accept(
     Ok(choice.into_value())
 }
 
-pub fn call(store: &Store, task: &Task, op: &str, input: &Value, private: bool) -> Result<Value> {
-    match op {
-        "feature.inspect" => feature(store, task, private),
-        "feature.borrow" => borrow(store, task, input),
-        "reconciliation.propose" => propose(store, task, input, private),
-        "reconciliation.inspect" => inspect(store, task, private),
-        "reconciliation.review" | "reconciliation.accept" => {
-            let owner = arg(&task.reconciliation, "ownerId")?;
-            let contributor = arg(&task.reconciliation, "contributorId")?;
-            ensure!(
-                owner == task.id || (!private && contributor == task.id),
-                "Use the delivering task for the combined revision"
-            );
-            let owner_task = store.get(owner)?;
-            if private {
-                store.claimed(owner, input["claimId"].as_str(), None, |_| Ok(()))?;
-            }
-            let _guard = delivery::checkout_lock(store, &owner_task)?;
-            store.update_pair(owner, contributor, |a, b| {
-                if op == "reconciliation.review" {
-                    review(store, a, b, input)
-                } else {
-                    accept(store, a, b, input, private)
-                }
-            })
-        }
-        _ => bail!("Unknown reconciliation operation"),
+// Both tasks change together, whichever of them the reviewer has open.
+fn decide(
+    store: &Store,
+    task: &Task,
+    input: &Value,
+    private: bool,
+    change: impl FnOnce(&mut Task, &mut Task) -> Result<Value>,
+) -> Result<Value> {
+    let owner = arg(&task.reconciliation, "ownerId")?;
+    let contributor = arg(&task.reconciliation, "contributorId")?;
+    ensure!(
+        owner == task.id || (!private && contributor == task.id),
+        "Use the delivering task for the combined revision"
+    );
+    let owner_task = store.get(owner)?;
+    if private {
+        store.claimed(owner, input["claimId"].as_str(), None, |_| Ok(()))?;
     }
+    let _guard = delivery::checkout_lock(store, &owner_task)?;
+    store.update_pair(owner, contributor, change)
+}
+
+/// Record a verdict on one case of the proposed combination.
+pub fn review(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+    decide(store, task, input, private, |a, b| {
+        review_case(store, a, b, input)
+    })
+}
+
+/// Make the proposed combination the locked direction of both tasks.
+pub fn accept(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+    decide(store, task, input, private, |a, b| {
+        accept_pair(store, a, b, input, private)
+    })
 }

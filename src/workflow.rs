@@ -2,7 +2,7 @@
 //! inside the same transaction as the event or review which caused it.
 use crate::model::{Case, Event, Task, arg, id};
 use crate::status::{CaseStatus, EventStatus, ReconciliationStatus, RefreshStatus, RevisionStatus};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
 fn match_region(words: &[&str]) -> Option<String> {
@@ -762,51 +762,54 @@ impl Task {
         self.complete_events();
         Ok(())
     }
-    pub fn workflow(&mut self, op: &str, input: &Value, reviewer: bool) -> Result<()> {
-        if op.starts_with("direction.") {
-            ensure!(
-                self.reconciliation.status() != Some(ReconciliationStatus::Proposed),
-                "Resolve the proposed combination before changing either lock"
-            );
+    fn check_locks_open(&self) -> Result<()> {
+        ensure!(
+            self.reconciliation.status() != Some(ReconciliationStatus::Proposed),
+            "Resolve the proposed combination before changing either lock"
+        );
+        Ok(())
+    }
+
+    /// Lock the direction that the agent or the reviewer chose.
+    pub fn choose_direction(&mut self, input: &Value, reviewer: bool) -> Result<()> {
+        self.check_locks_open()?;
+        self.lock_direction(input, reviewer)
+    }
+
+    pub fn unlock_direction(&mut self, input: &Value, reviewer: bool) -> Result<()> {
+        self.check_locks_open()?;
+        ensure!(
+            reviewer || self.decision == "agent" && !self.reserved,
+            "The reviewer holds the next choice"
+        );
+        if let Some(region) = input["region"].as_str() {
+            self.part_locks.retain(|r| r["region"] != region);
+        } else {
+            self.locked_id = None;
         }
-        match op {
-            "direction.lock" | "direction.confirm" => self.lock_direction(input, reviewer)?,
-            "direction.unlock" => {
-                ensure!(
-                    reviewer || self.decision == "agent" && !self.reserved,
-                    "The reviewer holds the next choice"
-                );
-                if let Some(region) = input["region"].as_str() {
-                    self.part_locks.retain(|r| r["region"] != region);
-                } else {
-                    self.locked_id = None;
-                }
-                self.pending_lock = Value::Null;
-                self.complete_events();
+        self.pending_lock = Value::Null;
+        self.complete_events();
+        Ok(())
+    }
+
+    pub fn set_comparison(&mut self, input: &Value) -> Result<()> {
+        validate_display(input)?;
+        if let Some(view) = input["view"].as_str() {
+            self.view = view.into();
+        }
+        for key in [
+            "theme",
+            "width",
+            "height",
+            "sync",
+            "step",
+            "positions",
+            "camera",
+            "selection",
+        ] {
+            if let Some(value) = input.get(key) {
+                self.view_settings[key] = value.clone();
             }
-            "state.inventory" => self.inventory(input)?,
-            "state.review" => self.review_case(input)?,
-            "comparison.set" => {
-                validate_display(input)?;
-                if let Some(view) = input["view"].as_str() {
-                    self.view = view.into();
-                }
-                for key in [
-                    "theme",
-                    "width",
-                    "height",
-                    "sync",
-                    "step",
-                    "positions",
-                    "camera",
-                    "selection",
-                ] {
-                    if let Some(value) = input.get(key) {
-                        self.view_settings[key] = value.clone();
-                    }
-                }
-            }
-            _ => bail!("Unknown workflow operation"),
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ use crate::{
     store::Store,
     write_scope,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -362,7 +362,7 @@ pub fn public(store: &Store, task: &Task) -> Result<Value> {
     Ok(info)
 }
 
-fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
+pub fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
     let mut info = public(store, t)?;
     if private && info.is_object() {
         let d = t.revision(arg(&info, "revisionId")?)?;
@@ -384,7 +384,7 @@ fn inspect(store: &Store, t: &Task, private: bool) -> Result<Value> {
     Ok(info)
 }
 
-fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
+pub fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
     let request_id = arg(input, "requestId")?;
     let rid = arg(input, "revisionId")?;
     let digest = hash(&json!([
@@ -498,7 +498,7 @@ fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<T
     })
 }
 
-fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Value> {
+pub fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Value> {
     let req = arg(input, "requestId")?;
     let claim = input["claimId"].as_str();
     let retry = if repair {
@@ -623,7 +623,7 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
     })
 }
 
-fn resume(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<()> {
+fn requeue(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<()> {
     let info = &t.implementation;
     if info.status() == Some(ImplementationStatus::Queued) {
         return Ok(());
@@ -652,104 +652,101 @@ fn resume(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<(
     Ok(())
 }
 
-pub fn call(
-    service: &std::sync::Arc<crate::server::Service>,
+/// Inspect the current request, or the retired one that the caller names.
+pub fn inspect_request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+    if let Some(key) = input["requestId"].as_str()
+        && task.implementation["requestId"] != key
+    {
+        let mut historical = task.clone();
+        historical.implementation = task
+            .implementation_history
+            .iter()
+            .find(|i| i["requestId"] == key)
+            .context("Unknown implementation request")?
+            .clone();
+        // Keep the retired evidence inspectable without substituting a
+        // newer design's instructions, constraints or case board.
+        return public(store, &historical);
+    }
+    inspect(store, task, private)
+}
+
+// The agent and the reviewer may both change the current request. The caller
+// holds the checkout lock.
+fn change(
+    store: &Store,
     task: &Task,
-    op: &str,
     input: &Value,
     private: bool,
-) -> Result<Value> {
-    let store = &service.store;
-    let req = input["requestId"].as_str();
-    if op == "implementation.inspect" {
-        if let Some(key) = req
-            && task.implementation["requestId"] != key
-        {
-            let mut historical = task.clone();
-            historical.implementation = task
-                .implementation_history
-                .iter()
-                .find(|i| i["requestId"] == key)
-                .context("Unknown implementation request")?
-                .clone();
-            // Keep the retired evidence inspectable without substituting a
-            // newer design's instructions, constraints or case board.
-            return public(store, &historical);
-        }
-        return inspect(store, task, private);
-    }
+    mut update: impl FnMut(&mut Task, &str) -> Result<()>,
+) -> Result<Task> {
     let req = arg(input, "requestId")?;
-    let updated = match op {
-        "implementation.request" => request(store, task, input, private)?,
-        "implementation.reserve" | "implementation.repair" if private => {
-            return reserve(store, task, input, op == "implementation.repair");
+    store.participant(&task.id, private, input["claimId"].as_str(), |t| {
+        update(t, req)?;
+        Ok(t.clone())
+    })
+}
+
+pub fn cancel(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
+    let _guard = crate::delivery::checkout_lock(store, task)?;
+    let updated = change(store, task, input, private, |t, req| {
+        if t.implementation.status() != Some(ImplementationStatus::Cancelled)
+            || t.implementation["requestId"] != req
+        {
+            check(t, req)?;
+            retire(
+                t,
+                ImplementationStatus::Cancelled,
+                "Implementation cancelled.",
+            );
         }
-        "implementation.cancel" | "implementation.review" | "implementation.resume" => {
-            let _guard = crate::delivery::checkout_lock(store, task)?;
-            let updated = store.participant(&task.id, private, input["claimId"].as_str(), |t| {
-                if op == "implementation.cancel"
-                    && t.implementation.status() == Some(ImplementationStatus::Cancelled)
-                    && t.implementation["requestId"] == req
-                {
-                    return Ok(t.clone());
-                }
-                check(t, req)?;
-                match op {
-                    "implementation.cancel" => retire(t, ImplementationStatus::Cancelled, "Implementation cancelled."),
-                    "implementation.review" => {
-                        ensure!(
-                            !private,
-                            "An independent reviewer must record this decision"
-                        );
-                        let rid = arg(input, "candidateId")?;
-                        ensure!(
-                            current(t, rid) && t.revision(rid)?.status == RevisionStatus::Ready,
-                            "Review the current candidate"
-                        );
-                        let passed = input["passed"].as_bool().context("Set passed explicitly")?;
-                        let note = arg(input, "note")?;
-                        let info = &mut t.implementation;
-                        ensure!(!passed || info["review"]["passed"] != false,
-                            "Repair the blocking review findings in a new candidate before approving");
-                        info["review"] = json!({
-                            "required": true, "passed": passed, "note": note,
-                            "candidateId": rid, "attempt": info["attempt"]
-                        });
-                        if !passed {
-                            block(t, "Resolve the engineering review findings.");
-                        } else if info.status() == Some(ImplementationStatus::Blocked) && !failed_case(info) {
-                            info.set_status(ImplementationStatus::Candidate);
-                            info["gaps"] = json!([]);
-                        }
-                    }
-                    _ => resume(store, t, input, private)?,
-                }
-                Ok(t.clone())
-            })?;
-            if op == "implementation.cancel" {
-                crate::delivery::cancel_task(&task.id);
-                if let Some(rid) = task.implementation["candidateId"].as_str()
-                    && let Some(attempt) = task.revision(rid)?.attempt.as_deref()
-                {
-                    service.jobs.stop_attempt(attempt);
-                }
-            }
-            updated
+        Ok(())
+    })?;
+    crate::delivery::cancel_task(&task.id);
+    Ok(updated)
+}
+
+/// Record the reviewer's engineering verdict on the current candidate.
+pub fn review(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
+    let _guard = crate::delivery::checkout_lock(store, task)?;
+    change(store, task, input, private, |t, req| {
+        check(t, req)?;
+        ensure!(
+            !private,
+            "An independent reviewer must record this decision"
+        );
+        let rid = arg(input, "candidateId")?;
+        ensure!(
+            current(t, rid) && t.revision(rid)?.status == RevisionStatus::Ready,
+            "Review the current candidate"
+        );
+        let passed = input["passed"].as_bool().context("Set passed explicitly")?;
+        let note = arg(input, "note")?;
+        let info = &mut t.implementation;
+        ensure!(
+            !passed || info["review"]["passed"] != false,
+            "Repair the blocking review findings in a new candidate before approving"
+        );
+        info["review"] = json!({
+            "required": true, "passed": passed, "note": note,
+            "candidateId": rid, "attempt": info["attempt"]
+        });
+        if !passed {
+            block(t, "Resolve the engineering review findings.");
+        } else if info.status() == Some(ImplementationStatus::Blocked) && !failed_case(info) {
+            info.set_status(ImplementationStatus::Candidate);
+            info["gaps"] = json!([]);
         }
-        _ => bail!("Implementation editing requires the checkout agent"),
-    };
-    if !private
-        && updated.events.iter().any(|e| {
-            e.kind == "implement" && e.origin_status.as_ref() == Some(&OriginStatus::Pending)
-        })
-    {
-        crate::origin::wake(service, &task.id);
-    }
-    if op == "implementation.review" && input["passed"] == true {
-        refresh_readiness(store, &updated)?;
-        return inspect(store, &store.get(&task.id)?, private);
-    }
-    inspect(store, &updated, private)
+        Ok(())
+    })
+}
+
+pub fn resume(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Task> {
+    let _guard = crate::delivery::checkout_lock(store, task)?;
+    change(store, task, input, private, |t, req| {
+        check(t, req)?;
+        requeue(store, t, input, private)
+    })
 }
 
 // A verdict can be the last outstanding requirement. Re-read the same
@@ -761,14 +758,25 @@ pub fn refresh_readiness(store: &Store, task: &Task) -> Result<()> {
         && let Some(id) = info["patchId"].as_str()
     {
         let report = crate::delivery::status(store, task, id)?;
-        record(store, task, "review.updated", &report)?;
+        record(store, task, Progress::Reviewed, &report)?;
     }
     Ok(())
 }
 
+/// The delivery step that a report comes from.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Progress {
+    Planned,
+    Prepared,
+    Started,
+    Finished,
+    Cancelled,
+    Reviewed,
+}
+
 // Mirror only public progress into SQLite. Polling task.get must see changes to
 // a run even when the private verification journal lives outside the database.
-pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()> {
+pub fn record(store: &Store, task: &Task, step: Progress, report: &Value) -> Result<()> {
     let Some(rid) = report["candidateId"].as_str() else {
         return Ok(());
     };
@@ -777,7 +785,7 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
             return Ok(());
         }
         let info = &mut t.implementation;
-        if op == "verification.plan" {
+        if step == Progress::Planned {
             if info["planId"] != report["planId"] {
                 for field in [
                     "patchId",
@@ -807,14 +815,14 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
         if report["planId"].is_null() || info["planId"] != report["planId"] {
             return Ok(());
         }
-        if op == "patch.prepare" {
+        if step == Progress::Prepared {
             info["patchId"] = report["patchId"].clone();
             t.prepared_patch = json!({"revisionId":report["revisionId"],"candidateId":rid,"patchId":report["patchId"],"planId":info["planId"],"checkIds":info["checkIds"]});
         }
         if info["patchId"] != report["patchId"] {
             return Ok(());
         }
-        if op == "verification.started" {
+        if step == Progress::Started {
             info["requestedRunId"] = report["requestedRunId"].clone();
             info["requestedChecks"] = report["requestedChecks"].clone();
             if let Some(request) = report["requestedRunId"].as_str() {
@@ -824,20 +832,20 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
             info.set_status(ImplementationStatus::Verifying);
             info["runId"] = report["runId"].clone();
         }
-        if op == "verification.finished"
+        if step == Progress::Finished
             && (info["runId"] != report["runId"]
                 || info.status() != Some(ImplementationStatus::Verifying))
         {
             return Ok(());
         }
-        if op == "review.updated"
+        if step == Progress::Reviewed
             && (info.status() == Some(ImplementationStatus::Verifying)
                 || info["review"] != task.implementation["review"]
                 || info["cases"] != task.implementation["cases"])
         {
             return Ok(());
         }
-        if report["verificationScope"] == "destination" && op != "verification.started" {
+        if report["verificationScope"] == "destination" && step != Progress::Started {
             if info.status() == Some(ImplementationStatus::Verifying) {
                 let prior: Option<ImplementationStatus> =
                     serde_json::from_value(info["priorStatus"].take())?;
@@ -855,7 +863,7 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
                 .collect::<Vec<_>>()
         );
         info["gaps"] = report["gaps"].clone();
-        if matches!(op, "patch.prepare" | "verification.started") {
+        if matches!(step, Progress::Prepared | Progress::Started) {
             return Ok(());
         }
         if report["status"] == PatchStatus::Failed || report["status"] == PatchStatus::Interrupted {
@@ -888,7 +896,7 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
         }
         Ok(())
     };
-    if op == "patch.prepare"
+    if step == Progress::Prepared
         && task.reconciliation.status() == Some(ReconciliationStatus::Accepted)
         && report["planId"].is_string()
     {
