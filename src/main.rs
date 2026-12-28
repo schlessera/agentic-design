@@ -22,6 +22,7 @@ mod render_pool;
 mod scope;
 mod server;
 mod source;
+mod status;
 mod storage;
 mod store;
 mod verification;

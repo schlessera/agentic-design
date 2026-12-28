@@ -1,6 +1,7 @@
 //! A source refresh builds a private comparison. Only the final transaction
 //! changes which baseline and alternatives the reviewer sees.
 use crate::logs::process::LoggedCommand;
+use crate::status::{CaseStatus, EventStatus, Flow, PatchStatus, RefreshStatus, RevisionStatus};
 use crate::{
     delivery,
     jobs::Jobs,
@@ -59,7 +60,8 @@ fn compare(store: &Store, task: &Task, manifest: &source::Manifest, branch: &str
 pub fn ensure_current(store: &Store, task: &Task) -> Result<()> {
     if !task.standalone {
         ensure!(
-            task.refresh["status"] != "building" && changes(store, task)?["changed"] == false,
+            task.refresh.status() != Some(RefreshStatus::Building)
+                && changes(store, task)?["changed"] == false,
             "Checkout changed. Wait for the refreshed comparison before reviewing or locking."
         );
     }
@@ -78,10 +80,13 @@ fn applied(store: &Store, task: &Task) -> Result<bool> {
         if path.is_file() {
             let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
             if plan["baselineId"] == task.revisions[0].id
-                && matches!(
-                    plan["status"].as_str(),
-                    Some("applying" | "applied" | "undoing")
-                )
+                && [
+                    PatchStatus::Applying,
+                    PatchStatus::Applied,
+                    PatchStatus::Undoing,
+                ]
+                .iter()
+                .any(|s| plan["status"] == *s)
             {
                 return Ok(true);
             }
@@ -152,7 +157,11 @@ struct Poll {
 pub fn watch(service: &Arc<Service>, task: &Task) {
     if task.standalone
         || task.options["archive"].is_object()
-        || task.baseline && matches!(task.revisions[0].status.as_str(), "draft" | "building")
+        || task.baseline
+            && matches!(
+                task.revisions[0].status,
+                RevisionStatus::Draft | RevisionStatus::Building
+            )
     {
         return;
     }
@@ -183,7 +192,7 @@ pub fn watch(service: &Arc<Service>, task: &Task) {
             && let Err(e) = refresh(&worker.store, &worker.jobs, &task, None, true)
         {
             // A missing checkout may stay unavailable across many polls.
-            if task.refresh["status"] != "failed" {
+            if task.refresh.status() != Some(RefreshStatus::Failed) {
                 crate::logs::record(
                     "refresh.auto",
                     json!({
@@ -240,8 +249,10 @@ fn refresh(
     }
     let change = changes(store, &task).inspect_err(|error| {
         let _ = store.update(id, |t| {
-            t.refresh =
-                json!({"status":"failed","error":format!("{error:#}"),"blocked":true,"stale":true});
+            t.refresh = Flow::start(
+                RefreshStatus::Failed,
+                json!({"error":format!("{error:#}"),"blocked":true,"stale":true}),
+            );
             Ok(())
         });
     })?;
@@ -249,7 +260,7 @@ fn refresh(
         // A restart may have interrupted a build just as the edit was reverted.
         if task.refresh["stale"] == true {
             store.update(id, |t| {
-                t.refresh = Value::Null;
+                t.refresh = Flow::default();
                 Ok(())
             })?;
         }
@@ -274,8 +285,11 @@ fn refresh(
             "The project changed. Retry refresh."
         );
         t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
-        t.refresh = json!({"status":"building","buildingId":next[0].id, "blocked":true,
-            "stale":true, "changedFiles":change["changedFiles"]});
+        t.refresh = Flow::start(
+            RefreshStatus::Building,
+            json!({"buildingId":next[0].id, "blocked":true,
+            "stale":true, "changedFiles":change["changedFiles"]}),
+        );
         Ok(t.clone())
     })?;
     drop(guard);
@@ -284,7 +298,12 @@ fn refresh(
     if auto && result.is_ok() {
         let failed = next
             .iter()
-            .filter(|r| matches!(r.status.as_str(), "failed" | "interrupted"))
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    RevisionStatus::Failed | RevisionStatus::Interrupted
+                )
+            })
             .count();
         crate::logs::record(
             "refresh.auto",
@@ -298,9 +317,12 @@ fn refresh(
     if let Err(error) = &result {
         store.update(id, |t| {
             if t.refresh["buildingId"] == next[0].id {
-                t.refresh = json!({"status":"failed","error":format!("{error:#}"),
+                t.refresh = Flow::start(
+                    RefreshStatus::Failed,
+                    json!({"error":format!("{error:#}"),
                     "retryRequired":error.is::<InterruptedRefresh>(),
-                    "blocked":true, "stale":true, "changedFiles":change["changedFiles"]});
+                    "blocked":true, "stale":true, "changedFiles":change["changedFiles"]}),
+                );
             }
             Ok(())
         })?;
@@ -526,7 +548,7 @@ fn rebuild(
             };
             if let Err(e) = result {
                 Jobs::record_failure(r, task.execution == "container", &e);
-                if target.is_some() && r.status == "interrupted" {
+                if target.is_some() && r.status == RevisionStatus::Interrupted {
                     return Err(e.context(InterruptedRefresh));
                 }
             }
@@ -589,9 +611,9 @@ fn publish_comparison(t: &mut Task, next: &[Revision]) -> Result<()> {
         for event in &mut t.events {
             if matches!(event.kind.as_str(), "recheck" | "verify")
                 && event.revision_id.as_deref() == Some(old)
-                && event.status != "acted"
+                && event.status != EventStatus::Acted
             {
-                event.status = "acted".into();
+                event.status = EventStatus::Acted;
                 event.status_note =
                     Some("Source changed. Review the replacement before locking.".into());
             }
@@ -601,14 +623,17 @@ fn publish_comparison(t: &mut Task, next: &[Revision]) -> Result<()> {
     // make every affected state require fresh verification on the next lock.
     if t.locked_id.is_some() {
         for case in &mut t.cases {
-            if case.status == "ready" {
-                case.status = "pending".into();
+            if case.status == CaseStatus::Ready {
+                case.status = CaseStatus::Pending;
             }
         }
     }
     t.revisions.insert(0, next[0].clone());
     t.revisions.extend_from_slice(&next[1..]);
-    t.refresh = json!({"status":"ready","blocked":false,"stale":false,
-        "changedFiles":t.refresh["changedFiles"], "replacements":replacements});
+    t.refresh = Flow::start(
+        RefreshStatus::Ready,
+        json!({"blocked":false,"stale":false,
+        "changedFiles":t.refresh["changedFiles"], "replacements":replacements}),
+    );
     Ok(())
 }

@@ -1,3 +1,6 @@
+use crate::status::{
+    EventStatus, ImplementationStatus, OriginStatus, RefreshStatus, RevisionStatus,
+};
 use crate::{
     jobs::Jobs,
     logs,
@@ -309,7 +312,7 @@ impl Service {
                         "checkout":t.origin_checkout.as_ref().unwrap_or(&t.checkout),
                         "host":t.host,"standalone":t.standalone,"decision":t.decision,
                         "brief":t.events.first().map(|e| e.text.chars().take(240).collect::<String>()),
-                        "pending":t.events.iter().filter(|e| e.status != "acted").count(),
+                        "pending":t.events.iter().filter(|e| e.status != EventStatus::Acted).count(),
                         "lockedId":t.locked_id
                     }));
                 } else {
@@ -454,7 +457,8 @@ impl Service {
                     if op == "direction.confirm" && input.get("expectedLockedId").is_some() {
                         ensure!(
                             input["expectedLockedId"] == json!(t.locked_id)
-                                && t.revision(arg(input, "revisionId")?)?.status == "ready",
+                                && t.revision(arg(input, "revisionId")?)?.status
+                                    == RevisionStatus::Ready,
                             "Selection changed. Review the current alternatives."
                         );
                     }
@@ -631,12 +635,12 @@ impl Service {
                     if !private && t.events.len() > before && crate::origin::active(&store.home, t)
                     {
                         let event = t.events.last_mut().unwrap();
-                        event.origin_status = Some("pending".into());
+                        event.origin_status = Some(OriginStatus::Pending);
                         return Ok(event.receipt());
                     }
                     Ok(receipt)
                 })?;
-                if !private && receipt["originStatus"] == "pending" {
+                if !private && receipt["originStatus"] == OriginStatus::Pending {
                     crate::origin::wake(self, tid);
                 }
                 Ok(receipt)
@@ -699,28 +703,33 @@ impl Service {
                 let rid = arg(input, "revisionId")?;
                 let mut ready = store.correction(&task, input, claim);
                 let (reply, released) = store.claimed(tid, claim, Some(rid), |t| {
-                    ensure!(t.refresh["status"] != "building", "Refresh is in progress");
-                    let pending = t.revision(rid)?.status == "pending";
+                    ensure!(
+                        t.refresh.status() != Some(RefreshStatus::Building),
+                        "Refresh is in progress"
+                    );
+                    let pending = t.revision(rid)?.status == RevisionStatus::Pending;
                     let review = store.record_review(t, input, claim, &mut ready)?;
-                    if review["status"] == "ready" {
+                    if review["status"] == RevisionStatus::Ready {
                         crate::implementation::reviewed(t, rid)?;
                     }
                     trace["complete"] = json!(
                         t.events
                             .iter()
-                            .any(|e| trace["eventId"] == e.id && e.status == "acted")
+                            .any(|e| trace["eventId"] == e.id && e.status == EventStatus::Acted)
                     );
                     let revision = t.revision(rid)?;
-                    let released =
-                        if pending && review["status"] == "ready" && revision.label != "Current" {
-                            Some((
-                                store.working_copy(t, revision),
-                                store.snapshot(t, revision),
-                                revision.working_copy.as_ref().and_then(|d| d.scope.clone()),
-                            ))
-                        } else {
-                            None
-                        };
+                    let released = if pending
+                        && review["status"] == RevisionStatus::Ready
+                        && revision.label != "Current"
+                    {
+                        Some((
+                            store.working_copy(t, revision),
+                            store.snapshot(t, revision),
+                            revision.working_copy.as_ref().and_then(|d| d.scope.clone()),
+                        ))
+                    } else {
+                        None
+                    };
                     Ok((review, released))
                 })?;
                 if let Some((draft, snapshot, scope)) = released
@@ -1082,7 +1091,7 @@ impl Service {
             });
             if completed.is_err() {
                 let _ = store.update(&task.id, |t| {
-                    if t.implementation["status"] == "verifying" && t.implementation["runId"] == generation {
+                    if t.implementation.status() == Some(ImplementationStatus::Verifying) && t.implementation["runId"] == generation {
                         implementation::block(t, "Verification interrupted or superseded. Inspect the patch before retrying.");
                     }
                     Ok(())

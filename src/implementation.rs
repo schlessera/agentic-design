@@ -1,5 +1,9 @@
 //! A delivery candidate belongs to a design task, but never becomes its design lock.
 //! The durable request owns the editor, case board and verification generation.
+use crate::status::{
+    CaseStatus, EventStatus, Flow, ImplementationStatus, OriginStatus, PatchStatus,
+    ReconciliationStatus, RefreshStatus, RevisionStatus,
+};
 use crate::{
     model::{Event, Revision, Task, WorkingCopy, arg, id},
     store::Store,
@@ -55,7 +59,7 @@ fn design(task: &Task) -> Result<String> {
         task.part_locks,
         task.cases,
         task.reconciliation["reconciliationId"],
-        task.reconciliation["status"]
+        task.reconciliation.status()
     ])))
 }
 
@@ -66,8 +70,8 @@ pub fn requires_candidate(task: &Task) -> bool {
 fn active(task: &Task) -> bool {
     task.implementation.is_object()
         && !matches!(
-            task.implementation["status"].as_str(),
-            Some("cancelled" | "stale")
+            task.implementation.status(),
+            Some(ImplementationStatus::Cancelled | ImplementationStatus::Stale)
         )
 }
 
@@ -81,23 +85,23 @@ fn event_mut(t: &mut Task) -> Option<&mut Event> {
         .find(|e| e.kind == "implement" && t.implementation["eventId"] == e.id)
 }
 
-fn finish(t: &mut Task, status: &str, note: &str) {
-    t.implementation["status"] = json!(status);
+fn finish(t: &mut Task, status: ImplementationStatus, note: &str) {
+    t.implementation.set_status(status);
     t.implementation["updatedAtMs"] = json!(now());
     if let Some(e) = event_mut(t) {
-        e.status = "acted".into();
+        e.status = EventStatus::Acted;
         e.origin_status = None;
         e.status_note = Some(note.into());
     }
 }
 
-fn retire(t: &mut Task, status: &str, reason: &str) {
+fn retire(t: &mut Task, status: ImplementationStatus, reason: &str) {
     if let Some(id) = t.implementation["candidateId"].as_str().map(str::to_owned)
         && let Ok(r) = t.edit(&id)
     {
         r.superseded = true;
-        if r.status == "building" {
-            r.status = "interrupted".into();
+        if r.status == RevisionStatus::Building {
+            r.status = RevisionStatus::Interrupted;
         }
     }
     t.implementation["gaps"] = json!([reason]);
@@ -108,7 +112,7 @@ pub fn invalidate(t: &mut Task) {
     if active(t) && !design(t).is_ok_and(|digest| t.implementation["designDigest"] == digest) {
         retire(
             t,
-            "stale",
+            ImplementationStatus::Stale,
             "The approved design, constraints or baseline changed. Request a new implementation.",
         );
         crate::delivery::cancel_task(&t.id);
@@ -116,14 +120,14 @@ pub fn invalidate(t: &mut Task) {
 }
 
 pub fn recover(t: &mut Task) {
-    if t.implementation["status"] == "verifying" {
+    if t.implementation.status() == Some(ImplementationStatus::Verifying) {
         block(t, "Verification interrupted. Rerun the named checks.");
     }
 }
 
 pub fn block(t: &mut Task, reason: &str) {
     t.implementation["gaps"] = json!([reason]);
-    finish(t, "blocked", reason);
+    finish(t, ImplementationStatus::Blocked, reason);
 }
 
 fn check(t: &Task, request: &str) -> Result<()> {
@@ -134,7 +138,7 @@ fn check(t: &Task, request: &str) -> Result<()> {
         "Implementation request changed, cancelled or stale"
     );
     ensure!(
-        t.refresh["status"] != "building",
+        t.refresh.status() != Some(RefreshStatus::Building),
         "Wait for the current refresh"
     );
     Ok(())
@@ -144,8 +148,12 @@ fn check(t: &Task, request: &str) -> Result<()> {
 // independently of the time the agent was authorized to spend editing.
 pub fn expire(t: &mut Task) -> bool {
     if matches!(
-        t.implementation["status"].as_str(),
-        Some("queued" | "implementing" | "candidate")
+        t.implementation.status(),
+        Some(
+            ImplementationStatus::Queued
+                | ImplementationStatus::Implementing
+                | ImplementationStatus::Candidate
+        )
     ) && t.implementation["deadlineMs"]
         .as_u64()
         .is_some_and(|end| now() > end)
@@ -167,18 +175,19 @@ pub(crate) fn check_deadline(t: &Task) -> Result<()> {
     Ok(())
 }
 
-fn failed_case(info: &Value) -> bool {
+fn failed_case(info: &Flow<ImplementationStatus>) -> bool {
     info["cases"].as_array().is_some_and(|rows| {
         rows.iter()
-            .any(|c| c["required"] == true && c["status"] == "failed")
+            .any(|c| c["required"] == true && c["status"] == CaseStatus::Failed)
     })
 }
 
 fn check_repair_budget(t: &Task) -> Result<()> {
     let info = &t.implementation;
-    let rejected = info["candidateId"]
-        .as_str()
-        .is_some_and(|id| t.revision(id).is_ok_and(|r| r.status == "rejected"));
+    let rejected = info["candidateId"].as_str().is_some_and(|id| {
+        t.revision(id)
+            .is_ok_and(|r| r.status == RevisionStatus::Rejected)
+    });
     if rejected || failed_case(info) || info["review"]["passed"] == false {
         ensure!(
             info["attempts"].as_u64() < info["maxAttempts"].as_u64(),
@@ -194,13 +203,18 @@ pub fn allow_dispatch(t: &Task, event: &Event) -> Result<()> {
     ensure!(
         imp["eventId"] == event.id
             && matches!(
-                imp["status"].as_str(),
-                Some("queued" | "implementing" | "candidate" | "verifying")
+                imp.status(),
+                Some(
+                    ImplementationStatus::Queued
+                        | ImplementationStatus::Implementing
+                        | ImplementationStatus::Candidate
+                        | ImplementationStatus::Verifying
+                )
             ),
         "Implementation is no longer queued"
     );
     check_deadline(t)?;
-    if imp["status"] == "queued" {
+    if imp.status() == Some(ImplementationStatus::Queued) {
         check_repair_budget(t)?;
     }
     Ok(())
@@ -240,7 +254,7 @@ pub fn target(store: &Store, task: &Task, candidate_id: Option<&str>) -> Result<
     }
     let r = task.revision(rid)?;
     ensure!(
-        r.role == "implementation" && !r.superseded && r.status == "ready",
+        r.role == "implementation" && !r.superseded && r.status == RevisionStatus::Ready,
         "Review the implementation candidate first"
     );
     let mut board = task.clone();
@@ -270,7 +284,8 @@ pub fn reviewed(task: &mut Task, rid: &str) -> Result<()> {
     board.locked_id = Some(rid.into());
     task.implementation["gaps"] = json!(board.gaps());
     task.implementation["attempt"] = json!(task.revision(rid)?.attempt);
-    task.implementation["status"] = json!("candidate");
+    task.implementation
+        .set_status(ImplementationStatus::Candidate);
     Ok(())
 }
 
@@ -293,7 +308,7 @@ pub fn review_cases(
     if failed_case(&t.implementation) {
         finish(
             t,
-            "blocked",
+            ImplementationStatus::Blocked,
             "Candidate case failed. Inspect the evidence and repair the candidate.",
         );
     }
@@ -301,7 +316,7 @@ pub fn review_cases(
 }
 
 pub fn public(store: &Store, task: &Task) -> Result<Value> {
-    let mut info = task.implementation.clone();
+    let mut info = task.implementation.clone().into_value();
     if let Some(obj) = info.as_object_mut() {
         for key in [
             "requestHash",
@@ -332,7 +347,7 @@ pub fn public(store: &Store, task: &Task) -> Result<Value> {
     if let Some(rid) = info["candidateId"].as_str().map(str::to_owned)
         && let Ok(r) = task.revision(&rid)
         && let Some(attempt) = r.attempt.as_ref()
-        && r.status == "ready"
+        && r.status == RevisionStatus::Ready
         && let Some(rows) = info["cases"].as_array_mut()
     {
         for row in rows {
@@ -401,7 +416,7 @@ fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<T
     let base = store.snapshot(task, &task.revisions[0]);
     let scope = write_scope::resolve(&base, task, &input["scope"])?;
     let mut facts = write_scope::discover(&base, &scope)?;
-    let scope = if task.reconciliation["status"] == "accepted" {
+    let scope = if task.reconciliation.status() == Some(ReconciliationStatus::Accepted) {
         crate::reconcile::can_deliver(store, task)?;
         let contributor = store.get(arg(&task.reconciliation, "contributorId")?)?;
         let other_base = store.snapshot(&contributor, &contributor.revisions[0]);
@@ -452,7 +467,7 @@ fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<T
                     "consumers": facts["consumers"]
                 });
             }
-            t.implementation_history.push(t.implementation.take());
+            t.implementation_history.push(std::mem::take(&mut t.implementation));
         }
         let event = Event {
             id: id(),
@@ -460,14 +475,14 @@ fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<T
             request_id: request_id.into(),
             request_hash: Some(digest.clone()),
             text: "Implement the approved design in its reserved editor. Read implementation.inspect first.".into(),
-            status: "saved".into(),
+            status: EventStatus::Saved,
             revision_id: Some(rid.into()),
-            origin_status: (!private && crate::origin::active(&store.home,t)).then(|| "pending".into()),
+            origin_status: (!private && crate::origin::active(&store.home,t)).then_some(OriginStatus::Pending),
             ..Default::default()
         };
-        t.implementation = json!({
+        t.implementation = Flow::start(ImplementationStatus::Queued, json!({
             "requestId": request_id, "requestHash": digest, "eventId": event.id,
-            "revisionId": rid, "status": "queued", "baselineId": t.revisions[0].id,
+            "revisionId": rid, "baselineId": t.revisions[0].id,
             "sourceIdentity": source,
             "designDigest": pin, "scope": scope, "scopeDigest": hash(&scope),
             "attempts": 0, "maxAttempts": attempts, "startedAtMs": start, "deadlineMs": start + minutes*60_000,
@@ -476,7 +491,7 @@ fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Result<T
             "requestedBy": if private {"local"} else {"reviewer"},
             "initialSpend": t.automation["spend"]["spentCents"],
             "scopeChange": expansion
-        });
+        }));
         t.events.push(event);
         t.prepared_patch = Value::Null;
         Ok(t.clone())
@@ -515,8 +530,10 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
                     "Stale repair request"
                 );
                 ensure!(
-                    matches!(t.revision(prev)?.status.as_str(), "ready" | "rejected")
-                        && info["status"] != "verifying",
+                    matches!(
+                        t.revision(prev)?.status,
+                        RevisionStatus::Ready | RevisionStatus::Rejected
+                    ) && info.status() != Some(ImplementationStatus::Verifying),
                     "Finish the current candidate before repairing it"
                 );
                 create = true;
@@ -549,7 +566,7 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
             let e = event_mut(t).context("Implementation event unavailable")?;
             e.result_id = Some(key.clone());
             e.result_ids = vec![key.clone()];
-            e.status = "saved".into();
+            e.status = EventStatus::Saved;
             e.status_note = None;
             let info = &mut t.implementation;
             if let Some((retry_id, note)) = retry {
@@ -586,7 +603,7 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
             info["gaps"] = json!([]);
             info["candidateId"] = json!(key);
             info["attempts"] = json!(attempts + 1);
-            info["status"] = json!("implementing");
+            info.set_status(ImplementationStatus::Implementing);
             t.prepared_patch = Value::Null;
         }
         t.received(&event_id, claim)?;
@@ -608,11 +625,11 @@ fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Result<Va
 
 fn resume(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<()> {
     let info = &t.implementation;
-    if info["status"] == "queued" {
+    if info.status() == Some(ImplementationStatus::Queued) {
         return Ok(());
     }
     ensure!(
-        info["status"] == "blocked",
+        info.status() == Some(ImplementationStatus::Blocked),
         "Only blocked or queued implementation work can resume"
     );
     check_deadline(t)?;
@@ -623,14 +640,14 @@ fn resume(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<(
         .context("Missing implementation event")?
         .clone();
     event.id = id();
-    event.status = "saved".into();
+    event.status = EventStatus::Saved;
     event.status_note = input["note"].as_str().map(String::from);
     event.received_by = None;
     event.origin_status =
-        (!private && crate::origin::active(&store.home, t)).then(|| "pending".into());
+        (!private && crate::origin::active(&store.home, t)).then_some(OriginStatus::Pending);
     t.implementation["repairNote"] = json!(event.status_note);
     t.implementation["eventId"] = json!(event.id);
-    t.implementation["status"] = json!("queued");
+    t.implementation.set_status(ImplementationStatus::Queued);
     t.events.push(event);
     Ok(())
 }
@@ -671,14 +688,14 @@ pub fn call(
             let _guard = crate::delivery::checkout_lock(store, task)?;
             let updated = store.participant(&task.id, private, input["claimId"].as_str(), |t| {
                 if op == "implementation.cancel"
-                    && t.implementation["status"] == "cancelled"
+                    && t.implementation.status() == Some(ImplementationStatus::Cancelled)
                     && t.implementation["requestId"] == req
                 {
                     return Ok(t.clone());
                 }
                 check(t, req)?;
                 match op {
-                    "implementation.cancel" => retire(t, "cancelled", "Implementation cancelled."),
+                    "implementation.cancel" => retire(t, ImplementationStatus::Cancelled, "Implementation cancelled."),
                     "implementation.review" => {
                         ensure!(
                             !private,
@@ -686,7 +703,7 @@ pub fn call(
                         );
                         let rid = arg(input, "candidateId")?;
                         ensure!(
-                            current(t, rid) && t.revision(rid)?.status == "ready",
+                            current(t, rid) && t.revision(rid)?.status == RevisionStatus::Ready,
                             "Review the current candidate"
                         );
                         let passed = input["passed"].as_bool().context("Set passed explicitly")?;
@@ -700,8 +717,8 @@ pub fn call(
                         });
                         if !passed {
                             block(t, "Resolve the engineering review findings.");
-                        } else if info["status"] == "blocked" && !failed_case(info) {
-                            info["status"] = json!("candidate");
+                        } else if info.status() == Some(ImplementationStatus::Blocked) && !failed_case(info) {
+                            info.set_status(ImplementationStatus::Candidate);
                             info["gaps"] = json!([]);
                         }
                     }
@@ -722,10 +739,9 @@ pub fn call(
         _ => bail!("Implementation editing requires the checkout agent"),
     };
     if !private
-        && updated
-            .events
-            .iter()
-            .any(|e| e.kind == "implement" && e.origin_status.as_deref() == Some("pending"))
+        && updated.events.iter().any(|e| {
+            e.kind == "implement" && e.origin_status.as_ref() == Some(&OriginStatus::Pending)
+        })
     {
         crate::origin::wake(service, &task.id);
     }
@@ -741,7 +757,7 @@ pub fn call(
 pub fn refresh_readiness(store: &Store, task: &Task) -> Result<()> {
     let info = &task.implementation;
     if active(task)
-        && info["status"] != "verifying"
+        && info.status() != Some(ImplementationStatus::Verifying)
         && let Some(id) = info["patchId"].as_str()
     {
         let report = crate::delivery::status(store, task, id)?;
@@ -773,7 +789,7 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
                     info.as_object_mut().unwrap().remove(field);
                 }
                 if !failed_case(info) && info["review"]["passed"] != false {
-                    info["status"] = json!("candidate");
+                    info.set_status(ImplementationStatus::Candidate);
                 }
                 info["planId"] = report["planId"].clone();
                 info["checkIds"] = json!(
@@ -804,25 +820,28 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
             if let Some(request) = report["requestedRunId"].as_str() {
                 info["runs"][request] = json!({"runId":report["runId"],"patchId":report["patchId"],"checkIds":report["requestedChecks"]});
             }
-            info["priorStatus"] = info["status"].clone();
-            info["status"] = json!("verifying");
+            info["priorStatus"] = json!(info.status());
+            info.set_status(ImplementationStatus::Verifying);
             info["runId"] = report["runId"].clone();
         }
         if op == "verification.finished"
-            && (info["runId"] != report["runId"] || info["status"] != "verifying")
+            && (info["runId"] != report["runId"]
+                || info.status() != Some(ImplementationStatus::Verifying))
         {
             return Ok(());
         }
         if op == "review.updated"
-            && (info["status"] == "verifying"
+            && (info.status() == Some(ImplementationStatus::Verifying)
                 || info["review"] != task.implementation["review"]
                 || info["cases"] != task.implementation["cases"])
         {
             return Ok(());
         }
         if report["verificationScope"] == "destination" && op != "verification.started" {
-            if info["status"] == "verifying" {
-                info["status"] = info["priorStatus"].take();
+            if info.status() == Some(ImplementationStatus::Verifying) {
+                let prior: Option<ImplementationStatus> =
+                    serde_json::from_value(info["priorStatus"].take())?;
+                info.set_status(prior);
             }
             return Ok(());
         }
@@ -839,10 +858,10 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
         if matches!(op, "patch.prepare" | "verification.started") {
             return Ok(());
         }
-        if report["status"] == "failed" || report["status"] == "interrupted" {
+        if report["status"] == PatchStatus::Failed || report["status"] == PatchStatus::Interrupted {
             finish(
                 t,
-                "blocked",
+                ImplementationStatus::Blocked,
                 "Verification failed or was interrupted. Inspect the checks.",
             );
         } else if t.implementation["review"]["passed"] == false {
@@ -850,10 +869,10 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
         } else if failed_case(&t.implementation) {
             finish(
                 t,
-                "blocked",
+                ImplementationStatus::Blocked,
                 "Candidate case failed. Inspect the evidence and repair the candidate.",
             );
-        } else if report["status"] == "verified"
+        } else if report["status"] == PatchStatus::Verified
             && gaps(t).is_empty()
             && target(store, t, Some(rid))?.gaps().is_empty()
         {
@@ -863,14 +882,14 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
             {
                 t.implementation["spentCents"] = json!(spent.checked_sub(initial));
             }
-            finish(t, "verified", "Implementation verified");
+            finish(t, ImplementationStatus::Verified, "Implementation verified");
         } else {
-            t.implementation["status"] = json!("candidate");
+            t.implementation.set_status(ImplementationStatus::Candidate);
         }
         Ok(())
     };
     if op == "patch.prepare"
-        && task.reconciliation["status"] == "accepted"
+        && task.reconciliation.status() == Some(ReconciliationStatus::Accepted)
         && report["planId"].is_string()
     {
         let other = arg(&task.reconciliation, "contributorId")?;
@@ -902,8 +921,11 @@ pub fn record(store: &Store, task: &Task, op: &str, report: &Value) -> Result<()
 #[cfg(test)]
 pub fn test_adopt(t: &mut Task, rid: &str) {
     t.edit(rid).unwrap().role = "implementation".into();
-    t.implementation = json!({"requestId":id(),"revisionId":t.locked_id,"designDigest":design(t).unwrap(),
-        "baselineId":t.revisions[0].id,"status":"candidate","candidateId":rid,
+    t.implementation = Flow::start(
+        ImplementationStatus::Candidate,
+        json!({"requestId":id(),"revisionId":t.locked_id,"designDigest":design(t).unwrap(),
+        "baselineId":t.revisions[0].id,"candidateId":rid,
         "attempt":t.revision(rid).unwrap().attempt,"requirements":[],"cases":t.cases,
-        "scope":{"kind":"feature","paths":["picker.js","picker.test.js","retired.md"]},"rationale":"Implement the reviewed picker layout"});
+        "scope":{"kind":"feature","paths":["picker.js","picker.test.js","retired.md"]},"rationale":"Implement the reviewed picker layout"}),
+    );
 }

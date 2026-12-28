@@ -1,5 +1,6 @@
 //! Project commands belong to the local, trusted verification plan. Browser
 //! requests select registered checks by ID and never supply a command line.
+use crate::status::CheckStatus;
 use crate::{
     model::{Task, id},
     policy,
@@ -345,7 +346,7 @@ impl Registry {
     }
 }
 
-pub fn check(name: &str, status: &str, detail: &str) -> Value {
+pub fn check(name: &str, status: CheckStatus, detail: &str) -> Value {
     json!({"name":name,"status":status,"detail":detail})
 }
 
@@ -366,14 +367,18 @@ impl Receipt {
         };
         self.replay = Some(check(
             name,
-            "interrupted",
+            CheckStatus::Interrupted,
             "Rerun verification to complete this check.",
         ));
         self.diagnostics.clear();
         for c in selected {
             self.results.insert(
                 c.id.clone(),
-                check(&c.purpose, "interrupted", "Rerun this project check."),
+                check(
+                    &c.purpose,
+                    CheckStatus::Interrupted,
+                    "Rerun this project check.",
+                ),
             );
         }
     }
@@ -383,7 +388,11 @@ impl Receipt {
         if let Some(plan) = registry {
             for c in &plan.checks {
                 let mut row = self.results.get(&c.id).cloned().unwrap_or_else(|| {
-                    check(&c.purpose, "missing", "Run this registered project check.")
+                    check(
+                        &c.purpose,
+                        CheckStatus::Missing,
+                        "Run this registered project check.",
+                    )
                 });
                 row["id"] = json!(c.id);
                 rows.push(row);
@@ -391,7 +400,7 @@ impl Receipt {
         } else {
             rows.push(check(
                 "Project commands",
-                "missing",
+                CheckStatus::Missing,
                 "Register named checks with verification.plan on the checkout machine.",
             ));
         }
@@ -400,8 +409,8 @@ impl Receipt {
         // the worker cannot leave a permanent pending status after restart.
         if active {
             for row in &mut rows {
-                if row["status"] == "interrupted" {
-                    row["status"] = json!("pending");
+                if row["status"] == CheckStatus::Interrupted {
+                    row["status"] = json!(CheckStatus::Pending);
                     row["detail"] = json!("Verification in progress.");
                 }
             }
@@ -412,15 +421,18 @@ impl Receipt {
     pub fn passed(&self, registry: Option<&Registry>) -> bool {
         self.replay
             .as_ref()
-            .is_some_and(|v| v["status"] == "passed")
+            .is_some_and(|v| v["status"] == CheckStatus::Passed)
             && registry.is_some_and(|p| {
                 !p.checks.is_empty()
                     && p.checks.iter().all(|c| {
                         self.results
                             .get(&c.id)
-                            .is_some_and(|row| row["status"] == "passed")
+                            .is_some_and(|row| row["status"] == CheckStatus::Passed)
                     })
             })
-            && self.diagnostics.iter().all(|v| v["status"] == "passed")
+            && self
+                .diagnostics
+                .iter()
+                .all(|v| v["status"] == CheckStatus::Passed)
     }
 }

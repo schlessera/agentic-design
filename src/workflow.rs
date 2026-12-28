@@ -1,6 +1,7 @@
 //! Task-scoped lineage, decisions and verification. Every mutation here runs
 //! inside the same transaction as the event or review which caused it.
 use crate::model::{Case, Event, Task, arg, id};
+use crate::status::{CaseStatus, EventStatus, ReconciliationStatus, RefreshStatus, RevisionStatus};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
@@ -159,7 +160,7 @@ impl Task {
         for key in ids {
             let old = self.edit(&key)?;
             old.superseded = true;
-            old.status = "superseded".into();
+            old.status = RevisionStatus::Superseded;
             let mut r = crate::model::Revision::draft(old.label.clone(), old.parent.clone());
             r.previous_id = Some(key);
             r.references = event.references.clone();
@@ -180,20 +181,20 @@ impl Task {
             }
             if e.kind == "verify" {
                 if complete || e.revision_id != self.locked_id {
-                    e.status = "acted".into();
+                    e.status = EventStatus::Acted;
                 }
             } else if e.kind == "recheck" {
                 if self.pending_lock["revisionId"] != e.revision_id.as_deref().unwrap_or("") {
-                    e.status = "acted".into();
+                    e.status = EventStatus::Acted;
                 }
             } else if e.result_id.is_some()
                 && e.slots().iter().all(|rid| {
-                    self.revisions
-                        .iter()
-                        .any(|r| r.id == *rid && (r.status == "ready" || r.superseded))
+                    self.revisions.iter().any(|r| {
+                        r.id == *rid && (r.status == RevisionStatus::Ready || r.superseded)
+                    })
                 })
             {
-                e.status = "acted".into();
+                e.status = EventStatus::Acted;
             }
         }
     }
@@ -203,8 +204,8 @@ impl Task {
         if self.reconciliation["supersededBy"].is_string() {
             gaps.push("Another task owns the combined patch".to_string());
         }
-        if self.reconciliation["status"] == "proposed"
-            || self.reconciliation["status"] == "conflict"
+        if self.reconciliation.status() == Some(ReconciliationStatus::Proposed)
+            || self.reconciliation.status() == Some(ReconciliationStatus::Conflict)
         {
             gaps.push("Resolve the competing directions before delivery".into());
         }
@@ -216,7 +217,7 @@ impl Task {
             return gaps;
         };
         if let Ok(r) = self.revision(key) {
-            if r.status != "ready" || r.review.is_none() || r.superseded {
+            if r.status != RevisionStatus::Ready || r.review.is_none() || r.superseded {
                 gaps.push("Review the current component".into());
             }
             if r.screen_review.is_none() {
@@ -226,7 +227,8 @@ impl Task {
             gaps.push("The locked revision is missing".into());
         }
         for c in &self.cases {
-            if c.required && (c.revision_id.as_ref() != Some(key) || c.status != "ready") {
+            if c.required && (c.revision_id.as_ref() != Some(key) || c.status != CaseStatus::Ready)
+            {
                 gaps.push(format!("Check {}", c.title));
             }
         }
@@ -399,9 +401,9 @@ impl Task {
             }
             // A pixel comparison may point back to a passing inspection,
             // but it never carries the verdict to a new revision.
-            if c.status == "ready" {
+            if c.status == CaseStatus::Ready {
                 c.previous_observation_id = c.observation_id.clone();
-            } else if c.status == "failed" {
+            } else if c.status == CaseStatus::Failed {
                 c.previous_observation_id = None;
             }
             c.note = None;
@@ -412,7 +414,11 @@ impl Task {
                     c.story.as_deref().filter(|s| *s != self.story),
                 )
                 .is_some();
-            c.status = if available { "pending" } else { "missing" }.into();
+            c.status = if available {
+                CaseStatus::Pending
+            } else {
+                CaseStatus::Missing
+            };
             c.error = (!available).then(|| "No matching preview in this revision".into());
         }
         Ok(())
@@ -439,7 +445,7 @@ impl Task {
             validate_display(row)?;
             c.revision_id = None;
             c.history.clear();
-            c.status.clear();
+            c.status = CaseStatus::default();
             c.note = None;
             c.error = None;
             c.observation_id = None;
@@ -480,13 +486,13 @@ impl Task {
             "Choose a current, reviewed alternative"
         );
         ensure!(
-            self.refresh["status"] != "building"
+            self.refresh.status() != Some(RefreshStatus::Building)
                 && r.base_id
                     .as_ref()
                     .is_none_or(|id| id == &self.revisions[0].id),
             "The source changed. Review the refreshed alternative"
         );
-        if r.status != "ready" {
+        if r.status != RevisionStatus::Ready {
             self.pending_lock =
                 json!({"revisionId":key,"region":input["region"],"reviewer":reviewer});
             return self.queue_check(
@@ -528,18 +534,18 @@ impl Task {
     }
 
     fn queue_check(&mut self, key: &str, kind: &str, text: &str) -> Result<()> {
-        if !self
-            .events
-            .iter()
-            .any(|e| e.kind == kind && e.revision_id.as_deref() == Some(key) && e.status != "acted")
-        {
+        if !self.events.iter().any(|e| {
+            e.kind == kind
+                && e.revision_id.as_deref() == Some(key)
+                && e.status != EventStatus::Acted
+        }) {
             self.events.push(Event {
                 id: id(),
                 request_id: id(),
                 text: text.into(),
                 kind: kind.into(),
                 revision_id: Some(key.into()),
-                status: "saved".into(),
+                status: EventStatus::Saved,
                 ..Default::default()
             });
         }
@@ -557,7 +563,7 @@ impl Task {
         let current_lock = self.locked_id.clone();
         let r = self.edit(key)?;
         ensure!(
-            !r.superseded && matches!(r.status.as_str(), "pending" | "ready"),
+            !r.superseded && matches!(r.status, RevisionStatus::Pending | RevisionStatus::Ready),
             "No completed build waiting for review"
         );
         let image = |id: &str, screen: bool| -> Result<_> {
@@ -595,10 +601,10 @@ impl Task {
         }
         if !passed || input["screenPassed"] == false {
             ensure!(
-                r.status == "pending" && !r.refreshed && r.label != "Current",
+                r.status == RevisionStatus::Pending && !r.refreshed && r.label != "Current",
                 "Only an unrevealed alternative may be corrected in place"
             );
-            r.status = "failed".into();
+            r.status = RevisionStatus::Failed;
             r.error = Some(
                 if input["screenPassed"] == false {
                     input["screenNote"].as_str().unwrap_or(note)
@@ -607,7 +613,7 @@ impl Task {
                 }
                 .into(),
             );
-            return Ok(json!({"status":"failed","nextAction":"round.reserve"}));
+            return Ok(json!({"status":RevisionStatus::Failed,"nextAction":"round.reserve"}));
         }
         if !screen_only {
             ensure!(
@@ -631,7 +637,7 @@ impl Task {
         if r.review.is_none() || r.views.iter().any(|v| v == "screen") && r.screen_review.is_none()
         {
             return Ok(
-                json!({"status":"pending","nextAction":"review.record","view":if r.review.is_none(){"component"}else{"screen"}}),
+                json!({"status":RevisionStatus::Pending,"nextAction":"review.record","view":if r.review.is_none(){"component"}else{"screen"}}),
             );
         }
         let refine = r.case_id.clone();
@@ -641,7 +647,7 @@ impl Task {
                 "The direction changed. Reapply the refinement to its current revision"
             );
         }
-        r.status = "ready".into();
+        r.status = RevisionStatus::Ready;
         let replaced_lock = refine.is_some() && current_lock.as_deref() != Some(key);
         if replaced_lock {
             if let Some(id) = current_lock {
@@ -662,16 +668,16 @@ impl Task {
         if replaced_lock {
             self.queue_verification(key)?;
         }
-        Ok(json!({"status":"ready"}))
+        Ok(json!({"status":RevisionStatus::Ready}))
     }
 
     pub fn review_cases(&mut self, rid: &str, entries: &[Value]) -> Result<Value> {
         let mut results = Vec::new();
         for entry in entries {
             let status = if entry["passed"] == true {
-                "ready"
+                CaseStatus::Ready
             } else {
-                "failed"
+                CaseStatus::Failed
             };
             let key = arg(entry, "caseId")?;
             if let Some(case) = self.cases.iter().find(|c| c.id == key)
@@ -717,7 +723,7 @@ impl Task {
             .find(|c| c.id == case_id)
             .context("Unknown case")?;
         ensure!(
-            c.status != "missing" && c.revision_id.as_deref() == Some(key),
+            c.status != CaseStatus::Missing && c.revision_id.as_deref() == Some(key),
             "No matching preview"
         );
         ensure!(
@@ -747,11 +753,10 @@ impl Task {
             ensure!(matches, "Case {field} changed. Capture again");
         }
         c.status = if input["passed"] == false {
-            "failed"
+            CaseStatus::Failed
         } else {
-            "ready"
-        }
-        .into();
+            CaseStatus::Ready
+        };
         c.note = Some(arg(input, "note")?.into());
         c.observation_id = Some(oid.into());
         self.complete_events();
@@ -760,7 +765,7 @@ impl Task {
     pub fn workflow(&mut self, op: &str, input: &Value, reviewer: bool) -> Result<()> {
         if op.starts_with("direction.") {
             ensure!(
-                self.reconciliation["status"] != "proposed",
+                self.reconciliation.status() != Some(ReconciliationStatus::Proposed),
                 "Resolve the proposed combination before changing either lock"
             );
         }
@@ -920,7 +925,7 @@ mod tests {
         };
         for label in ["1b", "1d"] {
             let mut r = Revision::draft(label.into(), None);
-            r.status = "ready".into();
+            r.status = RevisionStatus::Ready;
             r.attempt = Some(id());
             task.revisions.push(r);
         }

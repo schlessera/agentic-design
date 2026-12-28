@@ -1,5 +1,6 @@
 //! Task-local activation, exploration usage and model cost reservations.
 //! Design delegation and checkout permissions are independent of these settings.
+use crate::status::{EventStatus, RevisionStatus, SpendStatus};
 use crate::{
     model::{Task, arg},
     source,
@@ -396,8 +397,7 @@ fn reserve_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<
         max <= remaining,
         "Only {remaining} cents remain within the ceiling"
     );
-    let mut receipt =
-        json!({"requestId":key,"provider":spend["provider"],"maxCents":max,"status":"reserved"});
+    let mut receipt = json!({"requestId":key,"provider":spend["provider"],"maxCents":max,"status":SpendStatus::Reserved});
     spend["inFlightCents"] = json!(amount(&spend["inFlightCents"], "inFlightCents")? + max);
     spend["reservations"][key] = receipt.clone();
     route(policy, personal)?;
@@ -413,7 +413,7 @@ fn settle_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<V
     let max = record["maxCents"]
         .as_u64()
         .context("No such spend reservation")?;
-    if record["status"] == "settled" {
+    if record["status"] == SpendStatus::Settled {
         ensure!(record["actualCents"] == actual, "Conflicting settlement");
         return Ok(record.clone());
     }
@@ -426,7 +426,7 @@ fn settle_spend(policy: &mut Value, personal: &Value, input: &Value) -> Result<V
     spend["inFlightCents"] = json!(pending - max);
     spend["spentCents"] = json!(paid + actual);
     spend["reservations"][key]["actualCents"] = json!(actual);
-    spend["reservations"][key]["status"] = json!("settled");
+    spend["reservations"][key]["status"] = json!(SpendStatus::Settled);
     // A provider that failed to honor its cap has invalidated the guarantee.
     // Keep the actual charge and fail closed even if the total still fits.
     if actual > max {
@@ -479,7 +479,7 @@ fn evidence(
 ) -> Result<()> {
     let r = task.revision(revision_id)?;
     ensure!(
-        r.status == "ready" && !r.superseded && task.refresh["blocked"] != true,
+        r.status == RevisionStatus::Ready && !r.superseded && task.refresh["blocked"] != true,
         "Inspect a current, ready build"
     );
     let obs = r
@@ -604,7 +604,7 @@ fn inspect(
         // Retrying a completed request resolves to Current instead of
         // allocating an alternative or charging another round.
         event.result_id = Some(rid.to_owned());
-        event.status = "acted".into();
+        event.status = EventStatus::Acted;
         event.status_note = Some("Inspected Current without new alternatives".into());
     }
     task.automation = p;

@@ -1,3 +1,4 @@
+use crate::status::{EventStatus, RefreshStatus, RevisionStatus};
 use crate::{
     model::{Observation, Revision, Task, WorkingCopy, arg, id},
     source,
@@ -57,8 +58,8 @@ impl Link {
             return false;
         };
         task.events.iter().any(|e| {
-            (e.status == "received" && e.received_by.as_ref() == Some(&claim))
-                || (e.status != "acted"
+            (e.status == EventStatus::Received && e.received_by.as_ref() == Some(&claim))
+                || (e.status != EventStatus::Acted
                     && self
                         .dispatched
                         .as_ref()
@@ -205,8 +206,8 @@ impl Store {
                 crate::hosts::recover(t);
                 crate::implementation::recover(t);
                 for r in &mut t.revisions {
-                    if r.status == "building" {
-                        r.status = "interrupted".into();
+                    if r.status == RevisionStatus::Building {
+                        r.status = RevisionStatus::Interrupted;
                         r.error = Some(
                             "The service stopped during this preview. Retry the build.".into(),
                         );
@@ -392,7 +393,7 @@ impl Store {
                     ensure!(
                         (!r.editable()
                             || r.working_copy.as_ref().and_then(|d| d.owner.as_deref()) == claim)
-                            && (r.refreshed && r.status == "pending"
+                            && (r.refreshed && r.status == RevisionStatus::Pending
                                 || t.events.iter().any(|e| (e.owns(rid)
                                     || ((r.refreshed || e.kind == "verify")
                                         && e.revision_id.as_deref() == Some(rid)))
@@ -407,7 +408,10 @@ impl Store {
             // not heartbeat. Give recent reservations a bounded grace period.
             if t.host == "cli" {
                 let mut cli = self.cli_work.lock().unwrap();
-                if t.events.iter().any(|event| event.status == "received") {
+                if t.events
+                    .iter()
+                    .any(|event| event.status == EventStatus::Received)
+                {
                     cli.insert(t.id.clone(), Instant::now());
                 } else {
                     cli.remove(&t.id);
@@ -562,7 +566,7 @@ impl Store {
     fn reservation(&self, t: &Task, r: &Revision) -> Result<Value> {
         let mut reply = json!({"id":r.id,"label":r.label,"status":r.status});
         r.describe_review(&mut reply);
-        if r.status == "pending" {
+        if r.status == RevisionStatus::Pending {
             let obs = r
                 .observations
                 .iter()
@@ -606,7 +610,7 @@ impl Store {
     /// The source for a new working copy, if this one cannot be continued.
     fn replacement(&self, task: &Task, r: &Revision, claim: Option<&str>) -> Option<PathBuf> {
         let owner = r.working_copy.as_ref().and_then(|d| d.owner.as_deref());
-        if r.status == "pending" {
+        if r.status == RevisionStatus::Pending {
             // A lost review image cannot authorize a reveal. Rebuild the
             // sealed input, even if an old editor has since changed the draft.
             self.reservation(task, r)
@@ -651,7 +655,7 @@ impl Store {
             .as_str()
             .filter(|rid| failed && !crate::implementation::current(task, rid))
             .and_then(|rid| task.revision(rid).ok())
-            .filter(|r| r.status == "pending" && !r.refreshed && r.label != "Current")
+            .filter(|r| r.status == RevisionStatus::Pending && !r.refreshed && r.label != "Current")
             // The transaction explains why a review is not possible.
             .and_then(|r| {
                 self.copy_editor(task, r, claim, self.snapshot(task, r))
@@ -670,12 +674,12 @@ impl Store {
     ) -> Result<Value> {
         let rid = arg(input, "revisionId")?;
         let mut reply = task.review(input)?;
-        if reply["status"] == "failed" {
+        if reply["status"] == RevisionStatus::Failed {
             if crate::implementation::current(task, rid) {
                 // A failed visual review still refers to a sealed candidate.
                 // Preserve it as the parent of an explicit, budgeted repair.
                 let revision = task.edit(rid)?;
-                revision.status = "rejected".into();
+                revision.status = RevisionStatus::Rejected;
                 let finding = revision.error.clone().context("Missing review finding")?;
                 task.implementation["attempt"] = json!(revision.attempt);
                 crate::implementation::block(task, &finding);
@@ -739,8 +743,8 @@ impl Store {
         };
         editor.taken = true;
         let r = task.edit(rid)?;
-        if r.status == "pending" {
-            r.status = "interrupted".into();
+        if r.status == RevisionStatus::Pending {
+            r.status = RevisionStatus::Interrupted;
             r.error = Some("Review image unavailable. Rebuild this revision.".into());
         }
         // Even a partially reviewed attempt needs both views inspected
@@ -826,7 +830,7 @@ impl Store {
                         .unwrap_or(&t.revisions[0])
                 };
                 ensure!(
-                    usable(base) && t.refresh["status"] != "building",
+                    usable(base) && t.refresh.status() != Some(RefreshStatus::Building),
                     "The source or direction changed. Choose the refreshed revision as baseId before reserving a round."
                 );
                 let (parent, prior_label) = (base.id.clone(), base.label.clone());
@@ -878,7 +882,7 @@ impl Store {
             for key in &ids {
                 let r = t.revision(key)?;
                 if r.working_copy.is_none()
-                    && r.status == "draft"
+                    && r.status == RevisionStatus::Draft
                     && !self.root_for(task).join(key).join("source").exists()
                 {
                     let scope = t.input_scope.clone();
@@ -908,7 +912,7 @@ impl Store {
     pub(crate) fn materialize(&self, snapshot: &Task, ids: &[String]) -> Result<()> {
         for key in ids {
             let r = snapshot.revision(key)?;
-            if r.status != "draft" {
+            if r.status != RevisionStatus::Draft {
                 continue;
             }
             let dest = self.working_copy(snapshot, r);
@@ -1160,7 +1164,10 @@ impl Store {
             v["framework"] = json!(r.framework);
             v["explorer"] = json!(r.explorer);
             v["simulated"] = json!(r.simulated);
-            if t.locked_id.as_ref() == Some(&r.id) && !r.superseded && r.status == "ready" {
+            if t.locked_id.as_ref() == Some(&r.id)
+                && !r.superseded
+                && r.status == RevisionStatus::Ready
+            {
                 v["coverage"] = t.coverage(r);
             }
         }
@@ -1359,8 +1366,9 @@ impl Store {
                 let next = std::iter::once(&t).chain(&routed).find_map(|work| {
                     let claim = link.claim_for(work)?;
                     let event = work.events.iter().find(|e| {
-                        e.status == "saved"
-                            || (e.status == "received" && e.received_by.as_ref() != Some(&claim))
+                        e.status == EventStatus::Saved
+                            || (e.status == EventStatus::Received
+                                && e.received_by.as_ref() != Some(&claim))
                     })?;
                     Some((work, event, claim))
                 });
@@ -1452,7 +1460,7 @@ impl Store {
         value["pendingReviews"] = json!(
             t.revisions
                 .iter()
-                .filter(|r| r.refreshed && !r.superseded && r.status == "pending")
+                .filter(|r| r.refreshed && !r.superseded && r.status == RevisionStatus::Pending)
                 .map(|r| &r.id)
                 .collect::<Vec<_>>()
         );
@@ -1682,7 +1690,7 @@ mod tests {
             let mut first = Revision::draft("1a".into(), Some(task.revisions[0].id.clone()));
             first.base_id = Some(task.revisions[0].id.clone());
             first.id = "first".into();
-            first.status = "ready".into();
+            first.status = RevisionStatus::Ready;
             first.attempt = Some(id());
             let snapshot = store.snapshot(&task, &first);
             fs::create_dir_all(&snapshot)?;

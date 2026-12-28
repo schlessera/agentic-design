@@ -1,5 +1,6 @@
 //! Opt-in routing for Studio feedback on CLI tasks created inside T3. The
 //! receipt is the outbox. Only a new reviewer submission enters this path.
+use crate::status::{EventStatus, OriginStatus};
 use crate::{
     model::{Event, Task},
     server::Service,
@@ -129,9 +130,9 @@ pub fn wake(service: &Arc<Service>, task_id: &str) {
                         .events
                         .iter()
                         .find(|e| {
-                            e.status == "saved"
+                            e.status == EventStatus::Saved
                                 && e.origin_status.is_some()
-                                && e.origin_status.as_deref() != Some("disconnected")
+                                && e.origin_status != Some(OriginStatus::Disconnected)
                         })?
                         .clone();
                     Some((task, event))
@@ -149,18 +150,18 @@ pub fn wake(service: &Arc<Service>, task_id: &str) {
                 return;
             };
             let result = if !permitted(&task, &event) {
-                "paused"
+                OriginStatus::Paused
             } else if let Some(_guard) = service.delivery_slot() {
                 tokio::select! {
                     _=stop.changed()=>return,
                     result=timeout(Duration::from_secs(40), deliver(&service.store,&task,&event)) =>
-                        result.ok().and_then(Result::ok).unwrap_or("retrying"),
+                        result.ok().and_then(Result::ok).unwrap_or(OriginStatus::Retrying),
                 }
             } else {
-                "retrying"
+                OriginStatus::Retrying
             };
             drop(permit);
-            if event.origin_status.as_deref() != Some(result)
+            if event.origin_status.as_ref() != Some(&result)
                 && let Ok(true) = record(&service.store, &task, &event, result)
             {
                 seconds = 2;
@@ -174,7 +175,7 @@ pub fn wake(service: &Arc<Service>, task_id: &str) {
     });
 }
 
-fn record(store: &Store, task: &Task, event: &Event, status: &str) -> Result<bool> {
+fn record(store: &Store, task: &Task, event: &Event, status: OriginStatus) -> Result<bool> {
     store.update(&task.id, |t| {
         if t.marker != task.marker || !active(&store.home, t) {
             return Ok(true);
@@ -182,22 +183,22 @@ fn record(store: &Store, task: &Task, event: &Event, status: &str) -> Result<boo
         let Some(e) = t
             .events
             .iter_mut()
-            .find(|e| e.id == event.id && e.status == "saved")
+            .find(|e| e.id == event.id && e.status == EventStatus::Saved)
         else {
             return Ok(true);
         };
-        if status == "received" {
+        if status == OriginStatus::Received {
             t.received(&event.id, None)?;
             return Ok(true);
         }
-        if status == "disconnected" {
+        if status == OriginStatus::Disconnected {
             t.auto_origin = None;
         }
         // Never re-send an acknowledged queue entry, even after restart.
-        if e.origin_status.as_deref() != Some("queued") || status == "disconnected" {
-            e.origin_status = Some(status.into());
+        if e.origin_status != Some(OriginStatus::Queued) || status == OriginStatus::Disconnected {
+            e.origin_status = Some(status.clone());
         }
-        Ok(status == "disconnected")
+        Ok(status == OriginStatus::Disconnected)
     })
 }
 
@@ -213,7 +214,7 @@ impl Drop for Process {
     }
 }
 
-async fn deliver(store: &Store, task: &Task, event: &Event) -> Result<&'static str> {
+async fn deliver(store: &Store, task: &Task, event: &Event) -> Result<OriginStatus> {
     let profile = profile(&store.home, task).context("Delivery approval revoked")?;
     let binding = task.auto_origin.as_ref().context("No original T3 thread")?;
     let checkout = task.origin_checkout.as_ref().unwrap_or(&task.checkout);
@@ -227,7 +228,7 @@ async fn deliver(store: &Store, task: &Task, event: &Event) -> Result<&'static s
         "task":{"id":task.id,"marker":task.marker,"sessionId":binding.thread,"host":"t3","checkout":checkout},
         "event":{"id":event.id,"kind":event.kind},
         "cursor":cursor,
-        "queued":event.origin_status.as_deref()==Some("queued")
+        "queued":event.origin_status==Some(OriginStatus::Queued)
     });
     let mut child = Process(
         Command::new("node")
@@ -245,7 +246,7 @@ async fn deliver(store: &Store, task: &Task, event: &Event) -> Result<&'static s
     let mut input = child.0.stdin.take().unwrap();
     input.write_all(format!("{request}\n").as_bytes()).await?;
     let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
-    let mut result = "retrying";
+    let mut result = OriginStatus::Retrying;
     while let Some(line) = lines.next_line().await? {
         match line.as_str() {
             line if line.starts_with("ready ") => {
@@ -254,10 +255,9 @@ async fn deliver(store: &Store, task: &Task, event: &Event) -> Result<&'static s
                 let allowed = store.update(&task.id, |t| {
                     if t.marker != task.marker
                         || !active(&store.home, t)
-                        || !t
-                            .events
-                            .iter()
-                            .any(|e| e.id == event.id && e.status == "saved" && permitted(t, e))
+                        || !t.events.iter().any(|e| {
+                            e.id == event.id && e.status == EventStatus::Saved && permitted(t, e)
+                        })
                     {
                         return Ok(false);
                     }
@@ -265,19 +265,21 @@ async fn deliver(store: &Store, task: &Task, event: &Event) -> Result<&'static s
                     Ok(true)
                 })?;
                 if !allowed {
-                    return Ok("paused");
+                    return Ok(OriginStatus::Paused);
                 }
                 input.write_all(b"send\n").await?;
             }
             "queued" => {
-                if result != "queued" && event.origin_status.as_deref() != Some("queued") {
-                    record(store, task, event, "queued")?;
+                if result != OriginStatus::Queued
+                    && event.origin_status != Some(OriginStatus::Queued)
+                {
+                    record(store, task, event, OriginStatus::Queued)?;
                 }
-                result = "queued";
+                result = OriginStatus::Queued;
             }
-            "received" => result = "received",
-            "waiting" => result = "waiting",
-            "disconnected" => result = "disconnected",
+            "received" => result = OriginStatus::Received,
+            "waiting" => result = OriginStatus::Waiting,
+            "disconnected" => result = OriginStatus::Disconnected,
             _ => {}
         }
     }
