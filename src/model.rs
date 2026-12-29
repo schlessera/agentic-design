@@ -745,7 +745,11 @@ impl Task {
                 host: self.host.clone(),
                 text: text.into(),
             });
-            return Ok(event.receipt());
+            let receipt = event.receipt();
+            if receipt["kind"] == "implement" {
+                candidate::pause(self);
+            }
+            return Ok(receipt);
         }
         if let Some(reply) = &event.reply {
             ensure!(

@@ -51,7 +51,7 @@ Review `designDiff` against the requested change and `featureDiff` against the c
 
 ## Repair or stop
 
-If you have a question or stop before the patch is verified, use `feedback.reply` with `taskId`, the request's current `eventId` from `implementation.inspect`, `text` and the active `claimId` if bound. Name the smallest change or decision that you need. Studio shows the report, and the request stays open. A later report replaces it. The reviewer's answer arrives as a new event of the same request, with `repairNote`.
+If you have a question or stop before the patch is verified, use `feedback.reply` with `taskId`, the request's current `eventId` from `implementation.inspect`, `text` and the active `claimId` if bound. Name the smallest change or decision that you need. Studio shows the report, the request stays open and its time limit stops until you continue. A later report replaces it. The reviewer's answer arrives as a new event of the same request, with `repairNote`.
 
 For a failed sealed candidate, inspect the findings, any `repairNote` and remaining attempts. Within the approved budget, use one retry ID per repair. Reuse that ID on retry. Work in the returned editor, repeat the reviews and register a fresh plan for the new candidate. A wider scope needs an approved replacement request with `scopeReason`. Only cancel on request. Cancellation cannot stop a turn outside the service.
 

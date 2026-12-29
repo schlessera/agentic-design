@@ -168,6 +168,8 @@ export interface Implementation extends ImplementationRequest {
   checkIds?: string[]
   checks?: {id: string | null; status: string}[]
   deadlineMs?: number
+  /** Set while an agent's question is open. The time limit does not run. */
+  pausedAtMs?: number
   spentCents?: number
   repairNote?: string
   attempts: number

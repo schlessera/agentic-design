@@ -78,7 +78,7 @@ function summary(operation:string, result:any, input:Record<string,unknown>) {
   if (operation === 'task.get') {
     const task = select(result, 'id name feature checkout worker host mode connected autoDelivery nextAction offerCount transferred policy delegation decision reserved permissions standalone story view viewSettings simulated explorer framework lockedId pendingLock partLocks gaps coverage refresh previewBuild previewBuildError implementationVersion preparedPatch')
     if (result.implementation) task.implementation = select(result.implementation,
-      'requestId revisionId candidateId status scope scopeReason repairNote attempts maxAttempts deadlineMs spentCents patchId planId runId checkIds checks review gaps')
+      'requestId revisionId candidateId status scope scopeReason repairNote attempts maxAttempts deadlineMs pausedAtMs spentCents patchId planId runId checkIds checks review gaps')
     if (result.inputScope) task.inputScope = select(result.inputScope,'kind filters')
     const events = result.events
     const last = events.findLast((event:any) => event.status === 'acted')
