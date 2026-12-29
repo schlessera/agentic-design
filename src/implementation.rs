@@ -405,22 +405,36 @@ pub fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Resul
 }
 
 fn requeue(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<()> {
-    let info = &t.implementation;
-    if info.status() == Some(ImplementationStatus::Queued) {
+    let status = t.implementation.status();
+    // The agent can stop with a question before anything fails. The reviewer
+    // answers it the same way as a failure.
+    let reported = event_mut(t).is_some_and(|e| e.reply.is_some());
+    if status == Some(ImplementationStatus::Queued) && !reported {
         return Ok(());
     }
     ensure!(
-        info.status() == Some(ImplementationStatus::Blocked),
-        "Only blocked or queued implementation work can resume"
+        status == Some(ImplementationStatus::Blocked)
+            || reported
+                && matches!(
+                    status,
+                    Some(
+                        ImplementationStatus::Queued
+                            | ImplementationStatus::Implementing
+                            | ImplementationStatus::Candidate
+                    )
+                ),
+        "Only queued, blocked or reported implementation work can resume"
     );
     check_deadline(t)?;
     check_repair_budget(t)?;
     // Inboxes deduplicate by event ID. A repair is a new dispatch for
     // the same request, independent of the original event's receipt.
-    let mut event = event_mut(t)
-        .context("Missing implementation event")?
-        .clone();
+    let previous = event_mut(t).context("Missing implementation event")?;
+    let mut event = previous.clone();
+    previous.status = EventStatus::Acted;
+    previous.origin_status = None;
     event.id = id();
+    event.reply = None;
     event.status = EventStatus::Saved;
     event.status_note = input["note"].as_str().map(String::from);
     event.received_by = None;

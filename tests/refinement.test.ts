@@ -55,7 +55,14 @@ test('A state refinement sends one verification request for the new lock, includ
   const initial = await next()
   assert.equal(initial.kind, 'verify')
   await receive(initial.id)
+  const report = { taskId, claimId: session.claimId, eventId: initial.id, text: 'Which width should the compact case use?' }
+  const stopped = await call('feedback.reply', report)
+  assert.equal(stopped.status, 'received')
+  assert.equal(stopped.reply.text, report.text)
   await verify(first.revisionId)
+  const summary = await call('feedback.reply', { ...report, text: 'Both labels fit.' })
+  assert.equal(summary.status, 'acted')
+  assert.equal(summary.reply.text, 'Both labels fit.')
 
   await call('feedback.submit', { taskId, caseId: 'compact', text: 'Shorten the label', requestId: 'shorten' })
   const updated = await build('refine', 'Choose')
@@ -64,6 +71,7 @@ test('A state refinement sends one verification request for the new lock, includ
   assert.equal(event?.kind, 'verify')
   assert.equal(event.revisionId, updated.revisionId)
   assert.notEqual(event.id, initial.id)
+  await assert.rejects(call('feedback.reply', report), /replaced/)
   await receive(event.id)
   assert.equal(await next(), null)
 

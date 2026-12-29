@@ -139,6 +139,7 @@ test('A saved implementation reaches the original CLI thread once with the appro
   const messages = p.messages()
   assert.equal(messages.length,1)
   assert.match(messages[0].message,/implementation\.inspect/)
+  assert.match(messages[0].message,/feedback\.reply\. The request stays open/)
   assert.match(messages[0].message,new RegExp(events[0].id))
   assert.doesNotMatch(messages[0].message,/round\.reserve|Tighten the label|index\.html/)
   assert.equal((await reviewer.get(taskId)).lockedId,design.revisionId)

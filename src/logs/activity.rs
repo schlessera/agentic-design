@@ -395,7 +395,7 @@ pub fn api(op: &str, input: &Value, reply: &Result<Value>, mut fields: Value, st
         }
         if let Some(
             kind @ ("brief" | "feedback" | "question" | "verify" | "refine" | "redirect"
-            | "recheck" | "reconcile"),
+            | "recheck" | "reconcile" | "implement"),
         ) = receipt["kind"].as_str()
         {
             fields["kind"] = json!(kind);

@@ -724,11 +724,29 @@ impl Task {
         let event_id = arg(input, "eventId")?;
         let text = arg(input, "text")?;
         ensure!(text.len() <= 32768, "Reply too long");
+        let implementing = candidate::active(self) && self.implementation["eventId"] == event_id;
         let event = self
             .events
             .iter_mut()
             .find(|e| e.id == event_id)
             .context("Unknown event in task")?;
+        // Implementations and checks end with their evidence. A report says why
+        // the agent stopped. It leaves the request open, and a later one replaces it.
+        let open = match event.kind.as_str() {
+            "implement" => Some(implementing),
+            "verify" | "recheck" => {
+                Some(event.status != EventStatus::Acted || event.revision_id == self.locked_id)
+            }
+            _ => None,
+        };
+        if let Some(open) = open {
+            ensure!(open, "This request was cancelled, replaced or completed");
+            event.reply = Some(Reply {
+                host: self.host.clone(),
+                text: text.into(),
+            });
+            return Ok(event.receipt());
+        }
         if let Some(reply) = &event.reply {
             ensure!(
                 reply.text == text,
