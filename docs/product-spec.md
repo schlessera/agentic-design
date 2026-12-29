@@ -1,12 +1,12 @@
 # Agentic Design · Product specification
 
-**Behavioral specification · Updated for 0.9.0** · [README](../README.md) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Milestones](milestones.md) · [Decision record](research/README.md#what-you-chose) · [Brain Kit walkthrough](research/brain-kit-walkthrough.html)
+**Behavioral specification · Updated for 0.10.0** · [README](../README.md) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Milestones](milestones.md) · [Decision record](research/README.md#what-you-chose) · [Brain Kit walkthrough](research/brain-kit-walkthrough.html)
 
 Ask a coding agent for five ways to improve a screen. Try them side by side, tell the agent which parts work, then choose a direction. The same task carries the design through edge cases, application code, stories, and tests. Nobody has to paste a design into an issue or notify another agent to start implementation.
 
 Start from an existing checkout or a brief alone. Work entirely on the canvas, entirely in a coding conversation, or move between them. Delegate decisions when useful and come back to inspect the result. By default, Agentic Design uses your coding agent's own model access and can move between agents and vision-capable models.
 
-> **Status (`0.9.0`):** The workflows `W1` to `W7` are implemented for the first-release scope, together with the private central Studio, workers and server builds of `LT1`. This document states what the product should do. The acceptance checks (`AC01` to `AC73`) are the criteria and not a list of results. An automated test that covers a check has its number in the test name. The table below lists where the current release does less than this text or does it in another way. The remaining goals are `LT2` to `LT4` in the [milestones](milestones.md#later-releases).
+> **Status (`0.10.0`):** The workflows `W1` to `W7` are implemented for the first-release scope, together with the private central Studio, workers and server builds of `LT1`. This document states what the product should do. The acceptance checks (`AC01` to `AC73`) are the criteria and not a list of results. An automated test that covers a check has its number in the test name. The table below lists where the current release does less than this text or does it in another way. The remaining goals are `LT2` to `LT4` in the [milestones](milestones.md#later-releases).
 
 **Follow the core loop** · [W1 Explore](#w1--explore-a-real-feature) → [W2 Combine](#w2--combine-ideas-and-lock-a-direction) → [W3 Complete states](#w3--complete-the-states) → [W4 Review code](#w4--review-and-land-usable-code)
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 338" width="1120" height="338" role="img" aria-labelledby="mr-title mr-desc">
   <title id="mr-title">Agentic Design Milestones and Release Roadmap</title>
-  <desc id="mr-desc">Shipped in 0.1 to 0.9: milestones MS1 through MS6, dogfooding DG1, the hybrid Studio LT1, diagnostics, scoped previews, verified implementation and warm builds. Later-release goals are LT2 through LT4.</desc>
+  <desc id="mr-desc">Shipped in 0.1 to 0.10: milestones MS1 through MS6, dogfooding DG1, the hybrid Studio LT1, diagnostics, scoped previews, verified implementation, warm builds and separate embedded tools. Later-release goals are LT2 through LT4.</desc>
   <defs>
     <pattern id="mrDots" width="20" height="20" patternUnits="userSpaceOnUse">
       <circle cx="10" cy="10" r="1" fill="#cdd3e0" opacity="0.65"/>
@@ -21,7 +21,7 @@
   <rect x="1" y="1" width="1118" height="336" rx="18" fill="#f6f8fc" stroke="#dde2ec" stroke-width="1.5"/>
   <rect x="2" y="2" width="1116" height="334" rx="17" fill="url(#mrDots)"/>
 
-  <text x="30" y="32" class="f k">SHIPPED (0.1 TO 0.9)</text>
+  <text x="30" y="32" class="f k">SHIPPED (0.1 TO 0.10)</text>
 
   <!-- Top row: 6 milestone cards + LT1 -->
   <g filter="url(#mrShadow)">
@@ -83,8 +83,8 @@
   <text x="964" y="114" class="f" font-size="11" fill="#a8b3c7">Server, workers &amp;</text>
   <text x="964" y="129" class="f" font-size="11" fill="#a8b3c7">Docker builds</text>
 
-  <!-- 0.6 to 0.9 -->
-  <text x="30" y="174" class="f s"><tspan font-weight="700">0.6</tspan> Diagnostics   ·   <tspan font-weight="700">0.7</tspan> Scoped previews and T3 Code feedback   ·   <tspan font-weight="700">0.8</tspan> Verified implementation of approved designs   ·   <tspan font-weight="700">0.9</tspan> Warm builds and renders</text>
+  <!-- 0.6 to 0.10 -->
+  <text x="30" y="174" class="f s"><tspan font-weight="700">0.6</tspan> Diagnostics   ·   <tspan font-weight="700">0.7</tspan> Scoped previews and T3 Code feedback   ·   <tspan font-weight="700">0.8</tspan> Verified implementation   ·   <tspan font-weight="700">0.9</tspan> Warm builds and renders   ·   <tspan font-weight="700">0.10</tspan> Separate embedded tools</text>
 
   <!-- Bottom band: Later releases -->
   <g transform="translate(0 28)">

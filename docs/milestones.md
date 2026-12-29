@@ -1,11 +1,11 @@
 # Agentic Design · Implementation milestones
 
-**Release roadmap and validation plan · Updated for 0.9.0** · [README](../README.md) · [Changelog](../CHANGELOG.md) · [Product scope](product-spec.md#scope) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Evidence and risks](research/17-architecture-plan.md#evidence-and-unresolved-risks)
+**Release roadmap and validation plan · Updated for 0.10.0** · [README](../README.md) · [Changelog](../CHANGELOG.md) · [Product scope](product-spec.md#scope) · [Architecture](architecture.md) · [Private central Studio](../packaging/server.md) · [Evidence and risks](research/17-architecture-plan.md#evidence-and-unresolved-risks)
 
 ## Status
 
 <p align="center">
-  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Roadmap. Shipped in 0.1 to 0.9: milestones MS1 to MS6, dogfooding DG1, hybrid Studio LT1, diagnostics, scoped previews, verified implementation and warm builds. Later: LT2 direct model APIs, LT3 embeddable state gallery, LT4 presentations and PowerPoint">
+  <img src="../assets/docs/milestones-roadmap.svg" width="100%" alt="Roadmap. Shipped in 0.1 to 0.10: milestones MS1 to MS6, dogfooding DG1, hybrid Studio LT1, diagnostics, scoped previews, verified implementation, warm builds and separate embedded tools. Later: LT2 direct model APIs, LT3 embeddable state gallery, LT4 presentations and PowerPoint">
 </p>
 
 | Release | What it added |
@@ -17,6 +17,7 @@
 | 0.7 | Scoped previews, faster review, feedback delivered to the original T3 Code thread, Docker images that update with the release |
 | 0.8 | [Implementation of an approved design](architecture.md#implementation-and-delivery) in a scoped and verified patch |
 | 0.9 | Build and render processes that stay warm |
+| 0.10 | Commands that free disk space, the real explorer configuration of a project in previews, comparison and feedback as separate embedded tools |
 
 The [changelog](../CHANGELOG.md) has the details. Open work is tracked in the [GitHub issues](https://github.com/schlessera/agentic-design/issues) with the label `epic`, and the next goals are under [later releases](#later-releases).
 

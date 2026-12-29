@@ -2,7 +2,7 @@
 
 Changes that users can notice, per release. Downloads and full lists of commits are on the [releases page](https://github.com/schlessera/agentic-design/releases).
 
-## Unreleased
+## 0.10.0 · 2026-12-29
 
 **Before you update**
 
