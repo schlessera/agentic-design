@@ -45,6 +45,7 @@ test('Studio retries one implementation, repairs it and discards late patch appr
       case '/api/implementation.resume':
         assert.equal(input.requestId,requests[0].requestId)
         notes.push(input.note)
+        delete task.implementation!.pausedAtMs
         task.implementation!.status = 'queued'
         task.implementation!.repairNote = input.note
         task.events.push({id:'event-' + notes.length,requestId:input.requestId,kind:'implement',text:'Implement',status:'saved'})
@@ -96,10 +97,13 @@ test('Studio retries one implementation, repairs it and discards late patch appr
   task.implementation!.status = 'candidate'
   task.events[0].status = 'received'
   task.events[0].reply = {host:'t3',text:question}
+  task.implementation!.deadlineMs = 1_800_000
+  task.implementation!.pausedAtMs = 1_080_000
   await refresh()
   await panel.getByText(question).waitFor()
   assert.equal(await button('Send answer').isDisabled(),true)
   await panel.getByText('start one with a wider scope').waitFor()
+  await panel.getByText('Stopped until you answer · 12 min left').waitFor()
   await page.getByLabel('Your answer or notes').fill('Use the browser check')
   await button('Send answer').click()
   await page.getByText('Note to the agent · Use the browser check').waitFor()

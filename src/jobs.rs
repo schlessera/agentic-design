@@ -289,6 +289,7 @@ impl Jobs {
                     candidate::current(t, rid) && t.revision(rid)?.editable(),
                     "Stale or sealed implementation"
                 );
+                candidate::unpause(t);
                 candidate::check_deadline(t)?;
                 ensure!(editor.is_some(), "Provide the implementation editorId");
                 t.implementation["rationale"] = json!(arg(input, "rationale")?);

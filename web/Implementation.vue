@@ -178,7 +178,10 @@ function review(passed:boolean) {
             <h3>{{ scopes[request.scope.kind] }}</h3>
             <span>{{ request.attempts }} of {{ request.maxAttempts }} attempts used</span>
           </div>
-          <p v-if="request.deadlineMs">Time limit · {{ new Date(request.deadlineMs).toLocaleString() }}</p>
+          <p v-if="request.deadlineMs && request.pausedAtMs">
+            Time limit · Stopped until you answer · {{ Math.ceil((request.deadlineMs - request.pausedAtMs) / 60_000) }} min left
+          </p>
+          <p v-else-if="request.deadlineMs">Time limit · {{ new Date(request.deadlineMs).toLocaleString() }}</p>
           <p v-if="request.spentCents != null">Implementation spend · {{ (request.spentCents/100).toFixed(2) }} USD</p>
           <p v-if="request.scope.packages?.length">Owning packages · {{ owners(request.scope.packages) }}</p>
           <p v-if="request.scope.roles?.length">Allowed file roles · {{ request.scope.roles.join(', ') }}</p>

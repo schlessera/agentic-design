@@ -314,6 +314,58 @@ test('A failed required case after patch verification stays blocked and can be s
   assert.equal((await call('implementation.resume',request)).status,'queued')
 })
 
+test('The time limit does not run while an agent waits for an answer',async t=>{
+  const {call,taskId,editor,request,original,inspect,env,stop} = await approved(t)
+  const report = {taskId,eventId:original.eventId,text:'Which label is correct?'}
+  await call('feedback.reply',report)
+  const {pausedAtMs,deadlineMs} = await inspect()
+  const left = deadlineMs - pausedAtMs
+  assert.ok(left > 0)
+  // Move the question into the past, as if nobody answered for two hours.
+  const wait = async () => {
+    stop()
+    execFileSync('python3',['-I','-c',`
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+    for key in ('pausedAtMs','deadlineMs'):
+        path='$.implementation.'+key
+        db.execute("UPDATE tasks SET state=json_set(state,?,json_extract(state,?)-7200000) WHERE id=?",(path,path,sys.argv[2]))
+`,join(env.DESIGN_HOME,'design.sqlite'),taskId])
+    const waiting = await inspect()
+    assert.equal(waiting.status,'implementing')
+    assert.ok(waiting.deadlineMs < Date.now())
+    return waiting
+  }
+  // Only the time before the question counts.
+  const running = async (before:number) => {
+    const now = await inspect()
+    assert.equal(now.pausedAtMs,undefined)
+    assert.ok(now.deadlineMs - Date.now() <= before)
+    assert.ok(now.deadlineMs - Date.now() > before - 60_000)
+    return now
+  }
+  await wait()
+  // A second report about the same stop does not restart the wait.
+  const {pausedAtMs:since} = await inspect()
+  await call('feedback.reply',{...report,text:'Which of the two labels is correct?'})
+  assert.equal((await inspect()).pausedAtMs,since)
+  // The agent can also get its answer elsewhere and go on.
+  await call('implementation.reserve',request)
+  await running(left)
+  await call('feedback.reply',report)
+  const again = await wait()
+  const url = new URL((await call('workspace.url',{taskId})).url)
+  const pair = await fetch(url.origin+'/api/workspace.pair',{method:'POST',
+    headers:{'content-type':'application/json'},body:JSON.stringify({code:url.hash.split('=')[1]})})
+  const reviewer = new DesignClient(url.origin,(await pair.json()).token)
+  await reviewer.resumeImplementation(taskId,request.requestId,'The short one.')
+  const resumed = await running(again.deadlineMs - again.pausedAtMs)
+  assert.equal(resumed.status,'queued')
+  writeFileSync(join(editor.dir,'picker.txt'),'Effort')
+  const built = await call('preview.build',{taskId,revisionId:editor.id,editorId:editor.editorId,rationale:'Use the short label'})
+  assert.equal(built.status,'pending')
+})
+
 test('The implementation deadline closes existing editors and prevents a late build',async t=>{
   const {call,taskId,editor,request,inspect,env,stop} = await approved(t)
   writeFileSync(join(editor.dir,'picker.txt'),'Effort')

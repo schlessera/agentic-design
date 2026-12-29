@@ -39,7 +39,12 @@ impl Link {
         let Some(claim) = self.claim_for(task) else {
             return false;
         };
+        // An agent that stopped with a question must not hold up an update.
+        let waiting = candidate::paused(task).then(|| &task.implementation["eventId"]);
         task.events.iter().any(|e| {
+            if waiting.is_some_and(|id| *id == e.id) {
+                return false;
+            }
             (e.status == EventStatus::Received && e.received_by.as_ref() == Some(&claim))
                 || (e.status != EventStatus::Acted
                     && self
@@ -860,6 +865,7 @@ pub fn observation_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{Flow, ImplementationStatus};
     use std::{env, process};
 
     #[test]
@@ -889,6 +895,42 @@ mod tests {
             !store.agent_busy()?,
             "The new listener has not taken ownership"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_agent_that_waits_for_an_answer_is_not_busy() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_owned();
+        let store = Store::open(root.clone(), 0)?;
+        let config = json!({"host":"t3","sessionId":"test","marker":"bound","brief":"Design"});
+        let mut task = Task::new(&config, root, "base".into(), "index".into())?;
+        let event = &mut task.events[0];
+        event.kind = "implement".into();
+        let event_id = event.id.clone();
+        task.locked_id = Some(task.revisions[0].id.clone());
+        let deadline = candidate::now() + 60_000;
+        task.implementation = Flow::start(
+            ImplementationStatus::Implementing,
+            json!({"requestId":"label","eventId":event_id,"deadlineMs":deadline,
+                "designDigest":candidate::design(&task)?}),
+        );
+        store.insert(&task)?;
+        let mut lease = store.connect(&task.id, &config)?;
+        store.next_event(&task.id, &lease)?;
+        lease["eventId"] = json!(event_id);
+        store.receive_event(&task.id, &lease)?;
+        assert!(store.agent_busy()?);
+        store.update(&task.id, |t| {
+            t.reply(&json!({"eventId":event_id,"text":"Which label?"}))
+        })?;
+        assert!(!store.agent_busy()?);
+        store.update(&task.id, |t| {
+            candidate::unpause(t);
+            Ok(())
+        })?;
+        assert!(store.agent_busy()?, "The agent went on");
+        assert!(store.get(&task.id)?.implementation["deadlineMs"].as_u64() >= Some(deadline));
         Ok(())
     }
 

@@ -9,7 +9,7 @@ use crate::{
         Event, Revision, Task, WorkingCopy, arg,
         candidate::{
             active, block, check, check_deadline, check_repair_budget, current, design, event_mut,
-            failed_case, finish, gaps, hash, now, retire,
+            failed_case, finish, gaps, hash, now, retire, unpause,
         },
         id,
     },
@@ -290,6 +290,7 @@ pub fn reserve(store: &Store, task: &Task, input: &Value, repair: bool) -> Resul
     crate::freshness::ensure_current(store, task)?;
     let snapshot = store.claimed(&task.id, claim, None, |t| {
         check(t, req)?;
+        unpause(t);
         check_deadline(t)?;
         let info = &t.implementation;
         let event_id = arg(info, "eventId")?.to_owned();
@@ -425,6 +426,7 @@ fn requeue(store: &Store, t: &mut Task, input: &Value, private: bool) -> Result<
                 ),
         "Only queued, blocked or reported implementation work can resume"
     );
+    unpause(t);
     check_deadline(t)?;
     check_repair_budget(t)?;
     // Inboxes deduplicate by event ID. A repair is a new dispatch for
@@ -564,6 +566,9 @@ pub fn record(store: &Store, task: &Task, step: Progress, report: &Value) -> Res
     let update = |t: &mut Task| -> Result<()> {
         if !current(t, rid) || t.implementation["requestId"] != task.implementation["requestId"] {
             return Ok(());
+        }
+        if step == Progress::Planned {
+            unpause(t);
         }
         let info = &mut t.implementation;
         if step == Progress::Planned {

@@ -158,7 +158,7 @@ If the original coding conversation closes or disappears, leave the saved design
 ## Receipts and limits
 
 - **Receipt progression (`saved → received → acted on`):** A host transport queue leaves requests `saved`. The bridge marks a request `received` only after confirming it appeared in the bound conversation (or when the agent reserves the round), and `acted on` only after a reviewed result lands. If a host queue is cleared before reaching history, the request remains `saved`.
-- **Reports on open work:** An agent that stops an implementation or a state check, or needs an answer, sends the reason with `feedback.reply`. Studio shows it, and the request stays open. For an implementation, your answer in the **Implement** view starts a new turn on the same draft, within the time limit of the request.
+- **Reports on open work:** An agent that stops an implementation or a state check, or needs an answer, sends the reason with `feedback.reply`. Studio shows it, and the request stays open. For an implementation, your answer in the **Implement** view starts a new turn on the same draft. The time limit of the implementation does not run while the question is open.
 - **Renewable 30-second leases:** Each listener renews a 30-second lease and passes the active `claimId` on `round.reserve`, `preview.build`, `job.cancel`, and `review.record`. When another agent takes over, expired claims can no longer publish results, and drafts are copied into a fresh directory so late saves cannot overwrite new work. Repeating a reservation recovers drafts or already-built evidence safely (a `ready` reservation means the request is already done).
 
 <details>

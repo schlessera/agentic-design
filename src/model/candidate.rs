@@ -67,6 +67,9 @@ pub fn event_mut(t: &mut Task) -> Option<&mut Event> {
 }
 
 pub fn finish(t: &mut Task, status: ImplementationStatus, note: &str) {
+    if status == ImplementationStatus::Verified {
+        unpause(t);
+    }
     t.implementation.set_status(status);
     t.implementation["updatedAtMs"] = json!(now());
     if let Some(e) = event_mut(t) {
@@ -128,6 +131,30 @@ pub fn check(t: &Task, request: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the agent stopped with a question that nobody has answered yet.
+pub fn paused(t: &Task) -> bool {
+    t.implementation["pausedAtMs"].is_u64()
+}
+
+/// Stop the clock while the agent waits for an answer.
+pub fn pause(t: &mut Task) {
+    let verified = t.implementation.status() == Some(ImplementationStatus::Verified);
+    if !verified && !paused(t) && check_deadline(t).is_ok() {
+        t.implementation["pausedAtMs"] = json!(now());
+    }
+}
+
+/// Run the clock again with the time that was left. The reviewer answered, or
+/// the agent went on without an answer.
+pub fn unpause(t: &mut Task) {
+    let info = &mut t.implementation;
+    if let Some(since) = info["pausedAtMs"].as_u64() {
+        let end = info["deadlineMs"].as_u64().unwrap_or_default();
+        info["deadlineMs"] = json!(end + now().saturating_sub(since));
+        info.as_object_mut().unwrap().remove("pausedAtMs");
+    }
+}
+
 // Expiration pauses host work. Evidence already verified remains usable
 // independently of the time the agent was authorized to spend editing.
 pub fn expire(t: &mut Task) -> bool {
@@ -138,9 +165,8 @@ pub fn expire(t: &mut Task) -> bool {
                 | ImplementationStatus::Implementing
                 | ImplementationStatus::Candidate
         )
-    ) && t.implementation["deadlineMs"]
-        .as_u64()
-        .is_some_and(|end| now() > end)
+    ) && t.implementation["deadlineMs"].is_u64()
+        && check_deadline(t).is_err()
     {
         block(
             t,
@@ -153,7 +179,7 @@ pub fn expire(t: &mut Task) -> bool {
 
 pub fn check_deadline(t: &Task) -> Result<()> {
     ensure!(
-        now() <= t.implementation["deadlineMs"].as_u64().unwrap_or_default(),
+        paused(t) || now() <= t.implementation["deadlineMs"].as_u64().unwrap_or_default(),
         "Implementation time budget exhausted"
     );
     Ok(())
