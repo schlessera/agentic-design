@@ -4,6 +4,7 @@ import { extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright'
 import { selectedPreview, type Replay } from '../sdk/explorer.ts'
+import { LAUNCH_ARGS } from './render.ts'
 
 declare global {
   interface Window { __agenticReplay(input: Replay): Promise<true | string> | true | string }
@@ -164,6 +165,65 @@ async function evalCdp<T>(cdp: CDPSession, expression: string): Promise<T> {
 const PORTABLE_CHECK_FN = `async function(opts) {
   const deadline = Date.now() + 10_000;
   const remaining = () => Math.max(1, deadline - Date.now());
+  const isVisible = (el, win = window) => {
+    if (!el) return false;
+    const style = win.getComputedStyle(el);
+    if (style.visibility === 'hidden' || style.display === 'none') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+  const waitUntil = (pred, message, poll = false) => {
+    if (pred()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        done = true;
+        clearTimeout(timer);
+        if (interval !== undefined) clearInterval(interval);
+        obs.disconnect();
+      };
+      const tick = () => { if (!done && pred()) { cleanup(); resolve(); } };
+      const timer = setTimeout(() => { if (!done) { cleanup(); reject(new Error(message)); } }, remaining());
+      const obs = new MutationObserver(tick);
+      obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+      const interval = poll ? setInterval(tick, 16) : undefined;
+      tick();
+    });
+  };
+  if (opts.checkExplorer) {
+    if (opts.isStorybook && document.querySelector('#storybook-root')) {
+      await waitUntil(() => !!document.querySelector('#storybook-root > *'), 'Timed out waiting for Storybook root');
+      if (opts.wantPicker) {
+        await waitUntil(() => isVisible(document.querySelector('[data-model-trigger][aria-expanded=true]')), 'Timed out waiting for picker', true);
+      }
+      if (document.body?.classList.contains('sb-show-errordisplay')) {
+        throw new Error('Storybook failed to render this example');
+      }
+    } else if (opts.isHistoire) {
+      await waitUntil(() => isVisible(document.querySelector('.histoire-generic-render-story')), 'Timed out waiting for Histoire story', true);
+      if (opts.hasDesignArgs) {
+        if (document.body?.getAttribute('data-design-controls') !== 'applied') {
+          const st = document.querySelector('[role=status]');
+          throw new Error(st?.innerText || 'Histoire controls were not applied');
+        }
+        await waitUntil(() => {
+          const frame = document.querySelector('[data-design-histoire]');
+          const doc = frame?.contentDocument;
+          const win = frame?.contentWindow;
+          return Boolean(doc && win && isVisible(doc.querySelector('.histoire-generic-render-story'), win));
+        }, 'Timed out waiting for Histoire iframe story', true);
+      }
+    }
+    if (opts.preReplayOnly) {
+      return { visible: true, width: 0, needsBabel: false, links: [], w: 0, h: 0 };
+    }
+  }
+  if (opts.replay) {
+    const result = await window.__agenticReplay(opts.replay);
+    if (result !== true) {
+      return { visible: true, width: 0, needsBabel: false, links: [], w: 0, h: 0, replayError: String(result) };
+    }
+  }
   if (opts.waitLoad && document.readyState !== 'complete') {
     await Promise.race([
       new Promise(resolve => window.addEventListener('load', () => resolve(), { once: true })),
@@ -392,36 +452,46 @@ async function render(
       cdp = resolvedCdp
       if (!response?.ok()) throw new Error('Cannot open ' + url.pathname)
     }
-    if (url.pathname === '/iframe.html' && await page.locator('#storybook-root').count()) {
-      await page.locator('#storybook-root > *').first().waitFor({state:'attached'})
-      if (url.searchParams.get('designOpen') === 'picker')
-        await page.locator('[data-model-trigger][aria-expanded=true]').waitFor()
-      if (await page.locator('body.sb-show-errordisplay').count()) throw new Error('Storybook failed to render this example')
-    } else if (histoire(url)) {
-      await page.locator('.histoire-generic-render-story').first().waitFor()
-      if (url.searchParams.has('designArgs')) {
-        if (await page.locator('body').getAttribute('data-design-controls') !== 'applied')
-          throw new Error(await page.locator('[role=status]').innerText())
-        await page.frameLocator('[data-design-histoire]').locator('.histoire-generic-render-story').first().waitFor()
-      }
+    const isStorybook = url.pathname === '/iframe.html'
+    const isHistoire = histoire(url)
+    const wantPicker = isStorybook && url.searchParams.get('designOpen') === 'picker'
+    const hasDesignArgs = url.searchParams.has('designArgs')
+    type PortableCheckResult = {
+      visible: boolean; width: number; needsBabel: boolean; links: string[]; w: number; h: number; replayError?: string
     }
+    const runCheck = (opts: Record<string, unknown>) =>
+      cdp
+        ? evalCdp<PortableCheckResult>(cdp, `(${PORTABLE_CHECK_FN})(${JSON.stringify(opts)})`)
+        : page.evaluate(
+            new Function('opts', `return (${PORTABLE_CHECK_FN})(opts)`) as (opts: Record<string, unknown>) => Promise<PortableCheckResult>,
+            opts,
+          )
     if (visual && interactive) {
+      if (isStorybook || isHistoire) {
+        await runCheck({
+          format,
+          waitLoad: false,
+          checkExplorer: true,
+          preReplayOnly: true,
+          isStorybook,
+          isHistoire,
+          wantPicker,
+          hasDesignArgs,
+        })
+      }
       replaying = true
-      const result = await page.evaluate(input=>window.__agenticReplay(input),replay)
-      if (result !== true) throw new Error(label + ' · Could not replay preview · ' + result)
     }
-    const checkOpts = { format, waitLoad: format === 'inspect' || format === 'html' }
-    const state = cdp
-      ? await evalCdp<{ visible: boolean; width: number; needsBabel: boolean; links: string[]; w: number; h: number }>(
-          cdp,
-          `(${PORTABLE_CHECK_FN})(${JSON.stringify(checkOpts)})`,
-        )
-      : await page.evaluate(
-          new Function('opts', `return (${PORTABLE_CHECK_FN})(opts)`) as (opts: typeof checkOpts) => Promise<{
-            visible: boolean; width: number; needsBabel: boolean; links: string[]; w: number; h: number
-          }>,
-          checkOpts,
-        )
+    const state = await runCheck({
+      format,
+      waitLoad: format === 'inspect' || format === 'html',
+      checkExplorer: !(visual && interactive) && (isStorybook || isHistoire),
+      isStorybook,
+      isHistoire,
+      wantPicker,
+      hasDesignArgs,
+      replay: visual && interactive ? replay : undefined,
+    })
+    if (state.replayError !== undefined) throw new Error(label + ' · Could not replay preview · ' + state.replayError)
     if (format === 'inspect') {
       tile.contentWidth = Math.min(4096, state.width)
       if (state.needsBabel) warn('JSX requires a script compiler')
@@ -496,23 +566,26 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       }
     }))
     const boardBrowser = browsers[browsers.length - 1]
-    const prepareBoard = (async (): Promise<{ board: Page; cdp?: CDPSession }> => {
+    const prepareBoard = (async (): Promise<{ cdp: CDPSession; frameId: string }> => {
       const blank = await hooks?.acquireBlank?.(390, 640, undefined, false)
+      let cdp: CDPSession
       if (blank) {
         boardContext = blank.context
         boardSlot = blank.slot
         hooks?.register?.(blank.context, blank.slot)
-        return { board: blank.page, cdp: blank.cdp }
+        cdp = blank.cdp
+      } else {
+        const ctx = await boardBrowser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' })
+        boardContext = ctx
+        hooks?.register?.(ctx, undefined)
+        const board = await ctx.newPage()
+        cdp = await ctx.newCDPSession(board)
       }
-      const ctx = await boardBrowser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' })
-      boardContext = ctx
-      hooks?.register?.(ctx, undefined)
-      const board = await ctx.newPage()
-      const cdp = input.format === 'png' ? await ctx.newCDPSession(board) : undefined
-      return { board, cdp }
+      const { frameTree } = await cdp.send('Page.getFrameTree')
+      return { cdp, frameId: frameTree.frame.id }
     })()
     prepareBoard.catch(() => {})
-    const [, { board, cdp: boardCdp }] = await Promise.all([renderTiles, prepareBoard])
+    const [, { cdp: boardCdp, frameId }] = await Promise.all([renderTiles, prepareBoard])
     for (const error of tileErrors) {
       if (error !== undefined) throw error
     }
@@ -554,40 +627,54 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
     }
     const pdfStyle = input.format === 'pdf' ? '<style>main{break-inside:avoid;break-after:page}</style>' : ''
     const fullHtml = BOARD_HTML + pdfStyle + '<body>' + rowHtmls.join('') + '</body>'
-    await board.setContent(fullHtml, { waitUntil: 'load' })
-    const size = boardCdp
-      ? await boardCdp.send('Runtime.evaluate', {
-          expression: `(() => {
-            const rows = Array.from(document.querySelectorAll('main'));
-            return {
-              width: Math.max(...rows.map(row => row.offsetWidth)),
-              height: rows.reduce((sum, row) => sum + row.offsetHeight, 0),
-              tallest: Math.max(...rows.map(row => row.offsetHeight)),
-            };
-          })()`,
-          returnByValue: true,
-        }).then(res => res.result.value as { width: number; height: number; tallest: number })
-      : await board.evaluate(() => {
-          const rows = Array.from(document.querySelectorAll('main'))
-          return {
-            width: Math.max(...rows.map(row => row.offsetWidth)),
-            height: rows.reduce((sum, row) => sum + row.offsetHeight, 0),
-            tallest: Math.max(...rows.map(row => row.offsetHeight)),
-          }
-        })
+    await boardCdp.send('Page.setDocumentContent', { frameId, html: fullHtml })
+    const size = await evalCdp<{ width: number; height: number; tallest: number }>(
+      boardCdp,
+      `(async () => {
+        if (document.fonts.status !== 'loaded') await document.fonts.ready;
+        const imgs = Array.from(document.images);
+        if (imgs.length) {
+          await Promise.all(imgs.map(img =>
+            (img.complete
+              ? Promise.resolve()
+              : new Promise(resolve => {
+                  img.addEventListener('load', () => resolve(), { once: true });
+                  img.addEventListener('error', () => resolve(), { once: true });
+                })
+            ).then(() => img.decode().catch(() => undefined))
+          ));
+        }
+        const rows = Array.from(document.querySelectorAll('main'));
+        return {
+          width: Math.max(...rows.map(row => row.offsetWidth)),
+          height: rows.reduce((sum, row) => sum + row.offsetHeight, 0),
+          tallest: Math.max(...rows.map(row => row.offsetHeight)),
+        };
+      })()`,
+    )
     if (input.format === 'pdf') {
       // Print the original screen pixels. Each comparison row gets a page, with
       // space for the tallest row, so no tile or heading is split by pagination.
-      await board.pdf({
-        path: input.output,
+      const { data } = await boardCdp.send('Page.printToPDF', {
+        transferMode: 'ReturnAsBase64',
         printBackground: true,
-        width: size.width + 2,
-        height: size.tallest + 2,
+        displayHeaderFooter: false,
+        scale: 1,
+        paperWidth: (size.width + 2) / 96,
+        paperHeight: (size.tallest + 2) / 96,
+        marginTop: 0,
+        marginBottom: 0,
+        marginLeft: 0,
+        marginRight: 0,
+        preferCSSPageSize: false,
+        generateTaggedPDF: false,
+        generateDocumentOutline: false,
       })
+      await writeFile(input.output, Buffer.from(data, 'base64'))
     } else {
       if (size.width * size.height > 80_000_000 || Math.max(size.width, size.height) > 30_000)
         throw new Error('Board too large for one PNG. Export fewer tiles or use PDF.')
-      const { data } = await boardCdp!.send('Page.captureScreenshot', {
+      const { data } = await boardCdp.send('Page.captureScreenshot', {
         format: 'png',
         optimizeForSpeed: true,
         captureBeyondViewport: true,
@@ -772,11 +859,16 @@ const isMain = (() => {
 })()
 
 if (isMain) {
-  const request: Input = JSON.parse(await readFile(process.argv[2], 'utf8'))
-  const browser = await chromium.launch()
-  try {
-    console.log(JSON.stringify(await runPortable([browser], request)))
-  } finally {
-    await browser.close()
-  }
+  (async () => {
+    const request: Input = JSON.parse(await readFile(process.argv[2], 'utf8'))
+    const browser = await chromium.launch({ args: LAUNCH_ARGS })
+    try {
+      console.log(JSON.stringify(await runPortable([browser], request)))
+    } finally {
+      await browser.close()
+    }
+  })().catch(error => {
+    console.error(error)
+    process.exit(1)
+  })
 }

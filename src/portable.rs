@@ -19,6 +19,7 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 // Python's standard library handles deflate and CRC. Inspect the complete
@@ -111,9 +112,9 @@ const ZIP_DOS_DATE: u16 = 0x0021; // 1980-01-01
 const ZIP_SMALL_FILE_LIMIT: u64 = 4 * 1024 * 1024;
 const ZIP_INMEM_ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
 
-// Standard IEEE 802.3 CRC-32 slice-by-4 lookup table (reflected polynomial 0xEDB88320).
-const CRC32_TABLE: [[u32; 256]; 4] = {
-    let mut t = [[0u32; 256]; 4];
+// Standard IEEE 802.3 CRC-32 slice-by-8 lookup table (reflected polynomial 0xEDB88320).
+const CRC32_TABLE: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -129,28 +130,35 @@ const CRC32_TABLE: [[u32; 256]; 4] = {
         t[0][i] = c;
         i += 1;
     }
-    let mut i = 0;
-    while i < 256 {
-        t[1][i] = (t[0][i] >> 8) ^ t[0][(t[0][i] & 0xFF) as usize];
-        t[2][i] = (t[1][i] >> 8) ^ t[0][(t[1][i] & 0xFF) as usize];
-        t[3][i] = (t[2][i] >> 8) ^ t[0][(t[2][i] & 0xFF) as usize];
-        i += 1;
+    let mut s = 1;
+    while s < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        s += 1;
     }
     t
 };
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     crc = !crc;
-    let (chunks, rem) = data.as_chunks::<4>();
-    for chunk in chunks {
-        let w = u32::from_le_bytes(*chunk) ^ crc;
-        crc = CRC32_TABLE[3][(w & 0xFF) as usize]
-            ^ CRC32_TABLE[2][((w >> 8) & 0xFF) as usize]
-            ^ CRC32_TABLE[1][((w >> 16) & 0xFF) as usize]
-            ^ CRC32_TABLE[0][((w >> 24) & 0xFF) as usize];
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = &CRC32_TABLE;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &[b0, b1, b2, b3, b4, b5, b6, b7] in chunks {
+        crc = t7[((crc as u8) ^ b0) as usize]
+            ^ t6[(((crc >> 8) as u8) ^ b1) as usize]
+            ^ t5[(((crc >> 16) as u8) ^ b2) as usize]
+            ^ t4[(((crc >> 24) as u8) ^ b3) as usize]
+            ^ t3[b4 as usize]
+            ^ t2[b5 as usize]
+            ^ t1[b6 as usize]
+            ^ t0[b7 as usize];
     }
     for &b in rem {
-        crc = CRC32_TABLE[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        crc = t0[((crc as u8) ^ b) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -342,16 +350,16 @@ fn zip_pack_write(file: File, entries: &[PackEntry], session: bool) -> Result<()
     let mut reusable_buf = Vec::new();
     let mut stream_buf = [0u8; 65536];
 
-    let use_parallel = entries.len() >= 16;
+    let use_parallel = entries.len() >= 8;
     let mut idx = 0;
     while idx < entries.len() {
         if use_parallel && entries[idx].size <= ZIP_SMALL_FILE_LIMIT {
-            // Collect a bounded batch (<= 32 files and <= 16 MiB) of small files
+            // Collect a bounded batch (<= 64 files and <= 16 MiB) of small files
             // so reading, CRC-32, and SHA-256 run in parallel without unbounded RAM.
             let batch_start = idx;
             let mut batch_bytes = 0u64;
             while idx < entries.len()
-                && idx - batch_start < 32
+                && idx - batch_start < 64
                 && entries[idx].size <= ZIP_SMALL_FILE_LIMIT
                 && (idx == batch_start || batch_bytes + entries[idx].size <= 16 * 1024 * 1024)
             {
@@ -380,28 +388,44 @@ fn zip_pack_write(file: File, entries: &[PackEntry], session: bool) -> Result<()
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(1)
-                .clamp(1, 4)
+                .clamp(1, 8)
                 .min(batch.len());
-            type SmallEntryResult = Result<(Vec<u8>, Option<EntryDigest>)>;
-            let mut prepared: Vec<SmallEntryResult> = Vec::with_capacity(batch.len());
+            type SmallEntryPayload = (Vec<u8>, Option<EntryDigest>);
+            let mut prepared: Vec<Result<SmallEntryPayload>> = Vec::with_capacity(batch.len());
             if workers > 1 && batch.len() >= 4 {
-                let chunk_size = batch_plan.len().div_ceil(workers);
-                let chunk_results: Vec<Vec<SmallEntryResult>> = std::thread::scope(|scope| {
-                    let handles: Vec<_> = batch_plan
-                        .chunks(chunk_size)
-                        .map(|chunk| {
+                let next = AtomicUsize::new(0);
+                let failed = AtomicBool::new(false);
+                type WorkerBatchResult = Result<Vec<(usize, SmallEntryPayload)>>;
+                let worker_results: Vec<WorkerBatchResult> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            let next = &next;
+                            let failed = &failed;
+                            let batch_plan = &batch_plan;
                             scope.spawn(move || {
-                                chunk
-                                    .iter()
-                                    .map(|(e, cached, compute)| {
-                                        read_and_maybe_digest_small(
-                                            e,
-                                            session,
-                                            cached.as_ref(),
-                                            *compute,
-                                        )
-                                    })
-                                    .collect::<Vec<_>>()
+                                let mut local = Vec::new();
+                                loop {
+                                    if failed.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let i = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some((e, cached, compute)) = batch_plan.get(i) else {
+                                        break;
+                                    };
+                                    match read_and_maybe_digest_small(
+                                        e,
+                                        session,
+                                        cached.as_ref(),
+                                        *compute,
+                                    ) {
+                                        Ok(val) => local.push((i, val)),
+                                        Err(err) => {
+                                            failed.store(true, Ordering::Relaxed);
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                                Ok(local)
                             })
                         })
                         .collect();
@@ -410,9 +434,14 @@ fn zip_pack_write(file: File, entries: &[PackEntry], session: bool) -> Result<()
                         .map(|h| h.join().expect("zip pack worker panicked"))
                         .collect()
                 });
-                for chunk in chunk_results {
-                    prepared.extend(chunk);
+                let mut ordered: Vec<Option<SmallEntryPayload>> =
+                    (0..batch.len()).map(|_| None).collect();
+                for res in worker_results {
+                    for (i, val) in res? {
+                        ordered[i] = Some(val);
+                    }
                 }
+                prepared.extend(ordered.into_iter().map(|v| Ok(v.unwrap())));
             } else {
                 for (e, cached, compute) in &batch_plan {
                     prepared.push(read_and_maybe_digest_small(
@@ -904,21 +933,36 @@ fn zip_unpack_native(dir: &Path, archive: &Path, session: bool) -> Result<Option
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .clamp(1, 4)
+            .clamp(1, 8)
             .min(plan.len());
-        if workers > 1 && plan.len() >= 16 {
-            let chunk_size = plan.len().div_ceil(workers);
+        if workers > 1 && plan.len() >= 8 {
+            let next = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
             type UnpackChunkResult = Result<Vec<(String, String)>>;
             let chunk_results: Vec<UnpackChunkResult> = std::thread::scope(|scope| {
-                let handles: Vec<_> = plan
-                    .chunks(chunk_size)
-                    .map(|chunk| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let next = &next;
+                        let failed = &failed;
+                        let plan = &plan;
                         let extract_one = &extract_one;
                         scope.spawn(move || {
                             let mut local = Vec::new();
-                            for item in chunk {
-                                if let Some(pair) = extract_one(item)? {
-                                    local.push(pair);
+                            loop {
+                                if failed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(item) = plan.get(i) else {
+                                    break;
+                                };
+                                match extract_one(item) {
+                                    Ok(Some(pair)) => local.push(pair),
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        failed.store(true, Ordering::Relaxed);
+                                        return Err(err);
+                                    }
                                 }
                             }
                             Ok(local)
@@ -1523,6 +1567,148 @@ fn trees_differ(base: &Path, candidate: &Path) -> Result<bool> {
     Ok(false)
 }
 
+fn parallel_try_each_bounded<T: Sync>(
+    items: &[T],
+    min_parallel: usize,
+    max_workers: usize,
+    f: impl Fn(&T) -> Result<()> + Sync,
+) -> Result<()> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, max_workers)
+        .min(items.len());
+    if workers <= 1 || items.len() < min_parallel {
+        for item in items {
+            f(item)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let results: Vec<Result<()>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let failed = &failed;
+                let f = &f;
+                scope.spawn(move || {
+                    loop {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(idx) else {
+                            break;
+                        };
+                        if let Err(err) = f(item) {
+                            failed.store(true, Ordering::Relaxed);
+                            return Err(err);
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("portable worker panicked"))
+            .collect()
+    });
+    for res in results {
+        res?;
+    }
+    Ok(())
+}
+
+fn link_checked_tree(from: &Path, to: &Path) -> Result<()> {
+    fn walk(from: &Path, to: &Path, rel: &Path) -> Result<()> {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let next_rel = rel.join(&name);
+            source::check_path(&next_rel)?;
+            let src = entry.path();
+            let dst = to.join(&name);
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                walk(&src, &dst, &next_rel)?;
+            } else {
+                ensure!(ft.is_file(), "Expected a regular file: {}", src.display());
+                fs::hard_link(&src, &dst)?;
+            }
+        }
+        Ok(())
+    }
+    ensure!(
+        fs::symlink_metadata(from)?.is_dir(),
+        "Expected a source directory: {}",
+        from.display()
+    );
+    walk(from, to, Path::new(""))
+}
+
+fn validate_site_tree(dir: &Path, rel: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = rel.join(entry.file_name());
+        source::check_path(&path)?;
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            validate_site_tree(&entry.path(), &path)?;
+        } else {
+            ensure!(
+                ft.is_file(),
+                "Expected a regular file: {}",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn move_site(from_site: &Path, to_site: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(from_site)?;
+    ensure!(meta.is_dir(), "Missing preview site");
+    validate_site_tree(from_site, Path::new(""))?;
+    if fs::rename(from_site, to_site).is_err() {
+        source::copy_tree(from_site, to_site)?;
+    }
+    Ok(())
+}
+
+fn validate_restored_tree(root: &Path) -> Result<()> {
+    fn walk(root: &Path, dir: &Path, rel: &Path) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = rel.join(entry.file_name());
+            source::check_path(&path)?;
+            let full = entry.path();
+            let meta = fs::symlink_metadata(&full)?;
+            if meta.is_dir() {
+                walk(root, &full, &path)?;
+            } else if meta.is_symlink() {
+                let link = fs::read_link(&full)?;
+                ensure!(
+                    link.is_relative() && full.canonicalize()?.starts_with(root),
+                    "Link escapes the checkout: {}",
+                    path.display()
+                );
+            } else {
+                ensure!(
+                    meta.is_file(),
+                    "Expected a regular file: {}",
+                    full.display()
+                );
+            }
+        }
+        Ok(())
+    }
+    let canonical = root.canonicalize()?;
+    walk(&canonical, &canonical, Path::new(""))
+}
+
 pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
     ensure!(
         task.options.get("archive").is_none(),
@@ -1535,7 +1721,11 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
     crate::references::export(store, task, &evidence)?;
     let base = store.snapshot(task, &task.revisions[0]);
     let base_hash = if task.standalone {
-        source::copy_tree(&base, &dir.join("base"))?;
+        let base_dst = dir.join("base");
+        if link_checked_tree(&base, &base_dst).is_err() {
+            let _ = fs::remove_dir_all(&base_dst);
+            source::copy_tree(&base, &base_dst)?;
+        }
         None
     } else {
         Some(hash(&fs::read(store.manifest(task))?))
@@ -1636,11 +1826,28 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
             task.head
         ));
     }
+    enum ExportSource {
+        Unchanged,
+        ReusePatch(PathBuf),
+        Sealed(PathBuf),
+        CopyOrSeal {
+            from: PathBuf,
+            seal: bool,
+            rev_idx: usize,
+        },
+    }
     struct ExportRevJob {
         folder: PathBuf,
-        source_from: Option<(PathBuf, bool, usize)>,
+        source_from: Option<ExportSource>,
         site_from: Option<PathBuf>,
     }
+    let single_base = data
+        .revisions
+        .iter()
+        .filter(|r| r.label == "Current")
+        .count()
+        == 1;
+    let current_base_id = task.revisions[0].id.as_str();
     let mut rev_jobs = Vec::with_capacity(data.revisions.len());
     for (n, r) in data.revisions.iter().enumerate() {
         ensure!(
@@ -1650,24 +1857,56 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
         let folder = dir.join(n.to_string());
         fs::create_dir(&folder)?;
         let source_from = if n > 0 {
-            let mut from =
-                if r.editable() || r.status == RevisionStatus::Superseded && r.preview.is_none() {
-                    store.working_copy(task, r)
+            let editable_or_unbuilt =
+                r.editable() || (r.status == RevisionStatus::Superseded && r.preview.is_none());
+            if editable_or_unbuilt {
+                let mut from = store.working_copy(task, r);
+                // A redirected slot may exist before its first reservation copies
+                // the parent. Its source is still the parent's sealed snapshot.
+                if r.status == RevisionStatus::Draft
+                    && !from.try_exists()?
+                    && let Some(parent) = &r.parent
+                {
+                    from = store.snapshot(task, task.revision(parent)?);
+                }
+                let seal = r.working_copy.as_ref().is_some_and(|c| c.scope.is_some())
+                    && from == store.working_copy(task, r)
+                    && from.is_dir();
+                if !seal && from == base && base.is_dir() {
+                    Some(ExportSource::Unchanged)
                 } else {
-                    store.snapshot(task, r)
-                };
-            // A redirected slot may exist before its first reservation copies
-            // the parent. Its source is still the parent's sealed snapshot.
-            if r.status == RevisionStatus::Draft
-                && !from.try_exists()?
-                && let Some(parent) = &r.parent
-            {
-                from = store.snapshot(task, task.revision(parent)?);
+                    Some(ExportSource::CopyOrSeal {
+                        from,
+                        seal,
+                        rev_idx: n,
+                    })
+                }
+            } else {
+                let from = store.snapshot(task, r);
+                let same_base = r.base_id.as_deref() == Some(current_base_id)
+                    || (r.base_id.is_none() && single_base);
+                let saved_patch = from.with_file_name("changes.patch");
+                if r.label != "Current"
+                    && r.attempt.is_some()
+                    && same_base
+                    && from.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    && saved_patch
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() > 0)
+                {
+                    Some(ExportSource::ReusePatch(saved_patch))
+                } else if from == base && base.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    Some(ExportSource::Unchanged)
+                } else if from.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    Some(ExportSource::Sealed(from))
+                } else {
+                    Some(ExportSource::CopyOrSeal {
+                        from,
+                        seal: false,
+                        rev_idx: n,
+                    })
+                }
             }
-            let seal = r.working_copy.as_ref().is_some_and(|c| c.scope.is_some())
-                && from == store.working_copy(task, r)
-                && from.is_dir();
-            Some((from, seal, n))
         } else {
             None
         };
@@ -1683,18 +1922,35 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
         });
     }
     let run_export_job = |job: &ExportRevJob| -> Result<()> {
-        if let Some((from, seal, n)) = &job.source_from {
-            // Capture an editable draft separately from its failed build. An
-            // untouched reservation needs only the base, with no patch.
-            let temp = tempfile::tempdir_in(&store.home)?;
-            let candidate = temp.path().join("source");
-            if *seal {
-                store.seal(task, &data.revisions[*n], &candidate)?;
-            } else {
-                source::copy_tree(from, &candidate)?;
+        match &job.source_from {
+            None | Some(ExportSource::Unchanged) => {}
+            Some(ExportSource::ReusePatch(saved_patch)) => {
+                let dst = job.folder.join("changes.patch");
+                fs::hard_link(saved_patch, &dst)
+                    .or_else(|_| fs::copy(saved_patch, &dst).map(|_| ()))?;
             }
-            if trees_differ(&base, &candidate)? {
-                source::diff(&base, &candidate, &job.folder.join("changes.patch"))?;
+            Some(ExportSource::Sealed(from)) => {
+                if trees_differ(&base, from)? {
+                    source::diff(&base, from, &job.folder.join("changes.patch"))?;
+                }
+            }
+            Some(ExportSource::CopyOrSeal {
+                from,
+                seal,
+                rev_idx,
+            }) => {
+                // Capture an editable draft separately from its failed build. An
+                // untouched reservation needs only the base, with no patch.
+                let temp = tempfile::tempdir_in(&store.home)?;
+                let candidate = temp.path().join("source");
+                if *seal {
+                    store.seal(task, &data.revisions[*rev_idx], &candidate)?;
+                } else {
+                    source::copy_tree(from, &candidate)?;
+                }
+                if trees_differ(&base, &candidate)? {
+                    source::diff(&base, &candidate, &job.folder.join("changes.patch"))?;
+                }
             }
         }
         if let Some(site_src) = &job.site_from {
@@ -1706,25 +1962,12 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
         }
         Ok(())
     };
-    if rev_jobs.len() > 2 {
-        std::thread::scope(|scope| -> Result<()> {
-            let handles: Vec<_> = rev_jobs
-                .iter()
-                .map(|job| scope.spawn(|| run_export_job(job)))
-                .collect();
-            for handle in handles {
-                handle.join().expect("export revision worker panicked")?;
-            }
-            Ok(())
-        })?;
-    } else {
-        for job in &rev_jobs {
-            run_export_job(job)?;
-        }
-    }
-    for r in &mut data.revisions {
+    parallel_try_each_bounded(&rev_jobs, 2, 12, run_export_job)?;
+    let mut seen_evidence: HashSet<String> = HashSet::new();
+    let mut unique_evidence: Vec<(usize, usize, String)> = Vec::new();
+    for (r_idx, r) in data.revisions.iter_mut().enumerate() {
         let mut previous = HashMap::new();
-        for obs in &mut r.observations {
+        for (o_idx, obs) in r.observations.iter_mut().enumerate() {
             // Older evidence stays historical. It must not be accepted for a
             // pending review of the most recent attempt after a retry.
             if Some(&obs.attempt) == r.attempt.as_ref() && r.preview.is_some() {
@@ -1737,10 +1980,8 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
             }
             if let Some(digest) = &obs.hash {
                 ensure!(hex(digest, 64), "Invalid evidence hash");
-                let path = store.image(task, obs)?;
-                let dst = evidence.join(format!("{digest}.png"));
-                if !dst.exists() {
-                    fs::hard_link(&path, &dst).or_else(|_| fs::copy(&path, &dst).map(|_| ()))?;
+                if seen_evidence.insert(digest.clone()) {
+                    unique_evidence.push((r_idx, o_idx, digest.clone()));
                 }
             }
         }
@@ -1748,6 +1989,15 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
         r.working_copy = None;
         r.error = None;
     }
+    parallel_try_each_bounded(&unique_evidence, 4, 8, |(r_idx, o_idx, digest)| {
+        let obs = &data.revisions[*r_idx].observations[*o_idx];
+        let path = store.image(task, obs)?;
+        let dst = evidence.join(format!("{digest}.png"));
+        if !dst.exists() {
+            fs::hard_link(&path, &dst).or_else(|_| fs::copy(&path, &dst).map(|_| ()))?;
+        }
+        Ok(())
+    })?;
     fs::write(dir.join("session.json"), serde_json::to_vec_pretty(&data)?)?;
     let filename = "session.zip";
     let dest = store.home.join("exports").join(id());
@@ -1858,13 +2108,359 @@ fn job(store: &Store, dirs: &mut Vec<PathBuf>) -> Result<(String, PathBuf)> {
     Ok((key, site))
 }
 
-fn restore_source(base: &Path, patch: &Path, to: &Path) -> Result<()> {
+struct SimpleFilePatch {
+    rel: PathBuf,
+    expected_exec: bool,
+    hunks: Vec<SimpleHunk>,
+}
+
+struct SimpleHunk {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+    ops: Vec<HunkOp>,
+}
+
+enum HunkOp {
+    Context(Vec<u8>),
+    Remove(Vec<u8>),
+    Add(Vec<u8>),
+}
+
+fn parse_hunk_range(spec: &str) -> Option<(usize, usize)> {
+    if let Some((start, count)) = spec.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((spec.parse().ok()?, 1))
+    }
+}
+
+/// Strictly parses canonical `git diff` unified patches that only modify existing
+/// regular files in place without mode changes, renames, creations, deletions,
+/// binary payloads, or C-quoted paths. Returns `None` for anything else so callers
+/// fall back to `git apply`.
+fn parse_simple_unified_patch(raw: &[u8]) -> Option<Vec<SimpleFilePatch>> {
+    if raw.is_empty() || !raw.ends_with(b"\n") {
+        return None;
+    }
+    let lines: Vec<&[u8]> = raw.split_inclusive(|&b| b == b'\n').collect();
+    let mut i = 0usize;
+    let mut files = Vec::new();
+    let mut prev_rel: Option<String> = None;
+
+    while i < lines.len() {
+        let body = lines[i].strip_prefix(b"diff --git ")?.strip_suffix(b"\n")?;
+        if body.len() % 2 == 0 {
+            return None;
+        }
+        let mid = body.len() / 2;
+        if body[mid] != b' ' {
+            return None;
+        }
+        let left = body[..mid].strip_prefix(b"a/")?;
+        let right = body[mid + 1..].strip_prefix(b"b/")?;
+        if left != right || left.is_empty() {
+            return None;
+        }
+        let rel_str = std::str::from_utf8(left).ok()?;
+        if rel_str.starts_with('"') || rel_str.bytes().any(|b| b < 32 || b == b'\\') {
+            return None;
+        }
+        if let Some(prev) = &prev_rel
+            && rel_str <= prev.as_str()
+        {
+            return None;
+        }
+        let rel = PathBuf::from(rel_str);
+        if source::check_path(&rel).is_err() {
+            return None;
+        }
+        prev_rel = Some(rel_str.to_owned());
+        i += 1;
+
+        let idx_line = lines.get(i)?.strip_prefix(b"index ")?.strip_suffix(b"\n")?;
+        let sp = idx_line.iter().position(|&b| b == b' ')?;
+        let hashes_part = &idx_line[..sp];
+        let mode_part = &idx_line[sp + 1..];
+        let dots = hashes_part.windows(2).position(|w| w == b"..")?;
+        let old_hex = &hashes_part[..dots];
+        let new_hex = &hashes_part[dots + 2..];
+        if old_hex.len() < 7
+            || new_hex.len() < 7
+            || !old_hex.iter().all(u8::is_ascii_hexdigit)
+            || !new_hex.iter().all(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+        let expected_exec = match mode_part {
+            b"100644" => false,
+            b"100755" => true,
+            _ => return None,
+        };
+        i += 1;
+
+        let minus = lines.get(i)?.strip_prefix(b"--- a/")?.strip_suffix(b"\n")?;
+        if minus != left {
+            return None;
+        }
+        i += 1;
+        let plus = lines.get(i)?.strip_prefix(b"+++ b/")?.strip_suffix(b"\n")?;
+        if plus != left {
+            return None;
+        }
+        i += 1;
+
+        let mut hunks = Vec::new();
+        while i < lines.len() && lines[i].starts_with(b"@@ ") {
+            let hdr = lines[i].strip_prefix(b"@@ ")?.strip_suffix(b"\n")?;
+            let end_at = hdr.windows(3).position(|w| w == b" @@")?;
+            let range_spec = std::str::from_utf8(&hdr[..end_at]).ok()?;
+            let (old_spec, new_spec) = range_spec.split_once(' ')?;
+            let (old_start, old_count) = parse_hunk_range(old_spec.strip_prefix('-')?)?;
+            let (new_start, new_count) = parse_hunk_range(new_spec.strip_prefix('+')?)?;
+            i += 1;
+
+            let mut ops = Vec::new();
+            let mut seen_old = 0usize;
+            let mut seen_new = 0usize;
+            while seen_old < old_count || seen_new < new_count {
+                let line = *lines.get(i)?;
+                let (&tag, rest) = line.split_first()?;
+                i += 1;
+                let mut content = rest.to_vec();
+                if lines
+                    .get(i)
+                    .is_some_and(|l| *l == b"\\ No newline at end of file\n")
+                {
+                    if content.pop() != Some(b'\n') {
+                        return None;
+                    }
+                    i += 1;
+                }
+                match tag {
+                    b' ' => {
+                        seen_old += 1;
+                        seen_new += 1;
+                        ops.push(HunkOp::Context(content));
+                    }
+                    b'-' => {
+                        seen_old += 1;
+                        ops.push(HunkOp::Remove(content));
+                    }
+                    b'+' => {
+                        seen_new += 1;
+                        ops.push(HunkOp::Add(content));
+                    }
+                    _ => return None,
+                }
+            }
+            if seen_old != old_count || seen_new != new_count {
+                return None;
+            }
+            hunks.push(SimpleHunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                ops,
+            });
+        }
+        if hunks.is_empty() {
+            return None;
+        }
+        files.push(SimpleFilePatch {
+            rel,
+            expected_exec,
+            hunks,
+        });
+    }
+
+    (!files.is_empty()).then_some(files)
+}
+
+fn apply_file_hunks(old_bytes: &[u8], hunks: &[SimpleHunk]) -> Option<Vec<u8>> {
+    let old_lines: Vec<&[u8]> = old_bytes.split_inclusive(|&b| b == b'\n').collect();
+    let mut out = Vec::with_capacity(old_bytes.len());
+    let mut cursor = 0usize;
+    let mut out_lines = 0usize;
+    for hunk in hunks {
+        let target_idx = if hunk.old_count == 0 {
+            hunk.old_start
+        } else {
+            hunk.old_start.checked_sub(1)?
+        };
+        if target_idx < cursor || target_idx.checked_add(hunk.old_count)? > old_lines.len() {
+            return None;
+        }
+        for line in &old_lines[cursor..target_idx] {
+            out.extend_from_slice(line);
+            out_lines += 1;
+        }
+        cursor = target_idx;
+        let expected_new_start = if hunk.new_count == 0 {
+            out_lines
+        } else {
+            out_lines + 1
+        };
+        if hunk.new_start != expected_new_start {
+            return None;
+        }
+        for op in &hunk.ops {
+            match op {
+                HunkOp::Context(line) => {
+                    if *old_lines.get(cursor)? != line.as_slice() {
+                        return None;
+                    }
+                    out.extend_from_slice(line);
+                    cursor += 1;
+                    out_lines += 1;
+                }
+                HunkOp::Remove(line) => {
+                    if *old_lines.get(cursor)? != line.as_slice() {
+                        return None;
+                    }
+                    cursor += 1;
+                }
+                HunkOp::Add(line) => {
+                    out.extend_from_slice(line);
+                    out_lines += 1;
+                }
+            }
+        }
+    }
+    for line in &old_lines[cursor..] {
+        out.extend_from_slice(line);
+    }
+    Some(out)
+}
+
+fn try_apply_simple_patch(
+    base: &Path,
+    patch: &Path,
+    to: &Path,
+    hardlink_unchanged: bool,
+) -> Result<bool> {
+    let raw = fs::read(patch)?;
+    let Some(file_patches) = parse_simple_unified_patch(&raw) else {
+        return Ok(false);
+    };
+    let base_canon = base.canonicalize()?;
+    let mut replacements: HashMap<PathBuf, (Vec<u8>, fs::Permissions)> =
+        HashMap::with_capacity(file_patches.len());
+    for fp in file_patches {
+        let src = base_canon.join(&fp.rel);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            return Ok(false);
+        };
+        if !meta.is_file() || src.canonicalize().ok().as_deref() != Some(src.as_path()) {
+            return Ok(false);
+        }
+        if ((meta.permissions().mode() & 0o100) != 0) != fp.expected_exec {
+            return Ok(false);
+        }
+        let old_bytes = fs::read(&src)?;
+        let Some(new_bytes) = apply_file_hunks(&old_bytes, &fp.hunks) else {
+            return Ok(false);
+        };
+        if new_bytes == old_bytes {
+            return Ok(false);
+        }
+        replacements.insert(fp.rel, (new_bytes, meta.permissions()));
+    }
+
+    let temp = match to.parent() {
+        Some(parent) => tempfile::tempdir_in(parent)?,
+        None => tempfile::tempdir()?,
+    };
+    let candidate = temp.path().join("candidate");
+    let mut applied_count = 0usize;
+    fn materialize(
+        base_canon: &Path,
+        dir: &Path,
+        rel: &Path,
+        to_dir: &Path,
+        replacements: &HashMap<PathBuf, (Vec<u8>, fs::Permissions)>,
+        hardlink_unchanged: bool,
+        applied_count: &mut usize,
+    ) -> Result<bool> {
+        fs::create_dir(to_dir)?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let next_rel = rel.join(&name);
+            source::check_path(&next_rel)?;
+            let src = entry.path();
+            let dst = to_dir.join(&name);
+            let meta = fs::symlink_metadata(&src)?;
+            if meta.is_dir() {
+                if !materialize(
+                    base_canon,
+                    &src,
+                    &next_rel,
+                    &dst,
+                    replacements,
+                    hardlink_unchanged,
+                    applied_count,
+                )? {
+                    return Ok(false);
+                }
+            } else if meta.is_symlink() {
+                let link = fs::read_link(&src)?;
+                ensure!(
+                    link.is_relative() && src.canonicalize()?.starts_with(base_canon),
+                    "Link escapes the checkout: {}",
+                    next_rel.display()
+                );
+                std::os::unix::fs::symlink(&link, &dst)?;
+            } else if meta.is_file() {
+                if let Some((new_bytes, perms)) = replacements.get(&next_rel) {
+                    let mut out = OpenOptions::new().write(true).create_new(true).open(&dst)?;
+                    out.write_all(new_bytes)?;
+                    out.set_permissions(perms.clone())?;
+                    *applied_count += 1;
+                } else if !hardlink_unchanged || fs::hard_link(&src, &dst).is_err() {
+                    source::independent_copy(&src, &dst)?;
+                }
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    if !materialize(
+        &base_canon,
+        &base_canon,
+        Path::new(""),
+        &candidate,
+        &replacements,
+        hardlink_unchanged,
+        &mut applied_count,
+    )? || applied_count != replacements.len()
+    {
+        return Ok(false);
+    }
+    if fs::rename(&candidate, to).is_err() {
+        source::copy_tree(&candidate, to)?;
+    }
+    Ok(true)
+}
+
+fn restore_source(base: &Path, patch: &Path, to: &Path, hardlink_unchanged: bool) -> Result<bool> {
     if !patch.exists() {
-        return source::copy_tree(base, to);
+        source::copy_tree(base, to)?;
+        return Ok(false);
+    }
+    if try_apply_simple_patch(base, patch, to, hardlink_unchanged)? {
+        return Ok(true);
     }
     // Never apply archive input in the user's checkout, even for validation.
     // Re-check the resulting tree using the normal capture restrictions.
-    let temp = tempfile::tempdir()?;
+    let temp = match to.parent() {
+        Some(parent) => tempfile::tempdir_in(parent)?,
+        None => tempfile::tempdir()?,
+    };
     let candidate = temp.path().join("candidate");
     source::copy_tree(base, &candidate)?;
     run(
@@ -1879,7 +2475,11 @@ fn restore_source(base: &Path, patch: &Path, to: &Path) -> Result<()> {
             .arg(patch),
     )
     .context("Cannot restore source changes against this base")?;
-    source::copy_tree(&candidate, to)
+    validate_restored_tree(&candidate)?;
+    if fs::rename(&candidate, to).is_err() {
+        source::copy_tree(&candidate, to)?;
+    }
+    Ok(false)
 }
 
 pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
@@ -1985,7 +2585,13 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
         let base = store.working_copy(task, &task.revisions[0]);
         fs::create_dir(base.parent().unwrap())?;
         if task.standalone {
-            source::copy_tree(&dir.join("base"), &base)?;
+            let from_base = dir.join("base");
+            if !(fs::symlink_metadata(&from_base).is_ok_and(|m| m.is_dir())
+                && validate_site_tree(&from_base, Path::new("")).is_ok()
+                && fs::rename(&from_base, &base).is_ok())
+            {
+                source::copy_tree(&from_base, &base)?;
+            }
             task.checkout = root.join("project");
             source::copy_tree(&base, &task.checkout)?;
             task.head = "standalone".into();
@@ -2023,6 +2629,8 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
         }
         let mut base_jobs = Vec::with_capacity(bases);
         let mut candidate_jobs = Vec::with_capacity(task.revisions.len().saturating_sub(bases));
+        let mut seen_evidence: HashSet<String> = HashSet::new();
+        let mut unique_evidence: Vec<String> = Vec::new();
         for (n, r) in task.revisions.iter_mut().enumerate() {
             let folder = dir.join(n.to_string());
             let site_copy = if r.preview.is_some() {
@@ -2062,14 +2670,10 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
                         .or_insert_with(id)
                         .clone()
                 };
-                if let Some(digest) = &obs.hash {
-                    let name = format!("{digest}.png");
-                    let bytes = fs::read(dir.join("evidence").join(&name))?;
-                    ensure!(
-                        bytes.starts_with(b"\x89PNG\r\n\x1a\n") && hash(&bytes) == *digest,
-                        "Invalid evidence image"
-                    );
-                    fs::write(root.join(name), bytes)?;
+                if let Some(digest) = &obs.hash
+                    && seen_evidence.insert(digest.clone())
+                {
+                    unique_evidence.push(digest.clone());
                 }
             }
             let item = ImportRevJob {
@@ -2083,15 +2687,40 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
                 candidate_jobs.push(item);
             }
         }
+        let evidence_dir = dir.join("evidence");
+        parallel_try_each_bounded(&unique_evidence, 4, 8, |digest| {
+            let name = format!("{digest}.png");
+            let src = evidence_dir.join(&name);
+            let mut file = File::open(&src)?;
+            let meta = file.metadata()?;
+            let mut bytes = Vec::with_capacity(meta.len() as usize);
+            file.read_to_end(&mut bytes)?;
+            drop(file);
+            ensure!(
+                bytes.starts_with(b"\x89PNG\r\n\x1a\n") && hash(&bytes) == *digest,
+                "Invalid evidence image"
+            );
+            let dst = root.join(&name);
+            if !dst.exists() {
+                if (meta.mode() & 0o111) != 0 {
+                    let _ =
+                        fs::set_permissions(&src, fs::Permissions::from_mode(meta.mode() & !0o111));
+                }
+                if fs::hard_link(&src, &dst).is_err() {
+                    fs::write(&dst, &bytes)?;
+                }
+            }
+            Ok(())
+        })?;
         let run_import_job = |item: &ImportRevJob| -> Result<()> {
             if let Some((from_site, to_site)) = &item.site_copy {
-                source::copy_tree(from_site, to_site)?;
+                move_site(from_site, to_site)?;
             }
             match &item.restore {
                 RestoreKind::None => {}
                 RestoreKind::Copy { dir: copy } => {
                     fs::create_dir(copy)?;
-                    restore_source(&base, &item.patch, &copy.join("source"))?;
+                    restore_source(&base, &item.patch, &copy.join("source"), false)?;
                 }
                 RestoreKind::Snapshot {
                     dir: snapshot,
@@ -2099,36 +2728,27 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
                 } => {
                     fs::create_dir(snapshot)?;
                     let candidate = snapshot.join("snapshot");
-                    restore_source(&base, &item.patch, &candidate)?;
-                    // ZIP deltas are all relative to today's checkout, but
-                    // replay and delivery need this revision's original diff.
-                    source::diff(
-                        original.as_ref().unwrap_or(&base),
-                        &candidate,
-                        &snapshot.join("changes.patch"),
-                    )?;
+                    let applied_simple = restore_source(&base, &item.patch, &candidate, true)?;
+                    let diff_against_base = original.as_deref().is_none_or(|p| p == base.as_path());
+                    if applied_simple && diff_against_base {
+                        let patch_dst = snapshot.join("changes.patch");
+                        fs::hard_link(&item.patch, &patch_dst)
+                            .or_else(|_| fs::copy(&item.patch, &patch_dst).map(|_| ()))?;
+                    } else {
+                        // ZIP deltas are all relative to today's checkout, but
+                        // replay and delivery need this revision's original diff.
+                        source::diff(
+                            original.as_ref().unwrap_or(&base),
+                            &candidate,
+                            &snapshot.join("changes.patch"),
+                        )?;
+                    }
                 }
             }
             Ok(())
         };
         let run_phase = |items: &[ImportRevJob]| -> Result<()> {
-            if items.len() > 1 {
-                std::thread::scope(|scope| -> Result<()> {
-                    let handles: Vec<_> = items
-                        .iter()
-                        .map(|item| scope.spawn(|| run_import_job(item)))
-                        .collect();
-                    for handle in handles {
-                        handle.join().expect("import revision worker panicked")?;
-                    }
-                    Ok(())
-                })
-            } else {
-                for item in items {
-                    run_import_job(item)?;
-                }
-                Ok(())
-            }
+            parallel_try_each_bounded(items, 2, 12, run_import_job)
         };
         // Restore historical baselines first because candidates may diff against them.
         run_phase(&base_jobs)?;
@@ -2574,6 +3194,199 @@ with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_DEFLATED) as z:
         assert!(!trees_differ(&a, &b)?);
         fs::write(b.join("f.txt"), b"diff")?;
         assert!(trees_differ(&a, &b)?);
+        Ok(())
+    }
+
+    #[test]
+    fn session_roundtrip_deduplicates_evidence_moves_sites_and_shares_snapshot_inodes() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root_path = tmp.path().canonicalize()?;
+        let checkout = root_path.join("checkout");
+        fs::create_dir(&checkout)?;
+        fs::write(checkout.join("picker.txt"), "line1\nline2\nDestination")?;
+        fs::write(checkout.join("unchanged.txt"), "keep me unchanged\n")?;
+        for args in [
+            vec!["init", "--quiet"],
+            vec!["add", "."],
+            vec![
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--quiet",
+                "--no-gpg-sign",
+                "-m",
+                "init",
+            ],
+        ] {
+            let status = Command::new("git")
+                .current_dir(&checkout)
+                .args(args)
+                .status()?;
+            assert!(status.success());
+        }
+
+        let src_store = Store::open(root_path.join("src_home"), 0)?;
+        let mut task = Task::new(
+            &json!({"name": "Session Perf", "brief": "Test roundtrip"}),
+            checkout.clone(),
+            String::new(),
+            String::new(),
+        )?;
+        let base_dir = src_store.working_copy(&task, &task.revisions[0]);
+        fs::create_dir_all(base_dir.parent().unwrap())?;
+        let manifest = source::capture(&checkout, &base_dir)?;
+        task.head = manifest.head.clone();
+        task.index = manifest.index.clone();
+        fs::write(
+            src_store.root(&task).join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+
+        // Create 5 distinct valid PNGs (>= 4 exercises parallel evidence verification)
+        // plus reuse the first PNG across multiple observations/revisions to exercise dedup.
+        let mut png_hashes = Vec::new();
+        for i in 0..5u8 {
+            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+            png.extend_from_slice(&[i; 64]);
+            let digest = src_store.put_image(&task, &png)?;
+            png_hashes.push((digest, png));
+        }
+
+        // Populate Current baseline preview site + observation.
+        let base_attempt = id();
+        let base_site = src_store.home.join("jobs").join(&base_attempt).join("site");
+        fs::create_dir_all(base_site.join("assets"))?;
+        fs::write(base_site.join("index.html"), b"<h1>Current</h1>")?;
+        fs::write(base_site.join("assets/app.js"), b"console.log('base');")?;
+        task.revisions[0].status = RevisionStatus::Ready;
+        task.revisions[0].attempt = Some(base_attempt.clone());
+        task.revisions[0].preview = Some("/index.html".into());
+        task.revisions[0].observe("capture", Some(png_hashes[0].0.clone()))?;
+
+        // Create 4 candidate revisions sharing base_id, with duplicate + unique evidence PNGs.
+        let base_rev_id = task.revisions[0].id.clone();
+        for i in 0..4usize {
+            let mut rev = Revision::draft(
+                format!("1{}", (b'a' + i as u8) as char),
+                Some(base_rev_id.clone()),
+            );
+            rev.base_id = Some(base_rev_id.clone());
+            let attempt = id();
+            rev.attempt = Some(attempt.clone());
+            rev.status = RevisionStatus::Ready;
+            rev.preview = Some("/index.html".into());
+
+            let archive_dir = src_store.root(&task).join(&attempt);
+            fs::create_dir(&archive_dir)?;
+            let snap = archive_dir.join("snapshot");
+            source::copy_tree(&base_dir, &snap)?;
+            fs::write(
+                snap.join("picker.txt"),
+                format!("line1\nline2\nVariant_{i}"),
+            )?;
+            source::diff(&base_dir, &snap, &archive_dir.join("changes.patch"))?;
+
+            let rev_site = src_store.home.join("jobs").join(&attempt).join("site");
+            fs::create_dir_all(rev_site.join("assets"))?;
+            fs::write(rev_site.join("index.html"), format!("<h1>Var {i}</h1>"))?;
+            fs::write(
+                rev_site.join("assets/app.js"),
+                format!("console.log('var {i}');"),
+            )?;
+
+            // Duplicate png_hashes[0] on every revision + unique png_hashes[i + 1].
+            rev.observe("capture", Some(png_hashes[0].0.clone()))?;
+            rev.observe("capture", Some(png_hashes[i + 1].0.clone()))?;
+            task.revisions.push(rev);
+        }
+        src_store.insert(&task)?;
+
+        let exported = export_session(&src_store, &task)?;
+        let zip_path = PathBuf::from(arg(&exported, "path")?);
+        assert!(zip_path.is_file());
+
+        // Import into a completely separate store against the matching checkout.
+        let dst_store = Store::open(root_path.join("dst_home"), 0)?;
+        let imported = import_session(
+            &dst_store,
+            &json!({"path": zip_path, "trusted": true, "checkout": checkout}),
+        )?;
+        assert_eq!(imported.revisions.len(), 5);
+
+        let dst_base = dst_store.working_copy(&imported, &imported.revisions[0]);
+        let dst_base_unchanged_ino = fs::metadata(dst_base.join("unchanged.txt"))?.ino();
+        for (i, rev) in imported.revisions[1..].iter().enumerate() {
+            let attempt = rev.attempt.as_deref().expect("imported attempt");
+            let site_dir = dst_store.home.join("jobs").join(attempt).join("site");
+            assert_eq!(
+                fs::read_to_string(site_dir.join("index.html"))?,
+                format!("<h1>Var {i}</h1>")
+            );
+            assert_eq!(
+                fs::read_to_string(site_dir.join("assets/app.js"))?,
+                format!("console.log('var {i}');")
+            );
+            let snap_dir = dst_store.root(&imported).join(attempt).join("snapshot");
+            assert_eq!(
+                fs::read_to_string(snap_dir.join("picker.txt"))?,
+                format!("line1\nline2\nVariant_{i}")
+            );
+            assert_eq!(
+                fs::metadata(snap_dir.join("unchanged.txt"))?.ino(),
+                dst_base_unchanged_ino,
+                "immutable snapshot should hardlink unchanged files to base"
+            );
+            let patch_text = fs::read_to_string(
+                dst_store
+                    .root(&imported)
+                    .join(attempt)
+                    .join("changes.patch"),
+            )?;
+            assert!(patch_text.contains(&format!("+Variant_{i}")));
+        }
+
+        // All 5 unique evidence PNGs exist in dst_store root with exact bytes and non-exec mode.
+        for (digest, expected_png) in &png_hashes {
+            let img_path = dst_store.root(&imported).join(format!("{digest}.png"));
+            assert_eq!(fs::read(&img_path)?, *expected_png);
+            assert_eq!(fs::metadata(&img_path)?.mode() & 0o111, 0);
+        }
+
+        // Verify move_site rejects private files (like .env) for security parity.
+        let bad_site = root_path.join("bad_site");
+        fs::create_dir(&bad_site)?;
+        fs::write(bad_site.join(".env"), b"SECRET=1")?;
+        let bad_dst = root_path.join("bad_site_dst");
+        assert!(move_site(&bad_site, &bad_dst).is_err());
+        assert!(!bad_dst.exists());
+
+        // Verify restore_source falls back to git apply cleanly for added/deleted/mode files.
+        let mod_base = root_path.join("mod_base");
+        let mod_target = root_path.join("mod_target");
+        fs::create_dir(&mod_base)?;
+        fs::write(mod_base.join("a.txt"), b"hello\nworld\n")?;
+        fs::write(mod_base.join("remove.txt"), b"bye\n")?;
+        source::copy_tree(&mod_base, &mod_target)?;
+        fs::write(mod_target.join("a.txt"), b"hello\nrust\n")?;
+        fs::remove_file(mod_target.join("remove.txt"))?;
+        fs::write(mod_target.join("added.txt"), b"new file")?;
+        let complex_patch = root_path.join("complex.patch");
+        source::diff(&mod_base, &mod_target, &complex_patch)?;
+        let restored_parent = root_path.join("restored_complex");
+        fs::create_dir(&restored_parent)?;
+        let restored_dir = restored_parent.join("out");
+        assert!(!restore_source(
+            &mod_base,
+            &complex_patch,
+            &restored_dir,
+            true
+        )?);
+        assert_eq!(fs::read(restored_dir.join("a.txt"))?, b"hello\nrust\n");
+        assert!(!restored_dir.join("remove.txt").exists());
+        assert_eq!(fs::read(restored_dir.join("added.txt"))?, b"new file");
         Ok(())
     }
 }

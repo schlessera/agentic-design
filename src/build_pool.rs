@@ -150,6 +150,13 @@ impl WorkerHandle {
             slot_dir.join("tsconfig.json"),
             br#"{"files":[],"include":[]}"#,
         )?;
+        let compile_cache_dir = cache_root.join("node-compile-cache");
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&compile_cache_dir);
+        let compile_cache_dir =
+            std::path::absolute(&compile_cache_dir).unwrap_or(compile_cache_dir);
         let mut cmd = Command::new("node");
         cmd.env_clear();
         for key in ["PATH", "HOME", "TMPDIR", "PLAYWRIGHT_BROWSERS_PATH"] {
@@ -159,6 +166,7 @@ impl WorkerHandle {
         }
         cmd.env("STORYBOOK_PROJECT_ROOT", src_dir)
             .env("DESIGN_PREVIEW_CACHE", cache_root)
+            .env("NODE_COMPILE_CACHE", &compile_cache_dir)
             .arg("--experimental-strip-types")
             .arg(crate::runtime::worker("adapters/explorers/worker.ts"))
             .current_dir(slot_dir)
@@ -296,6 +304,32 @@ impl WorkerHandle {
         }
     }
 
+    #[cfg(test)]
+    fn ping_sync(&self, timeout: Duration) -> Result<bool> {
+        let req_id = crate::model::id();
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap().insert(req_id.clone(), tx);
+        let payload = json!({
+            "id": req_id,
+            "op": "ping",
+        });
+        if let Err(err) = self.write_line(&payload.to_string()) {
+            self.pending.lock().unwrap().remove(&req_id);
+            return Err(err);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(res) => {
+                let msg = res?;
+                Ok(msg["ok"] == true && msg["result"]["pong"] == true)
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.pending.lock().unwrap().remove(&req_id);
+                bail!("Ping timed out");
+            }
+            Err(RecvTimeoutError::Disconnected) => Err(anyhow::Error::new(WorkerClosed)),
+        }
+    }
+
     fn kill(&self) {
         self.closed.store(true, Ordering::SeqCst);
         *self.stdin.lock().unwrap() = None;
@@ -316,6 +350,9 @@ struct Slot {
     /// Edits already in `src` that no successful build has used yet.
     unbuilt: SyncChanges,
     worker: Option<Arc<WorkerHandle>>,
+    /// True only for a freshly pre-spawned worker that has never executed a
+    /// `build` or `preload` (so it has never imported project files or `node_modules`).
+    worker_clean: bool,
     last_signature: Option<String>,
 }
 
@@ -328,6 +365,7 @@ impl Slot {
             synced: HashSet::new(),
             unbuilt: SyncChanges::default(),
             worker: None,
+            worker_clean: false,
             last_signature: None,
         }
     }
@@ -336,6 +374,7 @@ impl Slot {
         if let Some(w) = self.worker.take() {
             w.kill();
         }
+        self.worker_clean = false;
         self.last_signature = None;
     }
 }
@@ -343,6 +382,7 @@ impl Slot {
 struct SlotEntry {
     busy: bool,
     hot: bool,
+    warming: bool,
     last_build_ms: Option<u64>,
     slot: Arc<Mutex<Slot>>,
 }
@@ -486,6 +526,203 @@ impl BuildPool {
         }
     }
 
+    /// Pre-create, pre-sync, and pre-spawn `slot-0` on `task.bind` (`baseline: false`).
+    /// Restores cached dependencies and preloads the bundler if available; otherwise
+    /// keeps a clean pre-spawned worker ready (after a lightweight `ping`) without
+    /// ever invoking a package installer.
+    pub fn warmup_cold_slot(
+        &self,
+        home: &Path,
+        checkout: &Path,
+        snapshot: &Path,
+        scope: Option<&Scope>,
+        story: &str,
+        options: &Value,
+    ) {
+        if options["staticPackage"] == true || self.shutting_down.load(Ordering::Relaxed) {
+            return;
+        }
+        let pool_gen = self.generation.load(Ordering::SeqCst);
+        let aborted = || {
+            self.shutting_down.load(Ordering::SeqCst)
+                || self.generation.load(Ordering::SeqCst) != pool_gen
+        };
+        let cache_root = home.join("cache");
+        let workspaces_dir = cache_root.join("workspaces");
+        let ws_key = workspace_key(checkout, scope, options);
+        let ws_dir = workspaces_dir.join(&ws_key);
+        let Ok(deps_fp) = deps_fingerprint(snapshot, scope, options) else {
+            return;
+        };
+        let worker_sig = worker_signature(&deps_fp, story, options);
+        let keep_generated = options["previewSettings"]["prepare"].is_object();
+        let Ok(snap_root) = snapshot.canonicalize() else {
+            return;
+        };
+
+        if !has_cached_deps(&cache_root, &deps_fp)
+            && self
+                .wait_deps_snapshot(&deps_fp, None, Some(pool_gen))
+                .is_err()
+        {
+            return;
+        }
+        if aborted() {
+            return;
+        }
+
+        let (slot_arc, evicted) = {
+            let mut inner = self.inner.lock().unwrap();
+            if aborted() {
+                return;
+            }
+            if inner
+                .slots
+                .get(&ws_key)
+                .is_some_and(|list| !list.is_empty())
+            {
+                return;
+            }
+            let dir = ws_dir.join("slot-0");
+            let slot = Arc::new(Mutex::new(Slot::new(dir)));
+            inner
+                .slots
+                .entry(ws_key.clone())
+                .or_default()
+                .push(SlotEntry {
+                    busy: true,
+                    hot: false,
+                    warming: true,
+                    last_build_ms: None,
+                    slot: slot.clone(),
+                });
+            let evicted = inner.evict(&workspaces_dir);
+            (slot, evicted)
+        };
+        for path in evicted {
+            let _ = fs::remove_dir_all(path);
+        }
+
+        struct Release<'a> {
+            pool: &'a BuildPool,
+            key: &'a str,
+            hot_update: Option<(bool, Option<u64>)>,
+        }
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                let mut inner = self.pool.inner.lock().unwrap();
+                if let Some(list) = inner.slots.get_mut(self.key)
+                    && let Some(entry) = list.first_mut()
+                {
+                    if let Some((hot, ms)) = self.hot_update {
+                        entry.hot = hot;
+                        entry.last_build_ms = ms;
+                    }
+                    entry.warming = false;
+                    entry.busy = false;
+                }
+                drop(inner);
+                self.pool.ready.notify_all();
+            }
+        }
+        let mut release = Release {
+            pool: self,
+            key: &ws_key,
+            hot_update: Some((false, None)),
+        };
+
+        if aborted() {
+            return;
+        }
+        let mut slot = slot_arc.lock().unwrap();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(&slot.src).is_err() {
+            return;
+        }
+        mark_used(&ws_dir);
+
+        let previous = std::mem::take(&mut slot.synced);
+        let Ok((synced, _)) = sync_tree(&snap_root, &slot.src, scope, &previous, keep_generated)
+        else {
+            slot.reset_worker();
+            return;
+        };
+        slot.synced = synced;
+        slot.unbuilt = SyncChanges::default();
+        if aborted() {
+            return;
+        }
+
+        let deps_marker = slot.dir.join(".deps-ready");
+        let symlink_marker = slot.dir.join(".deps-symlinked");
+        let mut deps_ready = slot_deps_ready(&cache_root, &slot.dir, &slot.src, &deps_fp);
+        if !deps_ready
+            && let Some(kind) = restore_deps_from_cache_or_peer(
+                &cache_root,
+                &ws_dir,
+                &slot.dir,
+                &slot.src,
+                &deps_fp,
+            )
+        {
+            let marker_ok = match kind {
+                DepsRestore::FromCache => {
+                    fs::write(&symlink_marker, &deps_fp).is_ok()
+                        && fs::write(&deps_marker, &deps_fp).is_ok()
+                }
+                DepsRestore::FromPeer => {
+                    remove_if_exists(&symlink_marker).is_ok()
+                        && fs::write(&deps_marker, &deps_fp).is_ok()
+                }
+            };
+            deps_ready = marker_ok;
+        }
+        if aborted() {
+            return;
+        }
+
+        slot.reset_worker();
+        let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
+            return;
+        };
+        if deps_ready {
+            let Ok(warm) =
+                worker.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
+            else {
+                worker.kill();
+                return;
+            };
+            if aborted() {
+                worker.kill();
+                return;
+            }
+            slot.worker = Some(worker);
+            slot.worker_clean = false;
+            slot.last_signature = Some(worker_sig);
+            slot.unbuilt = SyncChanges::default();
+            release.hot_update = Some((warm, warm.then_some(30)));
+        } else {
+            if worker
+                .write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string())
+                .is_err()
+                || aborted()
+            {
+                worker.kill();
+                return;
+            }
+            slot.worker = Some(worker);
+            slot.worker_clean = true;
+            slot.last_signature = Some(worker_sig);
+            slot.unbuilt = SyncChanges::default();
+            release.hot_update = Some((false, None));
+        }
+        if aborted() {
+            slot.reset_worker();
+            release.hot_update = Some((false, None));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn warmup_slots(
         &self,
@@ -563,6 +800,7 @@ impl BuildPool {
                 list.push(SlotEntry {
                     busy: true,
                     hot: false,
+                    warming: false,
                     last_build_ms: None,
                     slot: slot.clone(),
                 });
@@ -679,6 +917,7 @@ impl BuildPool {
                 return;
             }
             slot.worker = Some(worker);
+            slot.worker_clean = false;
             slot.last_signature = Some(worker_sig.clone());
             slot.unbuilt = SyncChanges::default();
             release.hot_update = Some((warm, warm.then_some(30)));
@@ -838,11 +1077,13 @@ impl BuildPool {
                 return Ok((idx, slot));
             }
             // Priority 2: if a fast hot slot (e.g. warm 35ms Storybook / 100ms Histoire)
-            // is busy, briefly wait for it rather than cold-booting a 1s+ peer worker.
+            // is busy, or the sole slot is finishing its cold-task warmup, briefly wait
+            // for it rather than cold-booting a 1s+ peer worker.
             let fast_hot_busy = list.iter().any(|e| {
                 e.busy && e.hot && e.last_build_ms.is_some_and(|ms| ms <= FAST_HOT_BUILD_MS)
             });
-            if fast_hot_busy {
+            let sole_slot_warming = list.len() == 1 && list[0].busy && list[0].warming;
+            if fast_hot_busy || sole_slot_warming {
                 let remaining = HOT_SLOT_WAIT_BUDGET.saturating_sub(wait_started.elapsed());
                 if !remaining.is_zero() {
                     let (guard, _) = self.ready.wait_timeout(inner, remaining).unwrap();
@@ -868,6 +1109,7 @@ impl BuildPool {
                 list.push(SlotEntry {
                     busy: true,
                     hot: false,
+                    warming: false,
                     last_build_ms: None,
                     slot: slot.clone(),
                 });
@@ -1056,21 +1298,27 @@ impl BuildPool {
             remove_node_modules_dirs(&slot.src)?;
         }
 
-        let needs_restart = !skip_install
-            || changes.all
-            || changes.config_changed
-            || slot.last_signature.as_deref() != Some(worker_sig.as_str())
-            || slot
-                .worker
-                .as_ref()
-                .is_none_or(|w| w.closed.load(Ordering::SeqCst));
+        let worker_alive = slot
+            .worker
+            .as_ref()
+            .is_some_and(|w| !w.closed.load(Ordering::SeqCst));
+        let clean_worker = worker_alive && slot.worker_clean;
+        let needs_restart = !worker_alive
+            || (!clean_worker
+                && (!skip_install
+                    || changes.all
+                    || changes.config_changed
+                    || slot.last_signature.as_deref() != Some(worker_sig.as_str())));
         if needs_restart {
             slot.reset_worker();
         }
-        let fresh_worker = slot.worker.is_none();
+        let fresh_worker = slot.worker.is_none() || clean_worker;
+        // Once a build starts on this worker, it may import project files and
+        // `node_modules` and can no longer be treated as clean.
+        slot.worker_clean = false;
         if fresh_worker {
-            // A new worker reads every file as it is now. Only edits made after
-            // this build can leave something stale in it.
+            // A new or freshly pre-spawned worker reads every file as it is now.
+            // Only edits made after this build can leave something stale in it.
             slot.unbuilt = SyncChanges::default();
         }
         let changes_payload = json!({
@@ -2828,6 +3076,103 @@ mod tests {
                 assert_eq!(slot.last_signature.as_deref(), Some(expected_sig.as_str()));
                 assert!(slot.worker.is_some());
             }
+        }
+        pool.clear();
+        assert!(pool.inner.lock().unwrap().slots.is_empty());
+    }
+
+    #[test]
+    fn warmup_cold_slot_spawns_clean_worker_without_deps_and_uses_compile_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cache = home.join("cache");
+        let checkout = tmp.path().join("repo");
+        let snapshot = tmp.path().join("snap");
+        fs::create_dir_all(snapshot.join("src")).unwrap();
+        fs::write(snapshot.join("package.json"), r#"{"name":"cold-demo"}"#).unwrap();
+        fs::write(
+            snapshot.join("src/App.jsx"),
+            "export default () => 'cold'\n",
+        )
+        .unwrap();
+
+        let options = json!({"explorer": "app"});
+        let ws_key = workspace_key(&checkout, None, &options);
+        let deps_fp = deps_fingerprint(&snapshot, None, &options).unwrap();
+        let expected_sig = worker_signature(&deps_fp, "auto", &options);
+
+        let pool = BuildPool::default();
+        // Static packages skip cold slot warmup.
+        let static_opts = json!({"explorer": "app", "staticPackage": true});
+        pool.warmup_cold_slot(&home, &checkout, &snapshot, None, "auto", &static_opts);
+        assert!(pool.inner.lock().unwrap().slots.is_empty());
+
+        // Brand-new cold repo (no cached deps): creates slot-0, syncs snapshot,
+        // creates private NODE_COMPILE_CACHE under home/cache, and keeps a clean worker.
+        pool.warmup_cold_slot(&home, &checkout, &snapshot, None, "auto", &options);
+        let compile_cache_dir = cache.join("node-compile-cache");
+        assert!(compile_cache_dir.is_dir());
+        assert_eq!(
+            fs::metadata(&compile_cache_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+
+        let first_worker = {
+            let inner = pool.inner.lock().unwrap();
+            let list = inner.slots.get(&ws_key).unwrap();
+            assert_eq!(list.len(), 1);
+            let entry = &list[0];
+            assert!(!entry.busy);
+            assert!(!entry.warming);
+            assert!(!entry.hot);
+            let slot = entry.slot.lock().unwrap();
+            assert!(slot.src.join("src/App.jsx").is_file());
+            assert!(slot.synced.contains(&PathBuf::from("src/App.jsx")));
+            assert!(!slot_deps_ready(&cache, &slot.dir, &slot.src, &deps_fp));
+            assert!(slot.worker_clean);
+            assert_eq!(slot.last_signature.as_deref(), Some(expected_sig.as_str()));
+            slot.worker.as_ref().unwrap().clone()
+        };
+        assert!(first_worker.ping_sync(Duration::from_secs(10)).unwrap());
+
+        // Repeated warmup_cold_slot is a no-op once slot-0 exists and preserves worker_clean.
+        pool.warmup_cold_slot(&home, &checkout, &snapshot, None, "auto", &options);
+        {
+            let inner = pool.inner.lock().unwrap();
+            let list = inner.slots.get(&ws_key).unwrap();
+            assert_eq!(list.len(), 1);
+            let mut slot = list[0].slot.lock().unwrap();
+            assert!(Arc::ptr_eq(slot.worker.as_ref().unwrap(), &first_worker));
+            assert!(slot.worker_clean);
+            // Resetting the worker always clears worker_clean and last_signature.
+            slot.reset_worker();
+            assert!(slot.worker.is_none());
+            assert!(!slot.worker_clean);
+            assert!(slot.last_signature.is_none());
+        }
+        pool.clear();
+        assert!(pool.inner.lock().unwrap().slots.is_empty());
+
+        // With cached deps present, warmup_cold_slot restores deps, preloads, and marks worker_clean = false.
+        let donor = tmp.path().join("donor");
+        fs::create_dir_all(donor.join("node_modules/react")).unwrap();
+        fs::write(donor.join("node_modules/react/index.js"), "export {}\n").unwrap();
+        snapshot_deps_to_cache(&cache, &donor, &deps_fp).unwrap();
+
+        pool.warmup_cold_slot(&home, &checkout, &snapshot, None, "auto", &options);
+        {
+            let inner = pool.inner.lock().unwrap();
+            let list = inner.slots.get(&ws_key).unwrap();
+            assert_eq!(list.len(), 1);
+            let slot = list[0].slot.lock().unwrap();
+            assert!(slot_deps_ready(&cache, &slot.dir, &slot.src, &deps_fp));
+            assert!(slot.worker.is_some());
+            assert!(!slot.worker_clean);
+            assert_eq!(slot.last_signature.as_deref(), Some(expected_sig.as_str()));
         }
         pool.clear();
         assert!(pool.inner.lock().unwrap().slots.is_empty());

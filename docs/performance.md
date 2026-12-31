@@ -223,3 +223,30 @@ Building on the core pipeline above, Round-2 optimizations specifically target t
 
 6. **Pure-Rust Fast ZIP Packing & Unpacking (`artifact_export_html`, `session_export_zip`, `session_import_zip`, `archive.import`)**
    - Archive packing and unpacking in [`src/portable.rs`](../src/portable.rs) run natively in pure Rust rather than spawning a Python `zipfile` subprocess, removing interpreter startup and pipe overhead while preserving all path-normalization, traversal, symlink, size-limit, and SHA-256 `checksums.json` integrity checks.
+
+---
+
+## Round-3 Deep-Pipeline Optimizations
+
+Round-3 eliminates remaining CPU, I/O, browser, and subprocess overhead across the preview server, worker boot, archive roundtrips, explorer bundles, Chromium capture, and source/refresh paths:
+
+1. **Immutable Preview RAM Cache ([`src/server.rs`](../src/server.rs))**
+   - Published preview assets (`jobs/<attempt>/site`) are served through a bounded in-memory cache (`16 MiB` total, `2 MiB` per file, `4,096` entries) deduplicated by `(dev, ino, len, mtime)` with pre-injected `/__design-bridge.js` HTML and immutable cache headers, cutting repeated disk reads and syscalls when Chromium captures multiple viewports/themes or exports multi-tile boards.
+
+2. **`NODE_COMPILE_CACHE` & `task.bind` Standby Worker Warmup ([`src/build_pool.rs`](../src/build_pool.rs), [`src/render_pool.rs`](../src/render_pool.rs), [`src/api/tasks.rs`](../src/api/tasks.rs))**
+   - Both persistent build workers and the `RenderPool` Chromium daemon share a private `NODE_COMPILE_CACHE` directory under `DESIGN_HOME/cache/node-compile-cache`, accelerating V8 bytecode compilation for TypeScript workers and Vite/Storybook/Histoire modules across cold starts.
+   - `task.bind` (`baseline: false`) proactively pre-creates, syncs, and boots a clean standby `slot-0` worker in the background (without invoking a package installer), hiding Node/worker boot latency before the first `preview.build`.
+
+3. **Dev-Build `sha2` Optimization & Fast `session.import` ([`Cargo.toml`](../Cargo.toml), [`src/portable.rs`](../src/portable.rs))**
+   - `[profile.dev.package.sha2] opt-level = 3` removes unoptimized SHA-256 bottlenecks in debug binaries used by local development and default `npm run bench`.
+   - [`src/portable.rs`](../src/portable.rs) accelerates `session.export` and `session.import` with slice-by-8 IEEE CRC-32, bounded parallel file extraction/hashing, verified in-place site directory moves (`move_site`) and hardlinked tree copies instead of full recursive byte copies, and deduplicated evidence/checksum verification.
+
+4. **Exact Static `modulepreload` Pruning & Parallel Explorer Static Copy ([`adapters/explorers/fast.ts`](../adapters/explorers/fast.ts))**
+   - `__vendor/` pre-bundling computes the exact transitive static-import graph per entry chunk so `<link rel="modulepreload">` tags only preload statically reachable vendor chunks—keeping lazy dynamic-import chunks (such as Histoire's large JSON editor) out of the critical first-paint path—while copying static explorer assets in parallel.
+
+5. **Fused CDP Replay, Foundations & Pipelined Emulation ([`scripts/render.ts`](../scripts/render.ts), [`scripts/portable.ts`](../scripts/portable.ts))**
+   - [`scripts/render.ts`](../scripts/render.ts) pipelines CDP emulation and navigation commands in FIFO order, fuses state replay, image/font settling, animation freeze, error checks, and foundation extraction into a single post-load evaluation roundtrip (`REPLAY_POST_FN`), and right-sizes spare browser contexts per slot for concurrent captures and portable board exports.
+
+6. **Single-Pass Delta `task.refresh` & Streamlined Git/Filesystem Source Core ([`src/refresh.rs`](../src/refresh.rs), [`src/source.rs`](../src/source.rs))**
+   - `task.refresh` probes the checkout once (`source::probe_refresh`), materializes the new baseline snapshot by hardlinking unchanged files directly from the previous immutable baseline snapshot (`source::materialize_refresh_unverified`), overlaps snapshot verification with `packages::plan`, and writes/syncs `manifest.json` concurrently with the parallel tile builds—cutting `git` subprocess spawns on a refresh from 19 down to 3 (and 7 down to 1 when unchanged) while preserving exact race/conflict/branch-change rejection.
+   - [`src/source.rs`](../src/source.rs) combines `git ls-files --stage` and `ls-files --cached --others` into a single `ls-files -t --cached --stage --others --exclude-standard -z` call, combines `rev-parse --show-toplevel --verify HEAD`, uses fast loose-ref/detached `HEAD` + raw `.git/index` checks with automatic Git fallback, shards `DIGEST_CACHE` across 16 locks, reuses thread-local 64 KiB I/O buffers in `digest_with_meta`/`stream_copy_and_hash`/`same_bytes`, short-circuits `check_submodules` when no submodules exist, avoids redundant `lstat` calls in `copy_tree`/`project`, and stages `source::diff` on the same filesystem so hardlinks succeed without cross-device copies.

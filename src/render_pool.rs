@@ -6,10 +6,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, fs,
     io::{BufRead, BufReader, Write},
-    os::unix::process::CommandExt,
-    path::Path,
+    os::unix::{fs::DirBuilderExt, process::CommandExt},
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -84,10 +84,18 @@ impl RenderDaemon {
 pub struct RenderPool {
     daemon: Arc<Mutex<Option<Arc<RenderDaemon>>>>,
     active: Mutex<HashMap<String, (String, Arc<RenderDaemon>)>>,
+    cache_dir: Mutex<Option<PathBuf>>,
     shutting_down: AtomicBool,
 }
 
 impl RenderPool {
+    pub fn set_home(&self, home: &Path) {
+        let mut guard = self.cache_dir.lock().unwrap();
+        if guard.is_none() {
+            *guard = Some(home.join("cache").join("node-compile-cache"));
+        }
+    }
+
     fn spawn(&self) -> Result<Arc<RenderDaemon>> {
         let mut guard = self.daemon.lock().unwrap();
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -104,6 +112,15 @@ impl RenderPool {
             if let Some(v) = std::env::var_os(key) {
                 cmd.env(key, v);
             }
+        }
+        if let Some(compile_cache_dir) = self.cache_dir.lock().unwrap().clone() {
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&compile_cache_dir);
+            let compile_cache_dir =
+                std::path::absolute(&compile_cache_dir).unwrap_or(compile_cache_dir);
+            cmd.env("NODE_COMPILE_CACHE", &compile_cache_dir);
         }
         cmd.arg("--experimental-strip-types")
             .arg(crate::runtime::worker("scripts/render.ts"))

@@ -1,13 +1,14 @@
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright'
 import { join } from 'node:path'
 import { availableParallelism } from 'node:os'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 import { selectedPreview, type Foundations, type Replay } from '../sdk/explorer.ts'
 import limits from './limits.json' with {type:'json'}
 
-const LAUNCH_ARGS = [
+export const LAUNCH_ARGS = [
   '--disable-gpu',
   '--disable-dev-shm-usage',
   '--disable-extensions',
@@ -21,6 +22,15 @@ const LAUNCH_ARGS = [
   '--no-first-run',
   '--disable-default-apps',
   '--disable-component-update',
+  '--disable-renderer-accessibility',
+  '--no-pings',
+  '--disable-breakpad',
+  '--disable-client-side-phishing-detection',
+  '--disable-domain-reliability',
+  '--disable-component-extensions-with-background-pages',
+  '--disable-hang-monitor',
+  '--disable-popup-blocking',
+  '--disable-prompt-on-repost',
   '--host-resolver-rules=MAP *.localhost 127.0.0.1',
   '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,PaintHolding,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
 ]
@@ -189,6 +199,7 @@ const FAST_CHECK_FN = `async function(opts) {
   if (!hasBody()) {
     await waitUntil(hasBody, 'Timed out waiting for preview content');
   }
+  if (opts.preReplay) return { status };
   if (document.fonts.status !== 'loaded') {
     await Promise.race([
       document.fonts.ready,
@@ -227,7 +238,60 @@ const FAST_CHECK_FN = `async function(opts) {
     const body = document.querySelector('iframe[data-design-histoire]')?.contentDocument ?? document;
     flags = opts.selectors.map(selector => !!body.querySelector(selector));
   }
-  return { status, err, flags };
+  let foundations;
+  if (opts.wantFoundations && !err && typeof window.__agenticFoundations === 'function') {
+    try { foundations = window.__agenticFoundations(); } catch {}
+  }
+  return { status, err, flags, foundations };
+}`
+
+const REPLAY_POST_FN = `async function(opts) {
+  const result = await window.__agenticReplay(opts.replay);
+  if (result !== true) return { replayError: String(result) };
+  const deadline = Date.now() + 15000;
+  if (document.fonts.status !== 'loaded') {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), Math.max(1, deadline - Date.now()))),
+    ]);
+  }
+  const pending = [...document.images].filter(el => el.loading !== 'lazy' && !el.complete);
+  if (pending.length) {
+    await Promise.race([
+      Promise.all(pending.map(img => new Promise(resolve => {
+        if (img.complete) return resolve();
+        img.addEventListener('load', () => resolve(), { once: true });
+        img.addEventListener('error', () => resolve(), { once: true });
+      }))),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), Math.max(1, deadline - Date.now()))),
+    ]);
+  }
+  if (opts.freezeAnimations) {
+    const css = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important}';
+    const inject = doc => {
+      if (!doc) return;
+      const anims = typeof doc.getAnimations === 'function' ? doc.getAnimations() : [];
+      const activeEl = doc.activeElement;
+      const focused = activeEl && activeEl !== doc.body && activeEl !== doc.documentElement;
+      if (!anims.length && !focused) return;
+      const style = doc.createElement('style');
+      style.textContent = css;
+      (doc.head || doc.documentElement)?.appendChild(style);
+    };
+    inject(document);
+    inject(document.querySelector('iframe[data-design-histoire]')?.contentDocument);
+  }
+  const err = document.body?.classList.contains('sb-show-errordisplay') ?? false;
+  let flags;
+  if (opts.wantControls) {
+    const body = document.querySelector('iframe[data-design-histoire]')?.contentDocument ?? document;
+    flags = opts.selectors.map(selector => !!body.querySelector(selector));
+  }
+  let foundations;
+  if (opts.wantFoundations && !err && typeof window.__agenticFoundations === 'function') {
+    try { foundations = window.__agenticFoundations(); } catch {}
+  }
+  return { err, flags, foundations };
 }`
 
 async function render(
@@ -308,128 +372,72 @@ async function render(
       }
       return ops
     }
+    const setup = emulateOps()
+    if (!blank?.pageEnabled) setup.push(cdp.send('Page.enable'))
+    // CDP executes commands in FIFO order on the session, so emulation
+    // and navigation can be pipelined without extra round-trip waits.
+    if (setup.length) {
+      await Promise.all([...setup, navigateCdp(context, cdp, url.href)])
+    } else {
+      await navigateCdp(context, cdp, url.href)
+    }
+    let check: { status?: number; err?: boolean; flags?: boolean[]; foundations?: Foundations }
+    try {
+      check = await evalCdp(
+        cdp,
+        `(${FAST_CHECK_FN})(${JSON.stringify({
+          isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
+          preReplay: needsReplay,
+          selectors: needsReplay ? [] : CONTROL_SELECTORS,
+          wantControls: !needsReplay && inspect,
+          freezeAnimations: !needsReplay && freezeAnimations,
+          wantFoundations: !needsReplay && Boolean(settings.foundations),
+        })})`,
+      )
+    } catch (error) {
+      throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
+    }
+    if (check.status && (check.status < 200 || check.status >= 300)) {
+      throw new Error('Preview did not load, HTTP ' + check.status)
+    }
+    let foundations = check.foundations
     if (!needsReplay) {
-      const setup = emulateOps()
-      if (!blank?.pageEnabled) setup.push(cdp.send('Page.enable'))
-      // CDP executes commands in FIFO order on the session, so emulation
-      // and navigation can be pipelined without extra round-trip waits.
-      if (setup.length) {
-        await Promise.all([...setup, navigateCdp(context, cdp, url.href)])
-      } else {
-        await navigateCdp(context, cdp, url.href)
-      }
-      let check: { status?: number; err?: boolean; flags?: boolean[] }
-      try {
-        check = await evalCdp(
-          cdp,
-          `(${FAST_CHECK_FN})(${JSON.stringify({
-            isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
-            selectors: CONTROL_SELECTORS, wantControls: inspect, freezeAnimations,
-          })})`,
-        )
-      } catch (error) {
-        throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
-      }
-      if (check.status && (check.status < 200 || check.status >= 300)) {
-        throw new Error('Preview did not load, HTTP ' + check.status)
-      }
       sbError = Boolean(check.err)
       if (check.flags) cachedFeatures = CONTROL_NAMES.filter((_,i) => check.flags?.[i] === true)
     } else {
-      const setup = emulateOps()
-      if (setup.length) await Promise.all(setup)
-      page.setDefaultTimeout(15000)
-      const response = await page.goto(url.href,{waitUntil:'domcontentloaded'})
-      if (!response?.ok()) throw new Error('Preview did not load, HTTP ' + response?.status())
+      const onPaused = ({ requestId }: { requestId: string }) => {
+        void cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+      }
+      cdp.on('Fetch.requestPaused', onPaused)
       try {
-        if (isStorybook) {
-          await page.locator('#storybook-root > *').first().waitFor({state:'attached'})
-          if (wantEffort) {
-            await page.locator('input[data-effort][value=high]').waitFor({state:'visible'})
-          }
-          if (wantPicker) {
-            await page.locator('[data-model-trigger][aria-expanded=true]').waitFor()
-            await page.locator('button[data-locked-action]').waitFor()
-          }
-        } else if (isHistoire) {
-          await page.locator('[data-histoire-runtime-content] .histoire-generic-render-story, .histoire-generic-render-story').first().waitFor()
-          if (hasDesignArgs) {
-            if (await page.locator('body').getAttribute('data-design-controls') !== 'applied') {
-              throw new Error(await page.locator('[role=status]').innerText())
-            }
-            await page.frameLocator('[data-design-histoire]').locator('.histoire-generic-render-story').first().waitFor()
-          }
-        }
-        if (wantSimSettings) {
-          const owner = hasDesignArgs ? page.frameLocator('[data-design-histoire]') : page
-          await owner.locator('[data-design-simulation="settings"]').waitFor()
-        }
-        const hasBody = await page.evaluate(() => !!document.body.innerText.trim() ||
-          !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe'))
-        if (!hasBody) {
-          await page.waitForFunction(() => !!document.body.innerText.trim() ||
-            !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe'))
-        }
         // Replays operate on existing controls. A script-triggered navigation
         // cannot stand in for the authorized local preview.
-        await page.route('**/*',route => route.request().isNavigationRequest() ? route.abort() : route.continue())
-        const result = await page.evaluate(request=>window.__agenticReplay(request),replay)
-        if (result !== true) throw new Error('Could not replay preview · ' + result)
-        const post = await evalCdp<{ err: boolean; flags?: boolean[] }>(
+        await cdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] })
+        const post = await evalCdp<{ err?: boolean; flags?: boolean[]; foundations?: Foundations; replayError?: string }>(
           cdp,
-          `(async (opts) => {
-            const deadline = Date.now() + 15000;
-            if (document.fonts.status !== 'loaded') {
-              await Promise.race([
-                document.fonts.ready,
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), Math.max(1, deadline - Date.now()))),
-              ]);
-            }
-            const pending = [...document.images].filter(el => el.loading !== 'lazy' && !el.complete);
-            if (pending.length) {
-              await Promise.race([
-                Promise.all(pending.map(img => new Promise(resolve => {
-                  if (img.complete) return resolve();
-                  img.addEventListener('load', () => resolve(), { once: true });
-                  img.addEventListener('error', () => resolve(), { once: true });
-                }))),
-                new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), Math.max(1, deadline - Date.now()))),
-              ]);
-            }
-            if (opts.freezeAnimations) {
-              const css = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important}';
-              const inject = doc => {
-                if (!doc) return;
-                const anims = typeof doc.getAnimations === 'function' ? doc.getAnimations() : [];
-                const activeEl = doc.activeElement;
-                const focused = activeEl && activeEl !== doc.body && activeEl !== doc.documentElement;
-                if (!anims.length && !focused) return;
-                const style = doc.createElement('style');
-                style.textContent = css;
-                (doc.head || doc.documentElement)?.appendChild(style);
-              };
-              inject(document);
-              inject(document.querySelector('iframe[data-design-histoire]')?.contentDocument);
-            }
-            const err = document.body?.classList.contains('sb-show-errordisplay') ?? false;
-            let flags;
-            if (opts.wantControls) {
-              const body = document.querySelector('iframe[data-design-histoire]')?.contentDocument ?? document;
-              flags = opts.selectors.map(selector => !!body.querySelector(selector));
-            }
-            return { err, flags };
-          })(${JSON.stringify({ selectors: CONTROL_SELECTORS, wantControls: inspect, freezeAnimations })})`,
+          `(${REPLAY_POST_FN})(${JSON.stringify({
+            replay,
+            selectors: CONTROL_SELECTORS,
+            wantControls: inspect,
+            freezeAnimations,
+            wantFoundations: Boolean(settings.foundations),
+          })})`,
         )
-        sbError = post.err
+        if (post.replayError !== undefined) throw new Error('Could not replay preview · ' + post.replayError)
+        sbError = Boolean(post.err)
         if (post.flags) cachedFeatures = CONTROL_NAMES.filter((_,i) => post.flags?.[i] === true)
+        foundations = post.foundations
       } catch (error) {
         throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
+      } finally {
+        cdp.off('Fetch.requestPaused', onPaused)
+        await cdp.send('Fetch.disable').catch(() => {})
       }
     }
     if (errors.length) throw new Error('The preview raised an error. ' + errors[0])
     if (sbError) throw new Error('Storybook reported a render error')
     if (settings.foundations) {
-      const data = await evalCdp<Foundations>(cdp, 'window.__agenticFoundations()')
+      const data = foundations ?? await evalCdp<Foundations>(cdp, 'window.__agenticFoundations()')
       await writeFile(destination,JSON.stringify(data))
     } else {
       const optimizeForSpeed = width * height <= 4_000_000
@@ -504,8 +512,8 @@ async function daemon() {
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   let refillScheduled = false
 
-  const targetSparesPerSlot = () => 3
-  const maxTotalPerSlot = () => 7
+  const targetSparesPerSlot = () => (scaled && slots.length < 3 ? 4 : 3)
+  const maxTotalPerSlot = () => (scaled && slots.length < 3 ? 8 : 7)
 
   const ensureScaled = () => {
     if (scaled || closing) return
@@ -820,23 +828,41 @@ async function daemon() {
   }
 }
 
-const [input, destination, json = '{}'] = process.argv.slice(2)
-if (input === '--daemon') {
-  await daemon()
-} else {
-  if (!input || !destination) throw new Error('Usage: render.ts URL PNG [SETTINGS_JSON|-]')
-  const settings = JSON.parse(json === '-' ? readFileSync(0,'utf8') : json) ?? {}
-  const browser = await chromium.launch({ args: LAUNCH_ARGS })
-  const deadline = setTimeout(()=>void browser.close(), limits.capture * 1000)
+const isMain = (() => {
+  if (!process.argv[1]) return false
   try {
-    if (input === '--batch') {
-      process.stdout.write(JSON.stringify(await batch(browser,destination,settings)))
-    } else {
-      const result = await render(browser,input,destination,settings)
-      if (!settings.foundations) process.stdout.write(result.url)
-    }
-  } finally {
-    clearTimeout(deadline)
-    await browser.close()
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return false
   }
+})()
+
+async function main() {
+  const [input, destination, json = '{}'] = process.argv.slice(2)
+  if (input === '--daemon') {
+    await daemon()
+  } else {
+    if (!input || !destination) throw new Error('Usage: render.ts URL PNG [SETTINGS_JSON|-]')
+    const settings = JSON.parse(json === '-' ? readFileSync(0,'utf8') : json) ?? {}
+    const browser = await chromium.launch({ args: LAUNCH_ARGS })
+    const deadline = setTimeout(()=>void browser.close(), limits.capture * 1000)
+    try {
+      if (input === '--batch') {
+        process.stdout.write(JSON.stringify(await batch(browser,destination,settings)))
+      } else {
+        const result = await render(browser,input,destination,settings)
+        if (!settings.foundations) process.stdout.write(result.url)
+      }
+    } finally {
+      clearTimeout(deadline)
+      await browser.close()
+    }
+  }
+}
+
+if (isMain) {
+  main().catch(error => {
+    console.error(error)
+    process.exit(1)
+  })
 }

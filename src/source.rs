@@ -5,11 +5,13 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
     sync::{
         LazyLock, Mutex, RwLock,
@@ -19,7 +21,53 @@ use std::{
 };
 
 const DIGEST_CACHE_LIMIT: usize = 65_536;
+const DIGEST_CACHE_SHARDS: usize = 16;
+const DIGEST_CACHE_SHARD_LIMIT: usize = DIGEST_CACHE_LIMIT / DIGEST_CACHE_SHARDS;
 const PARALLEL_THRESHOLD: usize = 16;
+
+struct CompareBufs(Box<[u8]>, Box<[u8]>);
+
+thread_local! {
+    static IO_BUF: RefCell<Box<[u8]>> = RefCell::new(vec![0u8; 64 * 1024].into_boxed_slice());
+    static COMPARE_BUFS: RefCell<CompareBufs> = RefCell::new(CompareBufs(
+        vec![0u8; 64 * 1024].into_boxed_slice(),
+        vec![0u8; 64 * 1024].into_boxed_slice(),
+    ));
+}
+
+fn with_io_buf<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+    IO_BUF.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            f(&mut buf)
+        } else {
+            let mut stack = [0u8; 16 * 1024];
+            f(&mut stack)
+        }
+    })
+}
+
+fn with_compare_bufs<R>(f: impl FnOnce(&mut [u8], &mut [u8]) -> R) -> R {
+    COMPARE_BUFS.with(|cell| {
+        if let Ok(mut bufs) = cell.try_borrow_mut() {
+            let CompareBufs(a, b) = &mut *bufs;
+            f(a, b)
+        } else {
+            let mut a = [0u8; 16 * 1024];
+            let mut b = [0u8; 16 * 1024];
+            f(&mut a, &mut b)
+        }
+    })
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FileMetaKey {
@@ -73,8 +121,13 @@ impl DigestKey {
     }
 }
 
-static DIGEST_CACHE: LazyLock<RwLock<HashMap<DigestKey, String>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static DIGEST_CACHE: LazyLock<[RwLock<HashMap<DigestKey, String>>; DIGEST_CACHE_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| RwLock::new(HashMap::new())));
+
+fn digest_shard(key: &DigestKey) -> &'static RwLock<HashMap<DigestKey, String>> {
+    let idx = ((key.ino ^ key.dev.rotate_left(7)) as usize) & (DIGEST_CACHE_SHARDS - 1);
+    &DIGEST_CACHE[idx]
+}
 
 fn unix_now_secs() -> Option<i64> {
     SystemTime::now()
@@ -90,13 +143,24 @@ fn is_cache_safe(meta: &fs::Metadata) -> bool {
     unix_now_secs().is_some_and(|now| meta.ctime() < now - 2)
 }
 
+fn lookup_cached_digest(meta: &fs::Metadata) -> Option<String> {
+    if !is_cache_safe(meta) {
+        return None;
+    }
+    let key = DigestKey::from_meta(meta);
+    digest_shard(&key)
+        .read()
+        .ok()
+        .and_then(|cache| cache.get(&key).cloned())
+}
+
 fn cache_digest_if_safe(pre: &fs::Metadata, post: &fs::Metadata, hex: &str) {
     let key = DigestKey::from_meta(pre);
     if key != DigestKey::from_meta(post) || !is_cache_safe(post) {
         return;
     }
-    if let Ok(mut cache) = DIGEST_CACHE.write() {
-        if cache.len() >= DIGEST_CACHE_LIMIT {
+    if let Ok(mut cache) = digest_shard(&key).write() {
+        if cache.len() >= DIGEST_CACHE_SHARD_LIMIT {
             cache.clear();
         }
         cache.insert(key, hex.to_owned());
@@ -279,14 +343,14 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-#[derive(Serialize, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct Manifest {
     pub head: String,
     pub index: String,
     files: BTreeMap<PathBuf, String>,
     /// Folders that belong to another repository. The preview reads their
     /// files. A design must not change them.
-    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     submodules: BTreeSet<PathBuf>,
 }
 
@@ -297,6 +361,21 @@ impl Manifest {
 
     pub(crate) fn files(&self) -> &BTreeMap<PathBuf, String> {
         &self.files
+    }
+
+    pub(crate) fn diff_files(&self, other: &Manifest) -> Vec<String> {
+        let mut changed = BTreeSet::new();
+        for (path, before) in &self.files {
+            if other.files.get(path) != Some(before) {
+                changed.insert(path.to_string_lossy().into_owned());
+            }
+        }
+        for path in other.files.keys() {
+            if !self.files.contains_key(path) {
+                changed.insert(path.to_string_lossy().into_owned());
+            }
+        }
+        changed.into_iter().collect()
     }
 
     pub fn has_nested_packages(&self) -> bool {
@@ -350,6 +429,100 @@ impl Manifest {
     }
 }
 
+fn git_dir_fast(root: &Path) -> Option<PathBuf> {
+    if std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || std::env::var_os("GIT_INDEX_FILE").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+    {
+        return None;
+    }
+    let dot_git = root.join(".git");
+    if !fs::symlink_metadata(&dot_git).ok()?.is_dir() {
+        return None;
+    }
+    if dot_git.join("reftable").exists() {
+        return None;
+    }
+    Some(dot_git)
+}
+
+fn is_oid_hex(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn head_and_branch_fast(root: &Path) -> Option<(String, String)> {
+    let git_dir = git_dir_fast(root)?;
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if is_oid_hex(trimmed) {
+        return Some((trimmed.to_owned(), "HEAD".to_owned()));
+    }
+    let refname = trimmed.strip_prefix("ref:")?.trim();
+    if !refname.starts_with("refs/")
+        || !Path::new(refname)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let oid_text = fs::read_to_string(git_dir.join(refname)).ok()?;
+    let oid = oid_text.trim();
+    is_oid_hex(oid).then(|| (oid.to_owned(), refname.to_owned()))
+}
+
+fn is_standard_checkout_root(root: &Path) -> bool {
+    let Some(git_dir) = git_dir_fast(root) else {
+        return false;
+    };
+    if root.canonicalize().ok().as_deref() != Some(root) {
+        return false;
+    }
+    let Ok(config) = fs::read_to_string(git_dir.join("config")) else {
+        return false;
+    };
+    let lower = config.to_ascii_lowercase();
+    !lower.contains("worktree") && !lower.contains("include")
+}
+
+pub(crate) fn branch_fast(root: &Path) -> Option<String> {
+    head_and_branch_fast(root).map(|(_, branch)| branch)
+}
+
+fn read_raw_index_fast(root: &Path) -> Option<Vec<u8>> {
+    let git_dir = git_dir_fast(root)?;
+    let index_path = git_dir.join("index");
+    if !fs::symlink_metadata(&index_path).ok()?.is_file() {
+        return None;
+    }
+    for entry in fs::read_dir(&git_dir).ok()? {
+        let Ok(entry) = entry else {
+            return None;
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("sharedindex."))
+        {
+            return None;
+        }
+    }
+    fs::read(index_path).ok()
+}
+
+fn rev_parse_top_and_head(root: &Path) -> Result<(PathBuf, String)> {
+    let raw = git(root, &["rev-parse", "--show-toplevel", "--verify", "HEAD"])?;
+    let text = String::from_utf8(raw)?;
+    let trimmed = text.strip_suffix('\n').unwrap_or(&text);
+    let (top, head) = trimmed
+        .rsplit_once('\n')
+        .context("Unexpected git rev-parse output")?;
+    Ok((
+        PathBuf::from(top.trim_end_matches('\r')),
+        head.trim().to_owned(),
+    ))
+}
+
 fn parse_staged(staged: &[u8]) -> Result<(String, BTreeSet<PathBuf>)> {
     let submodules = staged
         .split(|&b| b == 0)
@@ -362,7 +535,7 @@ fn parse_staged(staged: &[u8]) -> Result<(String, BTreeSet<PathBuf>)> {
             Ok(path.into())
         })
         .collect::<Result<_>>()?;
-    let index = format!("{:x}", Sha256::digest(staged));
+    let index = hex_digest(&Sha256::digest(staged));
     Ok((index, submodules))
 }
 
@@ -401,11 +574,12 @@ fn list(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     )?;
     for raw in names.split(|&v| v == 0).filter(|v| !v.is_empty()) {
         let path = dir.join(std::str::from_utf8(raw).context("Non-UTF8 path in checkout")?);
-        match fs::symlink_metadata(root.join(&path)) {
+        let full = root.join(&path);
+        match fs::symlink_metadata(&full) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {} // unstaged deletion
             Err(e) => return Err(e.into()),
             Ok(meta) if !meta.is_dir() => files.push(path),
-            Ok(_) if raw.ends_with(b"/") || !root.join(&path).join(".git").exists() => {}
+            Ok(_) if raw.ends_with(b"/") || !full.join(".git").exists() => {}
             Ok(_) => list(root, &path, files)
                 .with_context(|| format!("Reading submodule {}", path.display()))?,
         }
@@ -413,15 +587,79 @@ fn list(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+/// Read both the exact stage index (for `index` digest and `submodules`) and
+/// the working-tree + untracked file list in one `git ls-files` invocation.
+fn list_with_stage(root: &Path) -> Result<(String, BTreeSet<PathBuf>, Vec<PathBuf>)> {
+    let raw = git(
+        root,
+        &[
+            "ls-files",
+            "-t",
+            "--cached",
+            "--stage",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ],
+    )?;
+    let mut sha = Sha256::new();
+    let mut submodules = BTreeSet::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for row in raw.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        ensure!(
+            row.len() >= 3 && row[1] == b' ',
+            "Invalid Git ls-files entry"
+        );
+        let tag = row[0];
+        let rest = &row[2..];
+        let raw_path = if tag == b'?' {
+            rest
+        } else {
+            sha.update(rest);
+            sha.update([0u8]);
+            let (meta_part, path_part) = std::str::from_utf8(rest)
+                .context("Non-UTF8 path in checkout")?
+                .split_once('\t')
+                .context("Invalid Git index")?;
+            if meta_part.starts_with("160000 ") {
+                submodules.insert(PathBuf::from(path_part));
+            }
+            path_part.as_bytes()
+        };
+        let path_str = std::str::from_utf8(raw_path).context("Non-UTF8 path in checkout")?;
+        if files.last().is_some_and(|p| p.as_os_str() == path_str) {
+            continue;
+        }
+        let path = PathBuf::from(path_str);
+        let full = root.join(&path);
+        match fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {} // unstaged deletion
+            Err(e) => return Err(e.into()),
+            Ok(meta) if !meta.is_dir() => files.push(path),
+            Ok(_) if raw_path.ends_with(b"/") || !full.join(".git").exists() => {}
+            Ok(_) => list(root, &path, &mut files)
+                .with_context(|| format!("Reading submodule {}", path.display()))?,
+        }
+    }
+    // During a merge conflict Git lists each version of a file.
+    files.sort_unstable();
+    files.dedup();
+    Ok((hex_digest(&sha.finalize()), submodules, files))
+}
+
 /// Reject a design that changes a submodule. `manifest` is the stored record
 /// of the source that the design started from.
 pub fn check_submodules(manifest: &Path, base: &Path, result: &Path) -> Result<()> {
+    let bytes = fs::read(manifest)?;
+    if bytes.starts_with(b"{") && !bytes.windows(12).any(|w| w == b"\"submodules\"") {
+        return Ok(());
+    }
     #[derive(Deserialize)]
     struct Stored {
         #[serde(default)]
         submodules: BTreeSet<PathBuf>,
     }
-    let stored: Stored = serde_json::from_slice(&fs::read(manifest)?)?;
+    let stored: Stored = serde_json::from_slice(&bytes)?;
     for path in stored.submodules {
         let mut changed = Vec::new();
         diff_paths(base, result, &path, &mut changed)?;
@@ -440,7 +678,7 @@ pub(crate) fn digest_with_meta(path: &Path, meta: &fs::Metadata) -> Result<Strin
     let safe = is_cache_safe(meta);
     if safe {
         let key = DigestKey::from_meta(meta);
-        if let Ok(cache) = DIGEST_CACHE.read()
+        if let Ok(cache) = digest_shard(&key).read()
             && let Some(hit) = cache.get(&key)
         {
             return Ok(hit.clone());
@@ -448,15 +686,17 @@ pub(crate) fn digest_with_meta(path: &Path, meta: &fs::Metadata) -> Result<Strin
     }
     let mut file = fs::File::open(path)?;
     let mut sha = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    with_io_buf(|buf| -> io::Result<()> {
+        loop {
+            let n = file.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
         }
-        sha.update(&buf[..n]);
-    }
-    let hex = format!("{:x}", sha.finalize());
+        Ok(())
+    })?;
+    let hex = hex_digest(&sha.finalize());
     if safe && let Ok(post_meta) = file.metadata() {
         cache_digest_if_safe(meta, &post_meta, &hex);
     }
@@ -471,53 +711,60 @@ pub fn digest(path: &Path) -> Result<String> {
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     let mut fa = fs::File::open(a)?;
     let mut fb = fs::File::open(b)?;
-    let mut ba = [0u8; 64 * 1024];
-    let mut bb = [0u8; 64 * 1024];
-    loop {
-        let na = fa.read(&mut ba)?;
-        if na == 0 {
-            return Ok(fb.read(&mut bb[..1])? == 0);
-        }
-        let mut read_b = 0;
-        while read_b < na {
-            let nb = fb.read(&mut bb[read_b..na])?;
-            if nb == 0 {
+    with_compare_bufs(|ba, bb| -> Result<bool> {
+        loop {
+            let na = fa.read(ba)?;
+            if na == 0 {
+                return Ok(fb.read(&mut bb[..1])? == 0);
+            }
+            let mut read_b = 0;
+            while read_b < na {
+                let nb = fb.read(&mut bb[read_b..na])?;
+                if nb == 0 {
+                    return Ok(false);
+                }
+                read_b += nb;
+            }
+            if ba[..na] != bb[..na] {
                 return Ok(false);
             }
-            read_b += nb;
         }
-        if ba[..na] != bb[..na] {
-            return Ok(false);
-        }
-    }
+    })
+}
+
+fn check_component_name(name: &OsStr, path: &Path) -> Result<()> {
+    let name = name.to_string_lossy();
+    ensure!(
+        name != ".git"
+            && name != "node_modules"
+            && name != ".env"
+            && (!name.starts_with(".env.")
+                || name.ends_with(".example")
+                || name.ends_with(".sample")),
+        "Remove private or generated file from the preview inputs: {}",
+        path.display()
+    );
+    Ok(())
 }
 
 pub(crate) fn check_path(path: &Path) -> Result<()> {
     for component in path.components() {
-        let std::path::Component::Normal(name) = component else {
+        let Component::Normal(name) = component else {
             bail!("Unsafe path {}", path.display())
         };
-        let name = name.to_string_lossy();
-        ensure!(
-            name != ".git"
-                && name != "node_modules"
-                && name != ".env"
-                && (!name.starts_with(".env.")
-                    || name.ends_with(".example")
-                    || name.ends_with(".sample")),
-            "Remove private or generated file from the preview inputs: {}",
-            path.display()
-        );
+        check_component_name(name, path)?;
     }
     Ok(())
 }
 
-fn check_canonical_parents(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
+fn check_canonical_parents<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> HashSet<PathBuf> {
     let mut ok_dirs = HashSet::new();
     if root.canonicalize().ok().as_deref() != Some(root) {
         return ok_dirs;
     }
-    ok_dirs.insert(PathBuf::new());
     let mut checked: HashMap<PathBuf, bool> = HashMap::new();
     checked.insert(PathBuf::new(), true);
     fn verify_dir(root: &Path, rel: &Path, checked: &mut HashMap<PathBuf, bool>) -> bool {
@@ -546,11 +793,12 @@ fn check_canonical_parents(root: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     for path in paths {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
-            && verify_dir(root, parent, &mut checked)
+            && !checked.contains_key(parent)
         {
-            ok_dirs.insert(parent.to_path_buf());
+            verify_dir(root, parent, &mut checked);
         }
     }
+    ok_dirs.extend(checked.into_iter().filter_map(|(k, v)| v.then_some(k)));
     ok_dirs
 }
 
@@ -576,18 +824,22 @@ fn stream_copy_and_hash(
     src_meta: &fs::Metadata,
 ) -> Result<String> {
     let mut sha = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
+    with_io_buf(|buf| -> io::Result<()> {
+        loop {
+            let n = src.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+            sha.update(&buf[..n]);
         }
-        dst.write_all(&buf[..n])?;
-        sha.update(&buf[..n]);
-    }
+        Ok(())
+    })?;
     dst.set_permissions(src_meta.permissions())?;
-    let hex = format!("{:x}", sha.finalize());
-    if let Ok(post_meta) = src.metadata() {
+    let hex = hex_digest(&sha.finalize());
+    if is_cache_safe(src_meta)
+        && let Ok(post_meta) = src.metadata()
+    {
         cache_digest_if_safe(src_meta, &post_meta, &hex);
     }
     Ok(hex)
@@ -610,6 +862,13 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<String> {
                     record_ficlone(pair, true);
                 }
                 dst.set_permissions(src_meta.permissions())?;
+                if let Some(hex) = lookup_cached_digest(&src_meta)
+                    && let Ok(post) = src.metadata()
+                    && DigestKey::from_meta(&src_meta) == DigestKey::from_meta(&post)
+                    && is_cache_safe(&post)
+                {
+                    return Ok(hex);
+                }
                 return digest_with_meta(to, &dst.metadata()?);
             }
             let err = io::Error::last_os_error();
@@ -695,7 +954,7 @@ fn copy_entry(root: &Path, path: &Path, to: Option<&Path>, fingerprint: bool) ->
     Ok(copy_entry_opts(root, path, to, fingerprint, None, false, false)?.0)
 }
 
-fn precreate_target_dirs(dest: &Path, paths: &[PathBuf]) -> Result<()> {
+fn precreate_target_dirs<'a>(dest: &Path, paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
     let mut created = HashSet::new();
     for path in paths {
         if let Some(parent) = path.parent()
@@ -714,9 +973,9 @@ fn scan_entries(root: &Path, paths: &[PathBuf], dest: Option<&Path>) -> Result<S
     for path in paths {
         check_path(path).with_context(|| format!("Capturing {}", path.display()))?;
     }
-    let ok_dirs = check_canonical_parents(root, paths);
+    let ok_dirs = check_canonical_parents(root, paths.iter().map(PathBuf::as_path));
     if let Some(dest) = dest {
-        precreate_target_dirs(dest, paths)?;
+        precreate_target_dirs(dest, paths.iter().map(PathBuf::as_path))?;
     }
     let items = parallel_try_map(paths, |path| {
         let (hash, meta_key) = copy_entry_opts(root, path, dest, true, Some(&ok_dirs), true, true)
@@ -736,32 +995,40 @@ fn scan_with_stats(
     root: &Path,
     dest: Option<&Path>,
 ) -> Result<(Manifest, Vec<(PathBuf, FileMetaKey)>)> {
-    let req_id = crate::logs::request_id();
-    let (head, staged, paths) = std::thread::scope(|s| {
-        let req_h = req_id.clone();
-        let req_s = req_id.clone();
-        let h = s.spawn(move || {
-            crate::logs::scoped(req_h, || git(root, &["rev-parse", "--verify", "HEAD"]))
-        });
-        let st = s.spawn(move || {
-            crate::logs::scoped(req_s, || git(root, &["ls-files", "--stage", "-z"]))
-        });
-        let mut p = Vec::new();
-        let listed = list(root, Path::new(""), &mut p).map(|()| p);
-        (h.join().unwrap(), st.join().unwrap(), listed)
-    });
-    let head = String::from_utf8(head?)?.trim().to_owned();
-    let (index, submodules) = parse_staged(&staged?)?;
+    let raw_index_0 = read_raw_index_fast(root);
+    let (head, listed) = if let Some((h, _)) = head_and_branch_fast(root) {
+        (Ok(h), list_with_stage(root))
+    } else {
+        let req_id = crate::logs::request_id();
+        std::thread::scope(|s| {
+            let h = s.spawn(move || -> Result<String> {
+                crate::logs::scoped(req_id, || {
+                    Ok(
+                        String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?
+                            .trim()
+                            .to_owned(),
+                    )
+                })
+            });
+            let listed = list_with_stage(root);
+            (h.join().unwrap(), listed)
+        })
+    };
+    let head = head?;
+    let (index, submodules, paths) = listed?;
+    let raw_index_stable = raw_index_0.filter(|b0| read_raw_index_fast(root).as_ref() == Some(b0));
     let before = (head, index, submodules);
-    let mut paths = paths?;
-    // During a merge conflict Git lists each version of a file.
-    paths.sort_unstable();
-    paths.dedup();
     let (files, stats) = scan_entries(root, &paths, dest)?;
-    ensure!(
-        before == stamp(root)?,
-        "Git base or index moved during capture. Retry."
-    );
+    let unchanged_fast = raw_index_stable.is_some_and(|b0| {
+        head_and_branch_fast(root).is_some_and(|(h, _)| h == before.0)
+            && read_raw_index_fast(root).as_ref() == Some(&b0)
+    });
+    if !unchanged_fast {
+        ensure!(
+            before == stamp(root)?,
+            "Git base or index moved during capture. Retry."
+        );
+    }
     let (head, index, submodules) = before;
     Ok((
         Manifest {
@@ -791,10 +1058,9 @@ fn verify_files(
     files: &BTreeMap<PathBuf, String>,
     observed: Option<&HashMap<PathBuf, FileMetaKey>>,
 ) -> Result<bool> {
-    let paths: Vec<PathBuf> = files.keys().cloned().collect();
-    let ok_dirs = check_canonical_parents(root, &paths);
-    let check_one = |path: &PathBuf| -> Result<bool> {
-        let expected = &files[path];
+    let entries: Vec<(&PathBuf, &String)> = files.iter().collect();
+    let ok_dirs = check_canonical_parents(root, entries.iter().map(|(p, _)| p.as_path()));
+    let check_one = |(path, expected): &(&PathBuf, &String)| -> Result<bool> {
         let source = root.join(path);
         let meta = match fs::symlink_metadata(&source) {
             Ok(m) => m,
@@ -821,11 +1087,11 @@ fn verify_files(
         let Some((expected_mode, expected_hash)) = expected.split_once(':') else {
             return Ok(false);
         };
-        if format!("{mode:o}") != expected_mode {
+        if u32::from_str_radix(expected_mode, 8).ok() != Some(mode) {
             return Ok(false);
         }
         if let Some(obs) = observed
-            && obs.get(path).copied() == Some(FileMetaKey::from_meta(&meta))
+            && obs.get(*path).copied() == Some(FileMetaKey::from_meta(&meta))
             && is_cache_safe(&meta)
         {
             return Ok(true);
@@ -834,10 +1100,10 @@ fn verify_files(
         Ok(actual_hash == expected_hash)
     };
 
-    let (workers, _budget) = acquire_workers(paths.len());
+    let (workers, _budget) = acquire_workers(entries.len());
     if workers == 1 {
-        for path in &paths {
-            if !check_one(path)? {
+        for entry in &entries {
+            if !check_one(entry)? {
                 return Ok(false);
             }
         }
@@ -853,7 +1119,7 @@ fn verify_files(
             let stop = &stop;
             let mismatch = &mismatch;
             let first_err = &first_err;
-            let paths = &paths;
+            let entries = &entries;
             let check_one = &check_one;
             s.spawn(move || {
                 loop {
@@ -861,10 +1127,10 @@ fn verify_files(
                         break;
                     }
                     let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(path) = paths.get(idx) else {
+                    let Some(entry) = entries.get(idx) else {
                         break;
                     };
-                    match check_one(path) {
+                    match check_one(entry) {
                         Ok(true) => {}
                         Ok(false) => {
                             mismatch.store(true, Ordering::Relaxed);
@@ -895,21 +1161,8 @@ fn verify_snapshot(
     snapshot: &Manifest,
     observed: Option<&HashMap<PathBuf, FileMetaKey>>,
 ) -> Result<()> {
-    let req_id = crate::logs::request_id();
-    // Phase 1: list working tree + read stage index (both trigger any fsmonitor).
-    let (listed, staged) = std::thread::scope(|s| {
-        let req_s = req_id.clone();
-        let st = s.spawn(move || {
-            crate::logs::scoped(req_s, || git(root, &["ls-files", "--stage", "-z"]))
-        });
-        let mut p = Vec::new();
-        let listed = list(root, Path::new(""), &mut p).map(|()| p);
-        (listed, st.join().unwrap())
-    });
-    let mut after_paths = listed?;
-    after_paths.sort_unstable();
-    after_paths.dedup();
-    let (after_index, after_submodules) = parse_staged(&staged?)?;
+    // Phase 1: list working tree + read stage index (triggers any fsmonitor).
+    let (after_index, after_submodules, after_paths) = list_with_stage(root)?;
     ensure!(
         after_index == snapshot.index
             && after_submodules == snapshot.submodules
@@ -918,61 +1171,176 @@ fn verify_snapshot(
         "Working files, HEAD or staging changed during capture. Retry."
     );
     // Phase 2: check HEAD and file contents after Phase 1 (including any fsmonitor hook).
-    let (after_head, files_ok) = std::thread::scope(|s| {
-        let req_h = req_id.clone();
-        let h = s.spawn(move || {
-            crate::logs::scoped(req_h, || git(root, &["rev-parse", "--verify", "HEAD"]))
+    let files_ok = if let Some((after_head, _)) = head_and_branch_fast(root) {
+        ensure!(
+            after_head == snapshot.head,
+            "Working files, HEAD or staging changed during capture. Retry."
+        );
+        verify_files(root, &snapshot.files, observed)?
+    } else {
+        let req_id = crate::logs::request_id();
+        let (after_head, files_ok) = std::thread::scope(|s| {
+            let h = s.spawn(move || {
+                crate::logs::scoped(req_id, || git(root, &["rev-parse", "--verify", "HEAD"]))
+            });
+            let files_ok = verify_files(root, &snapshot.files, observed);
+            (h.join().unwrap(), files_ok)
         });
-        let files_ok = verify_files(root, &snapshot.files, observed);
-        (h.join().unwrap(), files_ok)
-    });
-    let after_head = String::from_utf8(after_head?)?;
+        let after_head = String::from_utf8(after_head?)?;
+        ensure!(
+            after_head.trim() == snapshot.head,
+            "Working files, HEAD or staging changed during capture. Retry."
+        );
+        files_ok?
+    };
     ensure!(
-        after_head.trim() == snapshot.head && files_ok?,
+        files_ok,
         "Working files, HEAD or staging changed during capture. Retry."
     );
     Ok(())
 }
 
-pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
-    let req_id = crate::logs::request_id();
-    let (top, head, staged, listed) = std::thread::scope(|s| {
-        let req_t = req_id.clone();
-        let req_h = req_id.clone();
-        let req_s = req_id.clone();
-        let t = s.spawn(move || {
-            crate::logs::scoped(req_t, || git(root, &["rev-parse", "--show-toplevel"]))
+pub(crate) struct PreparedRefresh {
+    pub(crate) manifest: Manifest,
+    pub(crate) branch: String,
+    pub(crate) changed_files: Vec<String>,
+    stats: Vec<(PathBuf, FileMetaKey)>,
+}
+
+/// Probe a checkout against `prev_manifest` and `prev_branch` in a single pass.
+/// Returns `Ok(None)` when nothing changed (without creating or copying files),
+/// or `Ok(Some(prepared))` ready to materialize by delta hardlinking unchanged
+/// files from the previous immutable baseline snapshot.
+pub(crate) fn probe_refresh(
+    root: &Path,
+    prev_manifest: &Manifest,
+    prev_branch: &str,
+    read_branch: impl Fn(&Path) -> Result<String> + Sync,
+) -> Result<Option<PreparedRefresh>> {
+    let raw_index_0 = read_raw_index_fast(root);
+    let fast_meta = is_standard_checkout_root(root)
+        .then(|| head_and_branch_fast(root))
+        .flatten();
+    let (head, branch, listed) = if let Some((head, branch)) = fast_meta {
+        (head, branch, list_with_stage(root))
+    } else {
+        let req_id = crate::logs::request_id();
+        let (top_head_branch, listed) = std::thread::scope(|s| {
+            let read_branch = &read_branch;
+            let h = s.spawn(move || {
+                crate::logs::scoped(req_id, || {
+                    let (top, head) = rev_parse_top_and_head(root)?;
+                    let branch = match branch_fast(root) {
+                        Some(b) => b,
+                        None => read_branch(root)?,
+                    };
+                    Ok::<_, anyhow::Error>((top, head, branch))
+                })
+            });
+            let listed = list_with_stage(root);
+            (h.join().unwrap(), listed)
         });
-        let h = s.spawn(move || {
-            crate::logs::scoped(req_h, || git(root, &["rev-parse", "--verify", "HEAD"]))
+        let (top, head, branch) = top_head_branch?;
+        ensure!(top == root, "Select a Git checkout root");
+        (head, branch, listed)
+    };
+    let (index, submodules, paths) = listed?;
+    let raw_index_stable = raw_index_0.filter(|b0| read_raw_index_fast(root).as_ref() == Some(b0));
+    let (files, stats) = scan_entries(root, &paths, None)?;
+    let manifest = Manifest {
+        head,
+        index,
+        files,
+        submodules,
+    };
+    let changed = manifest != *prev_manifest || branch != prev_branch;
+    if !changed {
+        let unchanged_fast = raw_index_stable.is_some_and(|b0| {
+            head_and_branch_fast(root).is_some_and(|(h, _)| h == manifest.head)
+                && read_raw_index_fast(root).as_ref() == Some(&b0)
         });
-        let st = s.spawn(move || {
-            crate::logs::scoped(req_s, || git(root, &["ls-files", "--stage", "-z"]))
-        });
-        let mut p = Vec::new();
-        let listed = list(root, Path::new(""), &mut p).map(|()| p);
-        (
-            t.join().unwrap(),
-            h.join().unwrap(),
-            st.join().unwrap(),
-            listed,
-        )
-    });
-    let top = String::from_utf8(top?)?;
-    ensure!(
-        Path::new(top.trim_end()) == root,
-        "Select a Git checkout root"
-    );
+        if !unchanged_fast {
+            let (h, idx, subs) = stamp(root)?;
+            ensure!(
+                h == manifest.head && idx == manifest.index && subs == manifest.submodules,
+                "Git base or index moved during capture. Retry."
+            );
+        }
+        return Ok(None);
+    }
+    let changed_files = prev_manifest.diff_files(&manifest);
+    Ok(Some(PreparedRefresh {
+        manifest,
+        branch,
+        changed_files,
+        stats,
+    }))
+}
+
+/// Materialize a prepared refresh into `dest` by hardlinking unchanged files
+/// from `prev_snapshot` (an immutable baseline snapshot) and copying only
+/// changed files or symlinks from `root`. Callers must run `verify_observed`
+/// against `root` before trusting the snapshot.
+pub(crate) fn materialize_refresh_unverified(
+    root: &Path,
+    prev_snapshot: &Path,
+    prev_manifest: &Manifest,
+    mut prepared: PreparedRefresh,
+    dest: &Path,
+) -> Result<(Manifest, HashMap<PathBuf, FileMetaKey>)> {
     ensure!(
         !dest.starts_with(root),
         "Place DESIGN_HOME outside the checkout"
     );
-    let head = String::from_utf8(head?)?.trim().to_owned();
-    let (index, submodules) = parse_staged(&staged?)?;
-    let mut paths = listed?;
-    // During a merge conflict Git lists each version of a file.
-    paths.sort_unstable();
-    paths.dedup();
+    fs::create_dir(dest)?;
+    let paths: Vec<&PathBuf> = prepared.manifest.files.keys().collect();
+    precreate_target_dirs(dest, paths.iter().map(|p| p.as_path()))?;
+    let ok_dirs = check_canonical_parents(root, paths.iter().map(|p| p.as_path()));
+    let mut observed: HashMap<PathBuf, FileMetaKey> = prepared.stats.into_iter().collect();
+    let updates = parallel_try_map(&paths, |path| {
+        let stamp = &prepared.manifest.files[*path];
+        if !stamp.starts_with("link:")
+            && prev_manifest.files.get(*path) == Some(stamp)
+            && let Some((mode_str, _)) = stamp.split_once(':')
+            && let Ok(expected_mode) = u32::from_str_radix(mode_str, 8)
+            && let Some(obs_key) = observed.get(*path)
+        {
+            let prev_file = prev_snapshot.join(path);
+            if let Ok(pm) = fs::symlink_metadata(&prev_file)
+                && pm.is_file()
+                && (pm.permissions().mode() & 0o777) == expected_mode
+                && pm.len() == obs_key.len
+                && fs::hard_link(&prev_file, dest.join(path)).is_ok()
+            {
+                return Ok(None);
+            }
+        }
+        let (fresh_stamp, fresh_meta) =
+            copy_entry_opts(root, path, Some(dest), true, Some(&ok_dirs), true, true)
+                .with_context(|| format!("Capturing {}", path.display()))?;
+        Ok(Some(((*path).clone(), fresh_stamp, fresh_meta)))
+    })?;
+    for (path, fresh_stamp, fresh_meta) in updates {
+        observed.insert(path.clone(), fresh_meta);
+        prepared.manifest.files.insert(path, fresh_stamp);
+    }
+    Ok((prepared.manifest, observed))
+}
+
+pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
+    let req_id = crate::logs::request_id();
+    let (top_head, listed) = std::thread::scope(|s| {
+        let h = s.spawn(move || crate::logs::scoped(req_id, || rev_parse_top_and_head(root)));
+        let listed = list_with_stage(root);
+        (h.join().unwrap(), listed)
+    });
+    let (top, head) = top_head?;
+    ensure!(top == root, "Select a Git checkout root");
+    ensure!(
+        !dest.starts_with(root),
+        "Place DESIGN_HOME outside the checkout"
+    );
+    let (index, submodules, paths) = listed?;
     fs::create_dir(dest)?;
     let (files, stats) = scan_entries(root, &paths, Some(dest))?;
     let snapshot = Manifest {
@@ -986,13 +1354,26 @@ pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
     Ok(snapshot)
 }
 
+pub(crate) fn verify_observed(
+    root: &Path,
+    snapshot: &Manifest,
+    observed: Option<&HashMap<PathBuf, FileMetaKey>>,
+) -> Result<()> {
+    verify_snapshot(root, snapshot, observed)
+}
+
 pub fn verify(root: &Path, snapshot: &Manifest) -> Result<()> {
     verify_snapshot(root, snapshot, None)
 }
 
 // Writable copies must always own their inodes. Prefer copy-on-write where
 // supported and fall back to a normal copy on ext4 and across filesystems.
-fn independent_copy_with_meta(from: &Path, to: &Path, meta: Option<&fs::Metadata>) -> Result<()> {
+fn independent_copy_with_dev(
+    from: &Path,
+    to: &Path,
+    meta: Option<&fs::Metadata>,
+    dst_dev: Option<u64>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let owned;
@@ -1005,10 +1386,13 @@ fn independent_copy_with_meta(from: &Path, to: &Path, meta: Option<&fs::Metadata
         };
         if meta.len() >= 65536 {
             use std::os::fd::AsRawFd;
-            let pair = to
-                .parent()
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| (meta.dev(), m.dev()));
+            let pair = dst_dev
+                .or_else(|| {
+                    to.parent()
+                        .and_then(|p| fs::metadata(p).ok())
+                        .map(|m| m.dev())
+                })
+                .map(|d| (meta.dev(), d));
             if pair.is_none_or(ficlone_allowed) {
                 let mut src = fs::File::open(from)?;
                 let mut dst = fs::File::create_new(to)?;
@@ -1036,7 +1420,7 @@ fn independent_copy_with_meta(from: &Path, to: &Path, meta: Option<&fs::Metadata
         }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = meta;
+    let _ = (meta, dst_dev);
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -1048,6 +1432,10 @@ fn independent_copy_with_meta(from: &Path, to: &Path, meta: Option<&fs::Metadata
     }
     fs::copy(from, to)?;
     Ok(())
+}
+
+fn independent_copy_with_meta(from: &Path, to: &Path, meta: Option<&fs::Metadata>) -> Result<()> {
+    independent_copy_with_dev(from, to, meta, None)
 }
 
 pub(crate) fn independent_copy(from: &Path, to: &Path) -> Result<()> {
@@ -1077,25 +1465,27 @@ fn copy(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>, live: bool)
         to: &Path,
         scope: Option<&crate::scope::Scope>,
         live: bool,
-        files: &mut Vec<PathBuf>,
+        files: &mut Vec<(PathBuf, bool)>,
     ) -> Result<()> {
         fs::create_dir(to.join(rel))?;
-        let entries = match fs::read_dir(root.join(rel)) {
+        let dir = root.join(rel);
+        let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(_) if live && gone(&root.join(rel)) => return Ok(()),
+            Err(_) if live && gone(&dir) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
         for entry in entries {
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) if live && gone(&root.join(rel)) => return Ok(()),
+                Err(_) if live && gone(&dir) => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
-            let path = rel.join(entry.file_name());
+            let name = entry.file_name();
+            let path = rel.join(&name);
             if scope.is_some_and(|s| !s.includes(&path)) {
                 continue;
             }
-            check_path(&path)?;
+            check_component_name(&name, &path)?;
             let kind = match entry.file_type() {
                 Ok(k) => k,
                 Err(_) if live && gone(&root.join(&path)) => continue,
@@ -1108,7 +1498,7 @@ fn copy(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>, live: bool)
                     return Err(error);
                 }
             } else {
-                files.push(path);
+                files.push((path, kind.is_file()));
             }
         }
         Ok(())
@@ -1116,8 +1506,32 @@ fn copy(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>, live: bool)
     let root = from.canonicalize()?;
     let mut files = Vec::new();
     walk(&root, Path::new(""), to, scope, live, &mut files)?;
-    parallel_try_each(&files, |path| {
-        if let Err(error) = copy_entry_opts(&root, path, Some(to), false, None, true, true)
+    #[cfg(target_os = "linux")]
+    let dst_dev = fs::metadata(to).ok().map(|m| m.dev());
+    #[cfg(target_os = "linux")]
+    let try_ficlone = match (fs::metadata(&root).ok().map(|m| m.dev()), dst_dev) {
+        (Some(s), Some(d)) => ficlone_allowed((s, d)),
+        _ => true,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (dst_dev, try_ficlone): (Option<u64>, bool) = (None, false);
+    parallel_try_each(&files, |(path, is_reg)| {
+        let res = if !live && *is_reg && !cfg!(target_os = "macos") {
+            let src = root.join(path);
+            let dst = to.join(path);
+            if !try_ficlone {
+                fs::copy(&src, &dst)
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from)
+            } else {
+                let meta = fs::symlink_metadata(&src)?;
+                ensure!(meta.is_file(), "Expected a regular file: {}", src.display());
+                independent_copy_with_dev(&src, &dst, Some(&meta), dst_dev)
+            }
+        } else {
+            copy_entry_opts(&root, path, Some(to), false, None, true, true).map(|_| ())
+        };
+        if let Err(error) = res
             && !(live && gone(&root.join(path)))
         {
             return Err(error);
@@ -1177,8 +1591,8 @@ pub fn seal(
             }
         }
         for file in files {
-            let path = rel.join(file);
-            check_path(&path)?;
+            let path = rel.join(&file);
+            check_component_name(&file, &path)?;
             let retained = scope.is_some_and(|s| !s.includes(&path));
             let root = if retained { parent } else { draft };
             let source = root.join(&path);
@@ -1268,8 +1682,8 @@ pub fn verify_projection(
     }
     let mut files = Vec::new();
     collect(draft, snapshot, Path::new(""), scope, &mut files)?;
-    let draft_ok = check_canonical_parents(draft, &files);
-    let snap_ok = check_canonical_parents(snapshot, &files);
+    let draft_ok = check_canonical_parents(draft, files.iter().map(PathBuf::as_path));
+    let snap_ok = check_canonical_parents(snapshot, files.iter().map(PathBuf::as_path));
     parallel_try_each(&files, |path| {
         check_path(path)?;
         let a_path = draft.join(path);
@@ -1347,28 +1761,30 @@ fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>)
     fn walk(
         base: &Path,
         candidate: &Path,
+        base_dir: &Path,
+        cand_dir: &Path,
         rel: &Path,
         out: &mut Vec<PathBuf>,
         compare_bytes: &mut Vec<PathBuf>,
     ) -> Result<()> {
-        let mut names = BTreeSet::new();
-        for dir in [base.join(rel), candidate.join(rel)] {
+        let mut names: HashSet<OsString> = HashSet::new();
+        for dir in [base_dir, cand_dir] {
             if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                for entry in fs::read_dir(&dir)? {
+                for entry in fs::read_dir(dir)? {
                     names.insert(entry?.file_name());
                 }
             }
         }
         for name in names {
-            let path = rel.join(name);
-            let a_path = base.join(&path);
-            let b_path = candidate.join(&path);
+            let path = rel.join(&name);
+            let a_path = base_dir.join(&name);
+            let b_path = cand_dir.join(&name);
             let a = fs::symlink_metadata(&a_path).ok();
             let b = fs::symlink_metadata(&b_path).ok();
             match (a, b) {
                 (Some(ma), Some(mb)) => {
                     if ma.is_dir() && mb.is_dir() {
-                        walk(base, candidate, &path, out, compare_bytes)?;
+                        walk(base, candidate, &a_path, &b_path, &path, out, compare_bytes)?;
                     } else if ma.is_dir() {
                         collect_tree_files(base, &path, out)?;
                         out.push(path);
@@ -1416,7 +1832,17 @@ fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>)
     }
 
     let mut compare_bytes = Vec::new();
-    walk(base, candidate, rel, out, &mut compare_bytes)?;
+    let base_dir = base.join(rel);
+    let cand_dir = candidate.join(rel);
+    walk(
+        base,
+        candidate,
+        &base_dir,
+        &cand_dir,
+        rel,
+        out,
+        &mut compare_bytes,
+    )?;
     let changed = parallel_try_map(&compare_bytes, |path| {
         Ok((!same_bytes(&base.join(path), &candidate.join(path))?).then(|| path.clone()))
     })?;
@@ -1518,8 +1944,16 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
         !changed.is_empty(),
         "Edit the source in the reserved directory before building a variation"
     );
-    let scratch = tempfile::tempdir()?;
-    let work = scratch.path().join("w");
+    let scratch = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|parent| tempfile::tempdir_in(parent).ok())
+        .map_or_else(tempfile::tempdir, Ok)?;
+    let scratch_root = scratch
+        .path()
+        .canonicalize()
+        .unwrap_or_else(|_| scratch.path().to_path_buf());
+    let work = scratch_root.join("w");
     let tree_a = work.join("a");
     let tree_b = work.join("b");
     fs::create_dir(&work)?;
@@ -1531,7 +1965,7 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
     }
     let out = Command::new("git")
         .current_dir(&work)
-        .env("GIT_CEILING_DIRECTORIES", scratch.path())
+        .env("GIT_CEILING_DIRECTORIES", &scratch_root)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -1736,6 +2170,156 @@ printf 'snapshot\0/\0'
         let target = tempfile::tempdir()?;
         symlink(target.path(), fixture.path().join("external"))?;
         assert!(capture(&fixture.path().canonicalize()?, &target.path().join("copy")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn combined_list_with_stage_matches_git_stage_and_list() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path().canonicalize()?;
+        fs::write(root.join("weird\tfile"), "tab\n")?;
+        git(&root, &["add", "weird\tfile"])?;
+        commit(&root)?;
+
+        // Create a merge conflict on `picker button`.
+        git(&root, &["branch", "other"])?;
+        fs::write(root.join("picker button"), "ours\n")?;
+        git(&root, &["add", "picker button"])?;
+        commit(&root)?;
+        git(&root, &["checkout", "--quiet", "other"])?;
+        fs::write(root.join("picker button"), "theirs\n")?;
+        git(&root, &["add", "picker button"])?;
+        commit(&root)?;
+        let _ = Command::new("git")
+            .args(["--no-optional-locks", "-C"])
+            .arg(&root)
+            .args(["merge", "-"])
+            .output()?;
+
+        // Add tricky untracked entries, an unstaged deletion, and a nested repo.
+        fs::write(root.join("100644 fake\tname"), "untracked\n")?;
+        fs::remove_file(root.join("old"))?;
+        let nested = root.join("nested-repo");
+        fs::create_dir(&nested)?;
+        git(&nested, &["init", "--quiet"])?;
+        fs::write(nested.join("inner.txt"), "inner\n")?;
+
+        let raw_stage = git(&root, &["ls-files", "--stage", "-z"])?;
+        let (expected_index, expected_submodules) = parse_staged(&raw_stage)?;
+        let mut expected_files = Vec::new();
+        list(&root, Path::new(""), &mut expected_files)?;
+        expected_files.sort_unstable();
+        expected_files.dedup();
+
+        let (index, submodules, files) = list_with_stage(&root)?;
+        assert_eq!(index, expected_index);
+        assert_eq!(submodules, expected_submodules);
+        assert_eq!(files, expected_files);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_head_and_branch_matches_git_including_detached_and_packed() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path().canonicalize()?;
+        let expected_head = String::from_utf8(git(&root, &["rev-parse", "--verify", "HEAD"])?)?
+            .trim()
+            .to_owned();
+        let expected_branch =
+            String::from_utf8(git(&root, &["rev-parse", "--symbolic-full-name", "HEAD"])?)?
+                .trim()
+                .to_owned();
+        assert_eq!(
+            head_and_branch_fast(&root),
+            Some((expected_head.clone(), expected_branch))
+        );
+
+        // Detached HEAD
+        git(&root, &["checkout", "--quiet", "--detach", "HEAD"])?;
+        assert_eq!(
+            head_and_branch_fast(&root),
+            Some((expected_head.clone(), "HEAD".to_owned()))
+        );
+
+        // Branch switch + pack-refs fallback
+        git(&root, &["checkout", "--quiet", "-b", "feature"])?;
+        assert_eq!(
+            head_and_branch_fast(&root),
+            Some((expected_head.clone(), "refs/heads/feature".to_owned()))
+        );
+        git(&root, &["pack-refs", "--all"])?;
+        assert_eq!(head_and_branch_fast(&root), None);
+        let manifest = inspect(&root)?;
+        assert_eq!(manifest.head, expected_head);
+        verify(&root, &manifest)?;
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_probe_and_delta_materialize_round_trip() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path().canonicalize()?;
+        let out = tempfile::tempdir()?;
+        let base = out.path().join("base");
+        let prev_manifest = capture(&root, &base)?;
+        let prev_branch = branch_fast(&root).expect("branch");
+        let read_branch = |p: &Path| -> Result<String> {
+            Ok(
+                String::from_utf8(git(p, &["rev-parse", "--symbolic-full-name", "HEAD"])?)?
+                    .trim()
+                    .to_owned(),
+            )
+        };
+
+        // Unchanged checkout short-circuits with None.
+        assert!(probe_refresh(&root, &prev_manifest, &prev_branch, read_branch)?.is_none());
+
+        // Edit one file, add one file, change permissions on one file, leave `old` untouched.
+        fs::write(root.join("picker button"), "updated\n")?;
+        fs::write(root.join("added.txt"), "new\n")?;
+        fs::set_permissions(
+            root.join("staged deletion"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        let prepared = probe_refresh(&root, &prev_manifest, &prev_branch, read_branch)?
+            .expect("expected changes");
+        assert_eq!(
+            prepared.changed_files,
+            vec!["added.txt", "picker button", "staged deletion"]
+        );
+
+        let next_base = out.path().join("next");
+        let (next_manifest, observed) =
+            materialize_refresh_unverified(&root, &base, &prev_manifest, prepared, &next_base)?;
+        verify_observed(&root, &next_manifest, Some(&observed))?;
+
+        // Unchanged file is hardlinked to previous immutable baseline snapshot.
+        assert_eq!(
+            fs::metadata(base.join("old"))?.ino(),
+            fs::metadata(next_base.join("old"))?.ino()
+        );
+        // Modified and newly added files have updated contents and independent inodes.
+        assert_ne!(
+            fs::metadata(base.join("picker button"))?.ino(),
+            fs::metadata(next_base.join("picker button"))?.ino()
+        );
+        assert_eq!(
+            fs::read_to_string(next_base.join("picker button"))?,
+            "updated\n"
+        );
+        assert_eq!(fs::read_to_string(next_base.join("added.txt"))?, "new\n");
+        assert_eq!(
+            fs::metadata(next_base.join("staged deletion"))?
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // Concurrent save after capture is still rejected by verify_observed.
+        fs::write(root.join("old"), "concurrent edit\n")?;
+        let err = verify_observed(&root, &next_manifest, Some(&observed)).unwrap_err();
+        assert!(err.to_string().contains("Retry."), "{err}");
         Ok(())
     }
 }

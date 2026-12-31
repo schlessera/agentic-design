@@ -138,7 +138,7 @@ test('A prune waits for a running build', async t => {
     if ((await call('task.get', { taskId: task.id })).revisions[1].status === 'building') break
     await delay(20)
   }
-  mkdirSync(join(home, 'cache'))
+  mkdirSync(join(home, 'cache'), { recursive: true })
   let finished = false
   const prune = call('storage.prune', { confirm: true }).then(result => { finished = true; return result })
   await delay(700)

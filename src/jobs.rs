@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fmt, fs,
     os::unix::{
-        fs::FileExt,
+        fs::{DirBuilderExt, FileExt},
         process::{CommandExt, ExitStatusExt},
     },
     path::{Path, PathBuf},
@@ -54,11 +54,61 @@ impl Jobs {
         self.renders.warmup();
     }
 
+    pub fn warmup_home(&self, home: &Path) {
+        self.renders.set_home(home);
+        self.renders.warmup();
+    }
+
     pub fn render_pool(&self) -> &crate::render_pool::RenderPool {
         &self.renders
     }
 
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn warmup_task(&self, store: &Store, task: &Task) {
+        self.renders.set_home(&store.home);
+        if task.baseline || task.execution == "container" || task.revisions.is_empty() {
+            return;
+        }
+        let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
+            .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
+        if adapter != "adapters/explorers/build.ts" {
+            return;
+        }
+        let home = store.home.clone();
+        let snapshot = store.snapshot(task, &task.revisions[0]);
+        let task = task.clone();
+        let builds = self.builds.clone();
+        self.builds.spawn_warmup(move || {
+            if !snapshot.is_dir() {
+                return;
+            }
+            if !task.standalone
+                && !matches!(crate::offload::target(&home, &task.checkout), Ok(None))
+            {
+                return;
+            }
+            if crate::policy::execution(&task.checkout, &task.execution).ok() != Some("native")
+                || crate::policy::execution(&snapshot, "native").ok() != Some("native")
+            {
+                return;
+            }
+            let scope = crate::packages::plan(&task, &snapshot);
+            let Ok(options) = build_options(&task, &snapshot, scope.as_ref()) else {
+                return;
+            };
+            builds.warmup_cold_slot(
+                &home,
+                &task.checkout,
+                &snapshot,
+                scope.as_ref(),
+                &task.story,
+                &options,
+            );
+        });
+    }
+
     pub fn warmup_slots(&self, store: &Store, task: &Task, count: usize) {
+        self.renders.set_home(&store.home);
         if count <= 1 || task.execution == "container" || task.revisions.is_empty() {
             return;
         }
@@ -219,7 +269,15 @@ impl Jobs {
             // Copies omit .git. Stop Storybook and Vue's TS service from
             // walking into an unrelated repo that contains DESIGN_HOME.
             // A tsconfig inside the copy still takes precedence.
-            cmd.env("STORYBOOK_PROJECT_ROOT", folder.join("src"));
+            let compile_cache_dir = store.home.join("cache").join("node-compile-cache");
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&compile_cache_dir);
+            let compile_cache_dir =
+                std::path::absolute(&compile_cache_dir).unwrap_or(compile_cache_dir);
+            cmd.env("STORYBOOK_PROJECT_ROOT", folder.join("src"))
+                .env("NODE_COMPILE_CACHE", &compile_cache_dir);
             if crate::logs::enabled() {
                 cmd.env("DESIGN_BUILD_TIMINGS", "1");
             }
@@ -569,6 +627,7 @@ impl Jobs {
         let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
             .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
         // Warm up Chromium in parallel while the preview bundle builds.
+        self.renders.set_home(&store.home);
         self.renders.warmup();
         let use_warm_pool = target.is_none()
             && adapter == "adapters/explorers/build.ts"
@@ -843,6 +902,7 @@ impl Jobs {
         let temp = tempfile::tempdir_in(&store.home)?;
         let folder = temp.path();
         self.verify_active(store, t, rev, true)?;
+        self.renders.set_home(&store.home);
         let rendered = self
             .renders
             .batch(folder, &json!(unique_jobs), None, &t.id, &rev.id)
@@ -1028,6 +1088,7 @@ impl Jobs {
                 json!(r.label == "Current" || t.view_settings["sync"] != false),
             );
         }
+        self.renders.set_home(&store.home);
         let url = self
             .renders
             .single(&url, &file, &Value::Object(rendering), &t.id, rid)
