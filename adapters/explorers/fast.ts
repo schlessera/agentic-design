@@ -2,10 +2,10 @@
 // (including containers) and persistent native build workers.
 import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative, resolve as resolvePath } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { recordBuildTiming, runBuildCommandAsync } from './commands.ts'
@@ -35,7 +35,34 @@ export type VendorCacheEntry = {
   key: string
   dir: string
   specToFile: Record<string, string>
+  nmPathToFile?: Record<string, string>
   files: string[]
+  cssFile?: string
+  assetFiles?: string[]
+}
+
+export type WarmStorybook = {
+  base: string
+  configDir: string
+  storiesKey: string
+  viteConfig: Record<string, any>
+  viteEntry: string
+  staticSourceDir: string
+  staticFiles: string[]
+}
+
+export type HistoireModules = {
+  hnode: string
+  createContext: any
+  findAllStories: any
+  scanMarkdownFiles: any
+  getViteConfigWithPlugins: any
+  acquireViteServer: any
+  useCollectStories: any
+  createBuildViteConfig: any
+  generateEntryHtml: any
+  getSerializedStoryData: any
+  APP_PATH: string
 }
 
 export type WarmHistoire = {
@@ -45,6 +72,7 @@ export type WarmHistoire = {
   collector?: any
   watcher: EventEmitter
   mods: any
+  collected?: boolean
 }
 
 export type WarmState = {
@@ -53,6 +81,10 @@ export type WarmState = {
   appWorker?: AppBuildWorker
   sbCore?: any
   sbPkg?: any
+  sbWarm?: WarmStorybook
+  sbVendor?: VendorCacheEntry
+  sbVendorDisabledKey?: string
+  sbVendorPending?: Promise<void>
   viteMod?: any
   viteEntry?: string
   viteConfig?: CachedViteConfig
@@ -60,6 +92,10 @@ export type WarmState = {
   vendorDisabledKey?: string
   vendorPending?: Promise<void>
   histoire?: WarmHistoire
+  hstModules?: HistoireModules
+  hstVendor?: VendorCacheEntry
+  hstVendorDisabledKey?: string
+  hstVendorPending?: Promise<void>
   tempHarnessDir?: string
   tempSbCore?: any
   tempSbPkg?: any
@@ -158,10 +194,12 @@ export class AppBuildWorker {
   constructor() {
     const ext = import.meta.url.endsWith('.js') ? '.js' : '.ts'
     this.worker = new Worker(new URL('./app-worker' + ext, import.meta.url))
+    this.worker.unref()
     this.worker.on('message', (msg: { id: number; ok: boolean; error?: string }) => {
       const entry = this.pending.get(msg.id)
       if (!entry) return
       this.pending.delete(msg.id)
+      if (this.pending.size === 0) this.worker.unref()
       if (msg.ok) entry.resolve()
       else entry.reject(new Error(msg.error || 'Vite app build failed'))
     })
@@ -181,6 +219,16 @@ export class AppBuildWorker {
 
   isAlive() { return !this.closed }
 
+  preload(viteEntry: string, workspaceRoot: string, root: string, cacheDir?: string): Promise<void> {
+    if (this.closed) return Promise.resolve()
+    const id = this.nextId++
+    this.worker.ref()
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject })
+      this.worker.postMessage({ id, type: 'preload', viteEntry, workspaceRoot, root, cacheDir })
+    })
+  }
+
   build(
     viteEntry: string,
     workspaceRoot: string,
@@ -193,9 +241,10 @@ export class AppBuildWorker {
   ): Promise<void> {
     if (this.closed) return Promise.reject(new Error('App build worker is closed'))
     const id = this.nextId++
+    this.worker.ref()
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject })
-      this.worker.postMessage({ id, viteEntry, workspaceRoot, root, outDir, base, edited, cacheDir, changes })
+      this.worker.postMessage({ id, type: 'build', viteEntry, workspaceRoot, root, outDir, base, edited, cacheDir, changes })
     })
   }
 
@@ -208,6 +257,19 @@ export class AppBuildWorker {
 
 type ObservedBareDep = { id: string; real: string; isEsm: boolean }
 
+type ObservedGraphEntry = {
+  id: string
+  isEsm: boolean
+  bareSpecs: string[]
+  nmKeys: string[]
+}
+
+type GraphObserveState = {
+  capturedDefine?: Record<string, any>
+  capturedMode?: string
+  frontier: ObservedGraphEntry[]
+}
+
 const JS_RESERVED = new Set([
   'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do',
   'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import',
@@ -219,12 +281,122 @@ const VALID_IDENT = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u
 const NON_JS_ASSET_EXT = /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|wasm|json|txt|md|html|vue|svelte)$/i
 const JS_FILE_EXT = /\.(?:[cm]?js|jsx|ts|tsx)$/i
 const VENDOR_INVALIDATING = /(?:^|\/)(?:package\.json|package-lock\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|vite\.config\.[^/]+|tsconfig[^/]*\.json|jsconfig\.json)$/
-const MAX_CACHED_VENDORS = 16
+const SB_BYPASS_BLOCKING = /(?:^|\/)(?:\.storybook|public|static)(?:\/|$)|\.(?:stories|story)\.(?:[mc]?[jt]sx?|vue|mdx)$|\.mdx$/i
+const SB_INTERNAL_DROP_PLUGINS = new Set([
+  'storybook:enforce-build-options',
+  'design-vendor-observe',
+  'design-vendor-external',
+  'design-sb-outdir',
+])
+const MAX_CACHED_VENDORS = 32
 
-function computeVendorKey(root: string, base: string, viteVersion: string): string {
+function sharedWorkspaceVendorDir(root: string, cacheDir?: string): string {
+  if (cacheDir) return join(cacheDir, 'vendor')
+  if (basename(root) === 'src' && /^slot-\d+$/.test(basename(dirname(root)))) {
+    const wsDir = dirname(dirname(root))
+    const wsParent = dirname(wsDir)
+    if (basename(wsParent) === 'workspaces') {
+      return join(dirname(wsParent), 'vendor')
+    }
+    return join(wsDir, '.vendor-cache')
+  }
+  return join(dirname(root), '.vendor-cache')
+}
+
+function nodeModulesKey(p: string, root: string, base: string): string | undefined {
+  const norm = p.replaceAll('\\', '/')
+  const baseNorm = base.replaceAll('\\', '/')
+  const rootNorm = root.replaceAll('\\', '/')
+  const basePrefix = baseNorm + '/node_modules/'
+  const rootPrefix = rootNorm + '/node_modules/'
+  if (baseNorm !== rootNorm && norm.startsWith(basePrefix)) {
+    const sub = norm.slice(basePrefix.length)
+    return sub ? 'B:' + sub : undefined
+  }
+  if (norm.startsWith(rootPrefix)) {
+    const sub = norm.slice(rootPrefix.length)
+    return sub ? 'R:' + sub : undefined
+  }
+  // BuildPool restores cached node_modules via top-level package symlinks into
+  // `<cache>/deps/<fp>/tree[/<rel>]/node_modules/...`. Map canonical realpaths
+  // inside that immutable tree identically to slot-local `B:` / `R:` keys so
+  // every slot shares one vendor manifest regardless of install vs cache restore.
+  const cacheTreeMatch = /\/deps\/[a-f0-9]+\/tree\/(.+)$/.exec(norm)
+  if (cacheTreeMatch) {
+    const treeRel = cacheTreeMatch[1]
+    if (baseNorm !== rootNorm) {
+      const baseRel = relative(rootNorm, baseNorm).replaceAll('\\', '/')
+      if (baseRel && !baseRel.startsWith('..')) {
+        const cacheBasePrefix = baseRel + '/node_modules/'
+        if (treeRel.startsWith(cacheBasePrefix)) {
+          const sub = treeRel.slice(cacheBasePrefix.length)
+          return sub ? 'B:' + sub : undefined
+        }
+      }
+    }
+    if (treeRel.startsWith('node_modules/')) {
+      const sub = treeRel.slice('node_modules/'.length)
+      return sub ? 'R:' + sub : undefined
+    }
+  }
+  const idx = norm.lastIndexOf('/node_modules/')
+  if (idx === -1) return undefined
+  const sub = norm.slice(idx + '/node_modules/'.length)
+  return sub ? 'N:' + sub : undefined
+}
+
+function filterPlugins(plugins: any, dropNames: Set<string>): any[] {
+  if (!plugins) return []
+  const list = Array.isArray(plugins) ? plugins : [plugins]
+  const out: any[] = []
+  for (const item of list) {
+    if (!item) continue
+    if (Array.isArray(item)) {
+      const nested = filterPlugins(item, dropNames)
+      if (nested.length) out.push(nested)
+    } else if (typeof item === 'object' && typeof item.name === 'string' && dropNames.has(item.name)) {
+      continue
+    } else {
+      out.push(item)
+    }
+  }
+  return out
+}
+
+function pickNamedPlugins(plugins: any, keepNames: Set<string>): any[] {
+  if (!plugins) return []
+  const list = Array.isArray(plugins) ? plugins : [plugins]
+  const out: any[] = []
+  for (const item of list) {
+    if (!item) continue
+    if (Array.isArray(item)) out.push(...pickNamedPlugins(item, keepNames))
+    else if (typeof item === 'object' && typeof item.name === 'string' && keepNames.has(item.name)) out.push(item)
+  }
+  return out
+}
+
+function listConfigFiles(dir: string): string[] {
+  try {
+    return readdirSync(dir)
+      .filter(f => /\.(?:[cm]?[jt]sx?|json)$/i.test(f) && !/\.(?:stories|story)\./i.test(f))
+      .sort()
+      .map(f => join(dir, f))
+  } catch {
+    return []
+  }
+}
+
+function computeVendorKey(
+  namespace: string,
+  root: string,
+  base: string,
+  viteVersion: string,
+  extraFiles: Array<{ path: string; label: string }> = [],
+  extraTag = '',
+): string {
   const hash = createHash('sha256')
-  hash.update('vendor-v2\0')
-  hash.update(process.versions.node + '\0' + viteVersion + '\0' + relative(root, base) + '\0')
+  hash.update(namespace + '\0')
+  hash.update(process.versions.node + '\0' + viteVersion + '\0' + relative(root, base) + '\0' + extraTag + '\0')
   const addFile = (p: string, label: string) => {
     try {
       if (existsSync(p)) {
@@ -246,7 +418,24 @@ function computeVendorKey(root: string, base: string, viteVersion: string): stri
     }
     addFile(join(dir, 'node_modules', '.package-lock.json'), tag + '.package-lock.json')
   }
+  for (const item of extraFiles) {
+    addFile(item.path, item.label)
+  }
   return hash.digest('hex').slice(0, 24)
+}
+
+function readPackageVersion(pkgJsonPath: string): string {
+  try {
+    return String(JSON.parse(readFileSync(pkgJsonPath, 'utf8')).version ?? '')
+  } catch {
+    return ''
+  }
+}
+
+function viteVersionFromEntry(viteEntry: string | undefined, viteMod?: any): string {
+  if (viteMod?.version) return String(viteMod.version)
+  if (!viteEntry) return ''
+  return readPackageVersion(join(dirname(dirname(dirname(viteEntry))), 'package.json'))
 }
 
 function loadVendorFromDisk(vendorRoot: string, key: string): VendorCacheEntry | undefined {
@@ -262,11 +451,260 @@ function loadVendorFromDisk(vendorRoot: string, key: string): VendorCacheEntry |
     for (const f of parsed.files) {
       if (typeof f !== 'string' || !existsSync(join(dir, f))) return undefined
     }
+    let cssFile: string | undefined
+    if (typeof parsed.cssFile === 'string') {
+      if (!existsSync(join(dir, parsed.cssFile))) return undefined
+      cssFile = parsed.cssFile
+    }
+    let assetFiles: string[] | undefined
+    if (Array.isArray(parsed.assetFiles)) {
+      for (const f of parsed.assetFiles) {
+        if (typeof f !== 'string' || !existsSync(join(dir, f))) return undefined
+      }
+      assetFiles = parsed.assetFiles
+    }
     const now = new Date()
     void utimes(dir, now, now).catch(() => {})
-    return { key, dir, specToFile: parsed.specToFile, files: parsed.files }
+    return {
+      key,
+      dir,
+      specToFile: parsed.specToFile,
+      ...(parsed.nmPathToFile && typeof parsed.nmPathToFile === 'object' ? { nmPathToFile: parsed.nmPathToFile } : {}),
+      files: parsed.files,
+      ...(cssFile ? { cssFile } : {}),
+      ...(assetFiles?.length ? { assetFiles } : {}),
+    }
   } catch {
     return undefined
+  }
+}
+
+async function copyVendorFiles(vendorEntry: VendorCacheEntry, destination: string): Promise<void> {
+  const dstVendor = join(destination, '__vendor')
+  await mkdir(dstVendor, { recursive: true })
+  const allFiles = [
+    ...vendorEntry.files,
+    ...(vendorEntry.cssFile ? [vendorEntry.cssFile] : []),
+    ...(vendorEntry.assetFiles ?? []),
+  ]
+  await Promise.all(allFiles.map(async file => {
+    const src = join(vendorEntry.dir, file)
+    const dst = join(dstVendor, file)
+    try { await link(src, dst) }
+    catch (err: any) {
+      if (err?.code === 'EEXIST') return
+      await copyFile(src, dst)
+    }
+  }))
+}
+
+async function listStaticFiles(dir: string, prefix = ''): Promise<string[]> {
+  const out: string[] = []
+  const entries = await readdir(dir, { withFileTypes: true })
+  for (const entry of entries) {
+    if (!prefix && (entry.name === 'assets' || entry.name === '__vendor' || entry.name === 'iframe.html')) {
+      continue
+    }
+    const rel = prefix ? prefix + '/' + entry.name : entry.name
+    if (entry.isDirectory()) {
+      out.push(...await listStaticFiles(join(dir, entry.name), rel))
+    } else if (entry.isFile()) {
+      out.push(rel)
+    }
+  }
+  return out
+}
+
+async function linkOrCopyFiles(srcDir: string, dstDir: string, relFiles: string[]): Promise<void> {
+  const madeDirs = new Set<string>([dstDir])
+  await mkdir(dstDir, { recursive: true })
+  await Promise.all(relFiles.map(async rel => {
+    const src = join(srcDir, rel)
+    const dst = join(dstDir, rel)
+    const parent = dirname(dst)
+    if (!madeDirs.has(parent)) {
+      madeDirs.add(parent)
+      await mkdir(parent, { recursive: true })
+    }
+    try { await link(src, dst) }
+    catch (err: any) {
+      if (err?.code === 'EEXIST') return
+      await copyFile(src, dst)
+    }
+  }))
+}
+
+async function emptyDir(dir: string): Promise<void> {
+  try {
+    const names = await readdir(dir)
+    await Promise.all(names.map(name => rm(join(dir, name), { recursive: true, force: true })))
+  } catch {}
+}
+
+function createVendorExternalPlugin(
+  vendorEntry: VendorCacheEntry,
+  vendorPrefix: string,
+  root: string,
+  base: string,
+  opts: { allowVirtualImporters?: boolean; injectModulePreload?: boolean } = {},
+) {
+  const nmMap = vendorEntry.nmPathToFile
+  const lookupNm = (filePath: string): string | undefined => {
+    if (!nmMap) return undefined
+    const key = nodeModulesKey(filePath, root, base)
+    if (!key) return undefined
+    const direct = nmMap[key]
+    if (direct) return direct
+    if (root === base) {
+      if (key.startsWith('N:')) return nmMap['R:' + key.slice(2)]
+      if (key.startsWith('R:')) return nmMap['N:' + key.slice(2)]
+    }
+    return undefined
+  }
+  return {
+    name: 'design-vendor-external',
+    enforce: 'pre' as const,
+    resolveId(source: string, importer?: string) {
+      if (!importer) return null
+      if (!opts.allowVirtualImporters && importer.startsWith('\0')) return null
+      if (source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
+      const bySpec = vendorEntry.specToFile[source]
+      if (bySpec) return { id: vendorPrefix + bySpec, external: true }
+      if (nmMap) {
+        if (source.includes('/node_modules/') || source.includes('\\node_modules\\')) {
+          const mapped = lookupNm(source)
+          if (mapped) return { id: vendorPrefix + mapped, external: true }
+        } else if (
+          (source.startsWith('./') || source.startsWith('../')) &&
+          (importer.includes('/node_modules/') || importer.includes('\\node_modules\\'))
+        ) {
+          const abs = resolvePath(dirname(importer), source)
+          let mapped = lookupNm(abs)
+          if (!mapped && !JS_FILE_EXT.test(abs)) {
+            mapped = lookupNm(abs + '.js') ?? lookupNm(abs + '.mjs') ?? lookupNm(abs + '/index.js')
+          }
+          if (mapped) return { id: vendorPrefix + mapped, external: true }
+        }
+      }
+      return null
+    },
+    ...(opts.injectModulePreload
+      ? {
+          transformIndexHtml() {
+            return vendorEntry.files.map(file => ({
+              tag: 'link',
+              attrs: { rel: 'modulepreload', href: vendorPrefix + file },
+              injectTo: 'head-prepend' as const,
+            }))
+          },
+        }
+      : {}),
+  }
+}
+
+function createGraphVendorObservePlugin(root: string, base: string, out: GraphObserveState) {
+  const sourceToResolved = new Map<string, Set<string>>()
+  const nmRealCache = new Map<string, boolean>()
+  const isRealNmJs = (id: string): boolean => {
+    const cached = nmRealCache.get(id)
+    if (cached !== undefined) return cached
+    let ok = false
+    if (!id.startsWith('\0') && !id.includes('?') && JS_FILE_EXT.test(id) &&
+      (id.includes('/node_modules/') || id.includes('\\node_modules\\'))) {
+      try {
+        const real = realpathSync(id)
+        ok = real.includes('/node_modules/') || real.includes('\\node_modules\\')
+      } catch {}
+    }
+    nmRealCache.set(id, ok)
+    return ok
+  }
+  const isBuiltinViteHelper = (id: string) =>
+    id === '\0vite/preload-helper.js' || id === '\0commonjsHelpers.js'
+
+  return {
+    name: 'design-vendor-observe',
+    enforce: 'pre' as const,
+    configResolved(resolved: any) {
+      if (resolved?.define && typeof resolved.define === 'object') {
+        out.capturedDefine = { ...resolved.define }
+      }
+      if (typeof resolved?.mode === 'string') {
+        out.capturedMode = resolved.mode
+      }
+    },
+    async resolveId(this: any, source: string, importer?: string, options?: any) {
+      if (!importer || source.startsWith('\0') || source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
+      if (source.startsWith('./') || source.startsWith('../')) return null
+      if (/^(?:virtual:|data:|https?:|node:|#)/.test(source)) return null
+      const isAbs = source.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(source)
+      if (isAbs && !source.includes('/node_modules/') && !source.includes('\\node_modules\\')) return null
+      const resolved = await this.resolve(source, importer, { ...options, skipSelf: true })
+      if (!resolved || resolved.external || !resolved.id || resolved.id.startsWith('\0') || resolved.id.includes('?')) return null
+      if (!JS_FILE_EXT.test(resolved.id)) return null
+      let set = sourceToResolved.get(resolved.id)
+      if (!set) {
+        set = new Set()
+        sourceToResolved.set(resolved.id, set)
+      }
+      set.add(source)
+      return null
+    },
+    buildEnd(this: any) {
+      if (typeof this.getModuleIds !== 'function') return
+      const allIds: string[] = [...this.getModuleIds()]
+      const infoMap = new Map<string, any>()
+      const pure = new Set<string>()
+      for (const id of allIds) {
+        const info = this.getModuleInfo(id)
+        if (!info) continue
+        infoMap.set(id, info)
+        if (!info.isEntry && isRealNmJs(id)) pure.add(id)
+      }
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const id of [...pure]) {
+          const info = infoMap.get(id)
+          const deps: string[] = [...(info?.importedIds ?? []), ...(info?.dynamicallyImportedIds ?? [])]
+          if (deps.some(d => !pure.has(d) && !isBuiltinViteHelper(d))) {
+            pure.delete(id)
+            changed = true
+          }
+        }
+      }
+      const frontier = new Set<string>()
+      for (const id of allIds) {
+        if (pure.has(id)) continue
+        const info = infoMap.get(id)
+        if (!info) continue
+        for (const dep of [...(info.importedIds ?? []), ...(info.dynamicallyImportedIds ?? [])]) {
+          if (pure.has(dep)) frontier.add(dep)
+        }
+      }
+      const entries: ObservedGraphEntry[] = []
+      for (const id of [...frontier].sort()) {
+        const info = infoMap.get(id)
+        const isEsm = Boolean(info && Array.isArray(info.exports) && info.exports.length > 0)
+        const bareSpecs: string[] = []
+        const nmKeySet = new Set<string>()
+        const idKey = nodeModulesKey(id, root, base)
+        if (idKey) nmKeySet.add(idKey)
+        const sources = sourceToResolved.get(id)
+        if (sources) {
+          for (const src of sources) {
+            if (src.includes('/node_modules/') || src.includes('\\node_modules\\')) {
+              const k = nodeModulesKey(src, root, base)
+              if (k) nmKeySet.add(k)
+            } else if (!src.startsWith('/') && !src.startsWith('.') && !/^[a-zA-Z]:[\\/]/.test(src)) {
+              bareSpecs.push(src)
+            }
+          }
+        }
+        entries.push({ id, isEsm, bareSpecs: bareSpecs.sort(), nmKeys: [...nmKeySet].sort() })
+      }
+      out.frontier = entries
+    },
   }
 }
 
@@ -375,6 +813,7 @@ async function prebundleVendor(
     load(id: string) { return virtualEntries.get(id) ?? null },
   }
 
+  const prevNodeEnv = process.env.NODE_ENV
   try {
     const res = await viteMod.build({
       configFile: false,
@@ -398,7 +837,7 @@ async function prebundleVendor(
         [bundlerKey]: {
           input: inputMap,
           preserveEntrySignatures: 'allow-extension',
-          treeshake: false,
+          treeshake: true,
           output: {
             format: 'es',
             entryFileNames: '[name].js',
@@ -435,7 +874,235 @@ async function prebundleVendor(
   } catch {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     state.vendorDisabledKey = key
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = prevNodeEnv
   }
+}
+
+async function prebundleGraphVendor(
+  viteMod: any,
+  base: string,
+  opts: {
+    mode?: string
+    define?: Record<string, any>
+    resolve?: Record<string, any>
+    extraPlugins?: any[]
+    staticCssFiles?: string[]
+    vendorRoot: string
+    key: string
+    frontier: ObservedGraphEntry[]
+    onReady: (entry: VendorCacheEntry) => void
+    onDisable: (key: string) => void
+  },
+): Promise<void> {
+  const existing = loadVendorFromDisk(opts.vendorRoot, opts.key)
+  if (existing) {
+    opts.onReady(existing)
+    return
+  }
+
+  const req = createRequire(join(base, 'package.json'))
+  const inputMap: Record<string, string> = {}
+  const virtualEntries = new Map<string, string>()
+  const specToFile: Record<string, string> = {}
+  const nmPathToFile: Record<string, string> = {}
+  let idx = 0
+
+  for (const entry of opts.frontier) {
+    const chunkName = 'v' + idx++
+    const fileName = chunkName + '.js'
+    if (entry.isEsm) {
+      inputMap[chunkName] = entry.id
+    } else {
+      let keys: string[] = []
+      try {
+        const mod = req(entry.id)
+        if (mod && (typeof mod === 'object' || typeof mod === 'function')) {
+          keys = Object.keys(mod).filter(k => VALID_IDENT.test(k) && !JS_RESERVED.has(k))
+        }
+      } catch {
+        continue
+      }
+      const vid = '\0design-vendor:' + chunkName
+      const lines = [
+        'import _mod from ' + JSON.stringify(entry.id) + ';',
+        'export default _mod;',
+        ...keys.map(k => 'export const ' + k + ' = _mod[' + JSON.stringify(k) + '];'),
+      ]
+      virtualEntries.set(vid, lines.join('\n'))
+      inputMap[chunkName] = vid
+    }
+    for (const spec of entry.bareSpecs) specToFile[spec] = fileName
+    for (const nmKey of entry.nmKeys) nmPathToFile[nmKey] = fileName
+  }
+
+  if (!Object.keys(inputMap).length) {
+    opts.onDisable(opts.key)
+    return
+  }
+
+  await mkdir(opts.vendorRoot, { recursive: true, mode: 0o700 })
+  const tmpDir = join(opts.vendorRoot, '.tmp-' + randomBytes(6).toString('hex'))
+  const finalDir = join(opts.vendorRoot, opts.key)
+  const bundlerKey = viteMod.rolldownVersion ? 'rolldownOptions' : 'rollupOptions'
+  const virtualPlugin = {
+    name: 'design-vendor-virtual',
+    resolveId(id: string) { return virtualEntries.has(id) ? id : null },
+    load(id: string) { return virtualEntries.get(id) ?? null },
+  }
+  const plugins = [
+    ...(virtualEntries.size ? [virtualPlugin] : []),
+    ...(opts.extraPlugins ?? []),
+  ]
+
+  const prevNodeEnv = process.env.NODE_ENV
+  try {
+    const res = await viteMod.build({
+      configFile: false,
+      root: base,
+      base: './',
+      mode: opts.mode || 'production',
+      logLevel: 'silent',
+      publicDir: false,
+      ...(opts.define ? { define: opts.define } : {}),
+      ...(opts.resolve ? { resolve: opts.resolve } : {}),
+      plugins,
+      build: {
+        outDir: tmpDir,
+        emptyOutDir: true,
+        minify: true,
+        cssMinify: false,
+        sourcemap: false,
+        reportCompressedSize: false,
+        modulePreload: false,
+        cssCodeSplit: false,
+        [bundlerKey]: {
+          input: inputMap,
+          preserveEntrySignatures: 'allow-extension',
+          treeshake: true,
+          output: {
+            format: 'es',
+            entryFileNames: '[name].js',
+            chunkFileNames: 'chunk-[name]-[hash].js',
+            assetFileNames: 'asset-[name]-[hash][extname]',
+          },
+        },
+      },
+    })
+    const outputs = Array.isArray(res) ? res : [res]
+    const allChunks = outputs.every((r: any) => Array.isArray(r?.output) && r.output.every((o: any) => o.type === 'chunk'))
+    if (!allChunks) {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+      opts.onDisable(opts.key)
+      return
+    }
+    const files = (await readdir(tmpDir)).filter(f => f.endsWith('.js')).sort()
+    if (!files.length) {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+      opts.onDisable(opts.key)
+      return
+    }
+    let cssFile: string | undefined
+    let assetFiles: string[] | undefined
+    if (opts.staticCssFiles?.length && opts.staticCssFiles.every(f => existsSync(f))) {
+      try {
+        const cssEntryId = '\0design-vendor-static-css'
+        const cssEntryCode = opts.staticCssFiles.map(f => 'import ' + JSON.stringify(f) + ';').join('\n')
+        const cssRes = await viteMod.build({
+          configFile: false,
+          root: base,
+          base: './',
+          mode: opts.mode || 'production',
+          logLevel: 'silent',
+          publicDir: false,
+          plugins: [{
+            name: 'design-vendor-css-entry',
+            resolveId(id: string) { return id === cssEntryId ? id : null },
+            load(id: string) { return id === cssEntryId ? cssEntryCode : null },
+          }],
+          build: {
+            outDir: tmpDir,
+            emptyOutDir: false,
+            minify: false,
+            cssMinify: false,
+            sourcemap: false,
+            reportCompressedSize: false,
+            modulePreload: false,
+            cssCodeSplit: false,
+            assetsDir: '',
+            [bundlerKey]: {
+              input: { '__design-css-noop': cssEntryId },
+              output: {
+                format: 'es',
+                entryFileNames: '[name].js',
+                assetFileNames: 'hst-[name]-[hash][extname]',
+              },
+            },
+          },
+        })
+        await rm(join(tmpDir, '__design-css-noop.js'), { force: true }).catch(() => {})
+        const cssOutputs = (Array.isArray(cssRes) ? cssRes : [cssRes]).flatMap((r: any) => r?.output ?? [])
+        const emittedCss = cssOutputs.find((o: any) => o.type === 'asset' && typeof o.fileName === 'string' && o.fileName.endsWith('.css'))
+        if (emittedCss) {
+          cssFile = emittedCss.fileName
+          assetFiles = cssOutputs
+            .filter((o: any) => o.type === 'asset' && typeof o.fileName === 'string' && o.fileName !== cssFile)
+            .map((o: any) => o.fileName)
+            .sort()
+        }
+      } catch {
+        cssFile = undefined
+        assetFiles = undefined
+      }
+    }
+    await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({
+      specToFile,
+      nmPathToFile,
+      files,
+      ...(cssFile ? { cssFile } : {}),
+      ...(assetFiles?.length ? { assetFiles } : {}),
+    }))
+    await writeFile(join(tmpDir, '.ready'), 'ok')
+    try {
+      await rename(tmpDir, finalDir)
+    } catch {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    }
+    const loaded = loadVendorFromDisk(opts.vendorRoot, opts.key)
+    if (loaded) opts.onReady(loaded)
+    void evictVendorCache(opts.vendorRoot, opts.key)
+  } catch {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    opts.onDisable(opts.key)
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = prevNodeEnv
+  }
+}
+
+export async function preloadViteAppState(
+  viteMod: any,
+  viteEntry: string,
+  root: string,
+  base: string,
+  state: WarmState,
+  cacheDir?: string,
+): Promise<void> {
+  try {
+    if (typeof viteMod.loadConfigFromFile === 'function') {
+      if (!state.viteConfig || state.viteConfig.base !== base || state.viteConfig.viteEntry !== viteEntry) {
+        const loaded = await viteMod.loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, base)
+        state.viteConfig = { base, viteEntry, config: loaded?.config ?? {} }
+      }
+      if (!state.viteConfig.config?.build?.lib) {
+        const vendorRoot = sharedWorkspaceVendorDir(root, cacheDir)
+        const vendorKey = computeVendorKey('vendor-v2', root, base, String(viteMod.version ?? ''))
+        const loaded = loadVendorFromDisk(vendorRoot, vendorKey)
+        if (loaded) state.vendor = loaded
+      }
+    }
+  } catch {}
 }
 
 export async function runViteAppBuild(
@@ -479,11 +1146,9 @@ export async function runViteAppBuild(
     : []
 
   const allowVendor = Boolean(state && canLoadConfig && !baseBuild.lib)
-  const vendorRoot = allowVendor
-    ? (cacheDir ? join(cacheDir, 'vendor') : join(dirname(root), '.vendor-cache'))
-    : undefined
+  const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, cacheDir) : undefined
   const vendorKey = allowVendor
-    ? (!configOrDepsChanged && state!.vendor ? state!.vendor.key : computeVendorKey(root, base, String(viteMod.version ?? '')))
+    ? (!configOrDepsChanged && state!.vendor ? state!.vendor.key : computeVendorKey('vendor-v2', root, base, String(viteMod.version ?? '')))
     : undefined
 
   let vendorEntry: VendorCacheEntry | undefined
@@ -510,40 +1175,21 @@ export async function runViteAppBuild(
 
   if (vendorEntry) {
     const vendorPrefix = (prefix.endsWith('/') ? prefix : prefix + '/') + '__vendor/'
-    const externalPlugin = {
-      name: 'design-vendor-external',
-      enforce: 'pre',
-      resolveId(source: string, importer?: string) {
-        if (!importer || importer.startsWith('\0')) return null
-        const mapped = vendorEntry!.specToFile[source]
-        if (mapped) return { id: vendorPrefix + mapped, external: true }
-        return null
-      },
-      transformIndexHtml() {
-        return vendorEntry!.files.map(file => ({
-          tag: 'link',
-          attrs: { rel: 'modulepreload', href: vendorPrefix + file },
-          injectTo: 'head-prepend' as const,
-        }))
-      },
-    }
+    const externalPlugin = createVendorExternalPlugin(vendorEntry, vendorPrefix, root, base, {
+      allowVirtualImporters: false,
+      injectModulePreload: true,
+    })
     await viteMod.build({
       ...(baseCfg ?? {}),
       configFile: false,
       root: base,
       base: prefix,
+      mode: 'production',
       logLevel: 'silent',
       plugins: [externalPlugin, ...basePlugins],
       build: buildOverrides,
     })
-    const dstVendor = join(destination, '__vendor')
-    await mkdir(dstVendor, { recursive: true })
-    await Promise.all(vendorEntry.files.map(async file => {
-      const src = join(vendorEntry!.dir, file)
-      const dst = join(dstVendor, file)
-      try { await link(src, dst) }
-      catch { await copyFile(src, dst) }
-    }))
+    await copyVendorFiles(vendorEntry, destination)
     return
   }
 
@@ -590,6 +1236,7 @@ export async function runViteAppBuild(
     ...(canLoadConfig ? { configFile: false } : {}),
     root: base,
     base: prefix,
+    mode: 'production',
     logLevel: 'silent',
     ...(canLoadConfig ? { plugins: [...extraPlugins, ...basePlugins] } : {}),
     build: buildOverrides,
@@ -686,9 +1333,21 @@ function findStorybookCore(dirs: string[]): { entry: string; pkgPath: string; ov
   return undefined
 }
 
+type PreviewPresetRun = {
+  root: string
+  base: string
+  changes?: FileChanges
+  stories?: string[]
+  argTypes?: string
+  webpack: boolean
+  vendorEntry?: VendorCacheEntry
+  observeState?: GraphObserveState
+  capturedConfig?: Record<string, any>
+}
+
 // Applied after the project's own configuration, so its stories, addons and
 // preview annotations keep resolving from the real config directory.
-function previewPreset(run: { changes?: FileChanges; stories?: string[]; argTypes?: string; webpack: boolean }) {
+function previewPreset(run: PreviewPresetRun) {
   let changes = run.changes
   return {
     type: 'virtual',
@@ -718,6 +1377,27 @@ function previewPreset(run: { changes?: FileChanges; stories?: string[]; argType
       config.build[bundlerKey] = {
         ...config.build[bundlerKey],
         treeshake: false,
+      }
+      // Snapshot the clean Storybook Vite config before our per-build vendor plugins
+      // or Storybook's post-viteFinal `enforce-build-options` plugin are attached.
+      const cleanPlugins = filterPlugins(config.plugins, SB_INTERNAL_DROP_PLUGINS)
+      run.capturedConfig = {
+        ...config,
+        build: {
+          ...config.build,
+          [bundlerKey]: { ...config.build[bundlerKey] },
+        },
+        plugins: cleanPlugins,
+      }
+      if (run.vendorEntry) {
+        const externalPlugin = createVendorExternalPlugin(run.vendorEntry, '/__vendor/', run.root, run.base, {
+          allowVirtualImporters: true,
+          injectModulePreload: true,
+        })
+        config.plugins = [externalPlugin, ...cleanPlugins]
+      } else if (run.observeState) {
+        const observePlugin = createGraphVendorObservePlugin(run.root, run.base, run.observeState)
+        config.plugins = [observePlugin, ...cleanPlugins]
       }
       return config
     },
@@ -753,6 +1433,22 @@ async function writeArgTypes(dir: string, args: Options['args']) {
   return file
 }
 
+function computeStorybookVendorKey(
+  root: string,
+  base: string,
+  configDir: string,
+  sbPkgPath: string,
+  viteVersion: string,
+  useTempCore: boolean,
+): string {
+  const extraFiles: Array<{ path: string; label: string }> = [
+    { path: sbPkgPath, label: 'SB:package.json' },
+    ...listConfigFiles(configDir).map(p => ({ path: p, label: 'CFG:' + basename(p) })),
+  ]
+  const extraTag = useTempCore ? 'temp' : relative(base, configDir).replaceAll('\\', '/')
+  return computeVendorKey('sb-vendor-v1', root, base, viteVersion, extraFiles, extraTag)
+}
+
 export async function buildStorybookFast(
   root: string,
   base: string,
@@ -764,6 +1460,7 @@ export async function buildStorybookFast(
     state?: WarmState
     changes?: FileChanges
     useTempCore?: boolean
+    cacheDir?: string
   } = {},
 ): Promise<void> {
   const coreLoc = findStorybookCore([base, root])
@@ -778,25 +1475,154 @@ export async function buildStorybookFast(
   )
   if (!coreLoc) return void await cli()
 
-  const argTypes = await writeArgTypes(dirname(output), opts.args)
-  const preset = { changes: opts.changes, stories: opts.stories, argTypes, webpack: false }
+  const state = opts.state
+  if (state?.sbVendorPending) await state.sbVendorPending
+
+  const resolvedConfigDir = opts.configDir ?? join(base, '.storybook')
+  const hasArgs = Boolean(opts.args && Object.keys(opts.args).length)
+  const storiesKey = opts.stories ? JSON.stringify([...opts.stories].sort()) : ''
+  const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
+
+  const configOrDepsChanged = !opts.changes || opts.changes.all ||
+    [...opts.changes.changed, ...opts.changes.deleted].some(f => {
+      const norm = f.replaceAll('\\', '/')
+      return VENDOR_INVALIDATING.test(norm) || /(?:^|\/)\.storybook(?:\/|$)/.test(norm)
+    })
+  if (configOrDepsChanged && state) {
+    state.sbVendor = undefined
+    state.sbVendorDisabledKey = undefined
+  }
+
+  const allowVendor = Boolean(state && viteEntry)
+  const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, opts.cacheDir) : undefined
+  const viteVersion = allowVendor ? viteVersionFromEntry(viteEntry, state && state.viteEntry === viteEntry ? state.viteMod : undefined) : ''
+  const vendorKey = allowVendor
+    ? (!configOrDepsChanged && state!.sbVendor
+        ? state!.sbVendor.key
+        : computeStorybookVendorKey(root, base, resolvedConfigDir, coreLoc.pkgPath, viteVersion, Boolean(opts.useTempCore)))
+    : undefined
+
+  let vendorEntry: VendorCacheEntry | undefined
+  if (allowVendor && vendorRoot && vendorKey && state!.sbVendorDisabledKey !== vendorKey) {
+    vendorEntry = state!.sbVendor?.key === vendorKey ? state!.sbVendor : loadVendorFromDisk(vendorRoot, vendorKey)
+    if (vendorEntry) state!.sbVendor = vendorEntry
+  }
+
+  const canWarmBypass = Boolean(
+    !opts.useTempCore &&
+    !hasArgs &&
+    state?.sbWarm &&
+    state.sbWarm.base === base &&
+    state.sbWarm.configDir === resolvedConfigDir &&
+    state.sbWarm.storiesKey === storiesKey &&
+    opts.changes && !opts.changes.all &&
+    opts.changes.deleted.length === 0 &&
+    !opts.changes.changed.some(f => {
+      const norm = f.replaceAll('\\', '/')
+      return VENDOR_INVALIDATING.test(norm) || SB_BYPASS_BLOCKING.test(norm)
+    }) &&
+    existsSync(join(state.sbWarm.staticSourceDir, 'index.json')),
+  )
+
   const start = performance.now()
   let exitCode: number | null = 0
+
+  // Fast path: component/CSS/util edit on warm Storybook — bypass buildStaticStandalone
+  // and run Vite directly with the captured Storybook config + persistent __vendor/.
+  if (canWarmBypass && state?.sbWarm) {
+    const sbWarm = state.sbWarm
+    let bypassed = false
+    try {
+      forgetVueTypes([base], editedFiles(base, opts.changes))
+      await withStdoutToStderr(async () => {
+        let viteMod = state.viteEntry === sbWarm.viteEntry ? state.viteMod : undefined
+        if (!viteMod) {
+          viteMod = await import(pathToFileURL(sbWarm.viteEntry).href)
+          state.viteMod = viteMod
+          state.viteEntry = sbWarm.viteEntry
+        }
+        const cleanPlugins = filterPlugins(sbWarm.viteConfig.plugins, SB_INTERNAL_DROP_PLUGINS)
+        const outDirPlugin = {
+          name: 'design-sb-outdir',
+          enforce: 'post' as const,
+          config: () => ({ build: { outDir: output, emptyOutDir: false } }),
+          configEnvironment: (name: string) => name === 'client' ? { build: { outDir: output, emptyOutDir: false } } : null,
+        }
+        const warmPlugins: any[] = []
+        if (vendorEntry) {
+          warmPlugins.push(createVendorExternalPlugin(vendorEntry, '/__vendor/', root, base, {
+            allowVirtualImporters: true,
+            injectModulePreload: true,
+          }))
+        }
+        warmPlugins.push(...cleanPlugins, outDirPlugin)
+
+        const prevCwd = process.cwd()
+        process.env.STORYBOOK_PROJECT_ROOT = root
+        process.env.STORYBOOK_DISABLE_TELEMETRY = '1'
+        if (prevCwd !== base) process.chdir(base)
+        try {
+          await viteMod.build({
+            ...sbWarm.viteConfig,
+            logLevel: 'silent',
+            build: {
+              ...sbWarm.viteConfig.build,
+              outDir: output,
+              emptyOutDir: false,
+            },
+            plugins: warmPlugins,
+          })
+        } finally {
+          if (prevRoot === undefined) delete process.env.STORYBOOK_PROJECT_ROOT
+          else process.env.STORYBOOK_PROJECT_ROOT = prevRoot
+          if (prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
+        }
+        await linkOrCopyFiles(sbWarm.staticSourceDir, output, sbWarm.staticFiles)
+        if (vendorEntry) await copyVendorFiles(vendorEntry, output)
+        if (!existsSync(join(output, 'iframe.html')) || !existsSync(join(output, 'index.json'))) {
+          throw new Error('Warm Storybook bypass produced incomplete output')
+        }
+        bypassed = true
+      })
+    } catch {
+      state.sbWarm = undefined
+      await emptyDir(output)
+    }
+    if (bypassed) {
+      recordBuildTiming('storybook', 'build', 5, ['--preview-only', '--quiet'], start, 0)
+      return
+    }
+  }
+
+  const argTypes = await writeArgTypes(dirname(output), opts.args)
+  const shouldObserve = Boolean(allowVendor && !vendorEntry && vendorRoot && vendorKey && state!.sbVendorDisabledKey !== vendorKey)
+  const observeState: GraphObserveState | undefined = shouldObserve ? { frontier: [] } : undefined
+  const preset: PreviewPresetRun = {
+    root,
+    base,
+    changes: opts.changes,
+    stories: opts.stories,
+    argTypes,
+    webpack: false,
+    vendorEntry,
+    observeState,
+  }
   try {
+    if (state) state.sbWarm = undefined
     forgetVueTypes([base], editedFiles(base, opts.changes))
     await withStdoutToStderr(async () => {
-      let sbCore = opts.useTempCore ? opts.state?.tempSbCore : opts.state?.sbCore
-      let sbPkg = opts.useTempCore ? opts.state?.tempSbPkg : opts.state?.sbPkg
+      let sbCore = opts.useTempCore ? state?.tempSbCore : state?.sbCore
+      let sbPkg = opts.useTempCore ? state?.tempSbPkg : state?.sbPkg
       if (!sbCore) {
         sbCore = await import(pathToFileURL(coreLoc.entry).href)
         sbPkg = JSON.parse(await readFile(coreLoc.pkgPath, 'utf8'))
-        if (opts.state) {
+        if (state) {
           if (opts.useTempCore) {
-            opts.state.tempSbCore = sbCore
-            opts.state.tempSbPkg = sbPkg
+            state.tempSbCore = sbCore
+            state.tempSbPkg = sbPkg
           } else {
-            opts.state.sbCore = sbCore
-            opts.state.sbPkg = sbPkg
+            state.sbCore = sbCore
+            state.sbPkg = sbPkg
           }
         }
       }
@@ -804,12 +1630,13 @@ export async function buildStorybookFast(
         throw Object.assign(new Error('Storybook core-server missing buildStaticStandalone'), { fallbackCli: true })
       }
       const prevCwd = process.cwd()
+      const prevExitCode = process.exitCode
       process.env.STORYBOOK_PROJECT_ROOT = root
       process.env.STORYBOOK_DISABLE_TELEMETRY = '1'
       if (prevCwd !== base) process.chdir(base)
       try {
         await sbCore.buildStaticStandalone({
-          configDir: opts.configDir ?? join(base, '.storybook'),
+          configDir: resolvedConfigDir,
           overridePresets: [coreLoc.override, previewPreset(preset)],
           outputDir: output,
           previewOnly: true,
@@ -820,9 +1647,53 @@ export async function buildStorybookFast(
           packageJson: sbPkg,
         })
       } finally {
+        process.exitCode = prevExitCode
         if (prevRoot === undefined) delete process.env.STORYBOOK_PROJECT_ROOT
         else process.env.STORYBOOK_PROJECT_ROOT = prevRoot
         if (prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
+      }
+      if (vendorEntry) {
+        await copyVendorFiles(vendorEntry, output)
+      }
+      if (state && !opts.useTempCore && !hasArgs && preset.capturedConfig && viteEntry && existsSync(join(output, 'index.json'))) {
+        const staticFiles = await listStaticFiles(output)
+        state.sbWarm = {
+          base,
+          configDir: resolvedConfigDir,
+          storiesKey,
+          viteConfig: preset.capturedConfig,
+          viteEntry,
+          staticSourceDir: output,
+          staticFiles,
+        }
+      }
+      if (shouldObserve && observeState && observeState.frontier.length > 0 && state && vendorRoot && vendorKey && viteEntry) {
+        const extraPlugins = pickNamedPlugins(
+          preset.capturedConfig?.plugins,
+          new Set(['storybook:external-globals-plugin', 'storybook:react-dedupe']),
+        )
+        const pending = (async () => {
+          let viteMod = state.viteEntry === viteEntry ? state.viteMod : undefined
+          if (!viteMod) {
+            viteMod = await import(pathToFileURL(viteEntry).href)
+            state.viteMod = viteMod
+            state.viteEntry = viteEntry
+          }
+          await prebundleGraphVendor(viteMod, base, {
+            mode: observeState.capturedMode || 'production',
+            define: observeState.capturedDefine,
+            resolve: preset.capturedConfig?.resolve,
+            extraPlugins,
+            vendorRoot,
+            key: vendorKey,
+            frontier: observeState.frontier,
+            onReady: entry => { state.sbVendor = entry },
+            onDisable: key => { state.sbVendorDisabledKey = key },
+          })
+        })().catch(() => {}).finally(() => {
+          if (state.sbVendorPending === pending) state.sbVendorPending = undefined
+        })
+        state.sbVendorPending = pending
       }
     })
   } catch (error) {
@@ -841,7 +1712,7 @@ export async function buildStorybookFast(
   }
 }
 
-function findHistoireModules(dirs: string[]): { hnode: string; viteEntry: string } | undefined {
+function findHistoireModules(dirs: string[]): { hnode: string; viteEntry: string; pkgPath: string } | undefined {
   const hnode = findInModules(dirs, 'histoire/dist/node')
   const viteEntry = findInModules(dirs, 'vite/dist/node/index.js')
   if (!hnode || !viteEntry) return undefined
@@ -850,7 +1721,65 @@ function findHistoireModules(dirs: string[]): { hnode: string; viteEntry: string
     'collect/index.js', 'build/vite-config.js', 'build/html.js', 'build-serialize.js', 'alias.js',
   ]
   if (!required.every(f => existsSync(join(hnode, f)))) return undefined
-  return { hnode, viteEntry }
+  const pkgPath = join(dirname(dirname(hnode)), 'package.json')
+  return { hnode, viteEntry, pkgPath }
+}
+
+async function loadHistoireModules(hnode: string, state?: WarmState): Promise<HistoireModules> {
+  if (state?.hstModules && state.hstModules.hnode === hnode) return state.hstModules
+  const load = (p: string) => import(pathToFileURL(join(hnode, p)).href)
+  const [
+    { createContext },
+    { findAllStories },
+    { scanMarkdownFiles },
+    { getViteConfigWithPlugins },
+    { acquireViteServer },
+    { useCollectStories },
+    { createBuildViteConfig },
+    { generateEntryHtml },
+    { getSerializedStoryData },
+    { APP_PATH },
+  ] = await Promise.all([
+    load('context.js'),
+    load('stories.js'),
+    load('markdown.js'),
+    load('vite/index.js'),
+    load('vite/acquire-server.js'),
+    load('collect/index.js'),
+    load('build/vite-config.js'),
+    load('build/html.js'),
+    load('build-serialize.js'),
+    load('alias.js'),
+  ])
+  const mods: HistoireModules = {
+    hnode,
+    createContext,
+    findAllStories,
+    scanMarkdownFiles,
+    getViteConfigWithPlugins,
+    acquireViteServer,
+    useCollectStories,
+    createBuildViteConfig,
+    generateEntryHtml,
+    getSerializedStoryData,
+    APP_PATH,
+  }
+  if (state) state.hstModules = mods
+  return mods
+}
+
+function computeHistoireVendorKey(
+  root: string,
+  base: string,
+  configRel: string,
+  hstPkgPath: string,
+  viteVersion: string,
+): string {
+  const extraFiles: Array<{ path: string; label: string }> = [
+    { path: join(base, configRel), label: 'HST:config' },
+    { path: hstPkgPath, label: 'HST:package.json' },
+  ]
+  return computeVendorKey('hst-vendor-v2', root, base, viteVersion, extraFiles, configRel)
 }
 
 async function applyHistoireControls(output: string, options: Options) {
@@ -878,6 +1807,7 @@ export async function buildHistoireFast(
   options: Options,
   state?: WarmState,
   changes?: FileChanges,
+  cacheDir?: string,
 ): Promise<void> {
   if (!pkg.config) throw new Error('Histoire configuration is missing')
   const found = findHistoireModules([base, root])
@@ -886,7 +1816,7 @@ export async function buildHistoireFast(
     const folder = await mkdtemp(join(base, '.design-config-'))
     try {
       const config = join(folder, 'histoire.config.mjs')
-      const threads = Math.max(1, Math.min(pkg.stories.length || 2, 4))
+      const threads = Math.max(1, Math.min(Math.ceil((pkg.stories.length || 1) / 8), 4))
       await writeFile(config, `
         import project from '../${pkg.config}'
         export default {
@@ -908,9 +1838,27 @@ export async function buildHistoireFast(
     return
   }
 
+  if (state?.hstVendorPending) await state.hstVendorPending
+
+  const histoireConfigChanged = Boolean(
+    changes && !changes.all &&
+    [...changes.changed, ...changes.deleted].some(f => /(?:^|\/)histoire\.config\.[cm]?[jt]s$/.test(f.replaceAll('\\', '/'))),
+  )
+  const configOrDepsChanged = !changes || changes.all || histoireConfigChanged ||
+    [...changes.changed, ...changes.deleted].some(f => VENDOR_INVALIDATING.test(f.replaceAll('\\', '/')))
+  if (configOrDepsChanged && state) {
+    state.hstVendor = undefined
+    state.hstVendorDisabledKey = undefined
+  }
+  if (histoireConfigChanged && state?.histoire) {
+    await destroyWarmHistoire(state.histoire)
+    state.histoire = undefined
+  }
+
   const start = performance.now()
   let exitCode: number | null = 0
   let ephemeral: WarmHistoire | undefined
+  const prevNodeEnv = process.env.NODE_ENV
   try {
     await withStdoutToStderr(async () => {
       const prevCwd = process.cwd()
@@ -922,38 +1870,27 @@ export async function buildHistoireFast(
             await destroyWarmHistoire(state.histoire)
             state.histoire = undefined
           }
-          const load = (p: string) => import(pathToFileURL(join(found.hnode, p)).href)
-          const [
-            { createContext },
-            { findAllStories },
-            { scanMarkdownFiles },
-            { getViteConfigWithPlugins },
-            { acquireViteServer },
-            { useCollectStories },
-            { createBuildViteConfig },
-            { generateEntryHtml },
-            { getSerializedStoryData },
-            { APP_PATH },
-            viteMod,
-          ] = await Promise.all([
-            load('context.js'),
-            load('stories.js'),
-            load('markdown.js'),
-            load('vite/index.js'),
-            load('vite/acquire-server.js'),
-            load('collect/index.js'),
-            load('build/vite-config.js'),
-            load('build/html.js'),
-            load('build-serialize.js'),
-            load('alias.js'),
-            import(pathToFileURL(found.viteEntry).href),
+          const [hstMods, viteMod] = await Promise.all([
+            loadHistoireModules(found.hnode, state),
+            state?.viteEntry === found.viteEntry && state.viteMod
+              ? Promise.resolve(state.viteMod)
+              : import(pathToFileURL(found.viteEntry).href),
           ])
+          if (state) {
+            state.viteMod = viteMod
+            state.viteEntry = found.viteEntry
+          }
+          const {
+            createContext, findAllStories, scanMarkdownFiles, getViteConfigWithPlugins,
+            acquireViteServer, useCollectStories, createBuildViteConfig, generateEntryHtml,
+            getSerializedStoryData, APP_PATH,
+          } = hstMods
           const ctx = await createContext({ configFile: join(base, pkg.config!), mode: 'build' })
-          ctx.config.collectMaxThreads ??= Math.max(1, Math.min(pkg.stories.length || 2, 4))
+          ctx.config.collectMaxThreads ??= Math.max(1, Math.min(Math.ceil((pkg.stories.length || 1) / 8), 4))
           // Register the session first. A failed first build then releases its
           // server and collection threads like any later failure.
           session = {
-            base, ctx, watcher: new EventEmitter(),
+            base, ctx, watcher: new EventEmitter(), collected: false,
             mods: { findAllStories, scanMarkdownFiles, createBuildViteConfig, generateEntryHtml, getSerializedStoryData, APP_PATH, viteMod },
           }
           if (state) state.histoire = session
@@ -963,18 +1900,38 @@ export async function buildHistoireFast(
           const { viteConfig } = await getViteConfigWithPlugins(true, ctx)
           const server = await acquireViteServer(viteMod.mergeConfig(viteConfig, {
             optimizeDeps: { include: [], noDiscovery: true },
-            server: { middlewareMode: true },
+            server: { middlewareMode: true, hmr: false, ws: false },
           }))
           session.server = server
           await server.pluginContainer.buildStart({})
           const collector = useCollectStories({ server, mainServer: { watcher: session.watcher }, throws: true }, ctx)
           session.collector = collector
           await Promise.all(ctx.storyFiles.map((f: any) => collector.executeStoryFile(f)))
+          session.collected = true
         } else {
           const { ctx, server, collector, watcher, mods } = session
           // Invalidate changed and deleted files in both the Vite collection server and Tinypool workers.
           let storiesToExecute: any[] = ctx.storyFiles
-          if (changes?.all || !changes) {
+          if (!session.collected) {
+            if (changes?.all || !changes) {
+              await mods.findAllStories(ctx)
+              await mods.scanMarkdownFiles(ctx)
+              collector.clearCache()
+            } else {
+              const storyTopologyChanged = [...changes.changed, ...changes.deleted].some(
+                f => /\.(?:story|stories)\.|(\.md$)/.test(f),
+              )
+              if (storyTopologyChanged) {
+                await mods.findAllStories(ctx)
+                await mods.scanMarkdownFiles(ctx)
+              }
+              const edited = editedFiles(base, changes)
+              forgetVueTypes([base], edited)
+              for (const f of edited) watcher.emit('change', f)
+              collector.clearCache()
+            }
+            storiesToExecute = ctx.storyFiles
+          } else if (changes?.all || !changes) {
             await mods.findAllStories(ctx)
             await mods.scanMarkdownFiles(ctx)
             collector.clearCache()
@@ -999,7 +1956,7 @@ export async function buildHistoireFast(
 
             // When edits are incremental on a multi-story project, walk reverse
             // moduleGraph importers BEFORE invalidation to find only affected story files.
-            if (!storyTopologyChanged && changes.deleted.length === 0 && ctx.storyFiles.length > 2) {
+            if (!storyTopologyChanged && changes.deleted.length === 0 && ctx.storyFiles.length >= 2) {
               const storyByPath = new Map<string, any>()
               for (const sf of ctx.storyFiles) {
                 storyByPath.set(sf.path, sf)
@@ -1043,10 +2000,28 @@ export async function buildHistoireFast(
               }
             }
 
-            for (const f of invalidated) watcher.emit('change', f)
-            collector.clearCache()
+            if (!storyTopologyChanged && changes.deleted.length === 0) {
+              const now = Date.now()
+              for (const f of invalidated) {
+                watcher.emit('change', f)
+                const targets = new Set<string>([f])
+                try { targets.add(realpathSync(f)) } catch {}
+                for (const target of targets) {
+                  const modsForFile = server.moduleGraph.getModulesByFile(target)
+                  if (modsForFile) {
+                    for (const m of modsForFile) {
+                      server.moduleGraph.invalidateModule(m, undefined, now, true)
+                    }
+                  }
+                }
+              }
+            } else {
+              for (const f of invalidated) watcher.emit('change', f)
+              collector.clearCache()
+            }
           }
           await Promise.all(storiesToExecute.map((f: any) => collector.executeStoryFile(f)))
+          session.collected = true
         }
 
         const { ctx, server, mods } = session
@@ -1055,6 +2030,50 @@ export async function buildHistoireFast(
         const bundlerKey = cfg.build?.rolldownOptions ? 'rolldownOptions' : 'rollupOptions'
         const sandboxEntry = join(mods.APP_PATH, 'bundle-sandbox.js')
         cfg.plugins ??= []
+
+        const allowVendor = Boolean(state)
+        const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, cacheDir) : undefined
+        const vendorKey = allowVendor
+          ? (!configOrDepsChanged && state!.hstVendor
+              ? state!.hstVendor.key
+              : computeHistoireVendorKey(root, base, pkg.config!, found.pkgPath, String(mods.viteMod.version ?? '')))
+          : undefined
+        let vendorEntry: VendorCacheEntry | undefined
+        if (allowVendor && vendorRoot && vendorKey && state!.hstVendorDisabledKey !== vendorKey) {
+          vendorEntry = state!.hstVendor?.key === vendorKey ? state!.hstVendor : loadVendorFromDisk(vendorRoot, vendorKey)
+          if (vendorEntry) state!.hstVendor = vendorEntry
+        }
+
+        const shouldObserve = Boolean(allowVendor && !vendorEntry && vendorRoot && vendorKey && state!.hstVendorDisabledKey !== vendorKey)
+        const observeState: GraphObserveState | undefined = shouldObserve ? { frontier: [] } : undefined
+        const hstStaticCss = [join(mods.APP_PATH, 'style.css'), join(mods.APP_PATH, 'bundled', 'app.css')]
+          .filter(f => existsSync(f))
+
+        if (vendorEntry) {
+          cfg.plugins.unshift(createVendorExternalPlugin(vendorEntry, '/__vendor/', root, base, {
+            allowVirtualImporters: true,
+            injectModulePreload: false,
+          }))
+          if (vendorEntry.cssFile && hstStaticCss.length) {
+            const cssSet = new Set(hstStaticCss.map(f => f.replaceAll('\\', '/')))
+            const emptyCssId = '\0design-empty-hst-css'
+            cfg.plugins.unshift({
+              name: 'design-hst-static-css',
+              enforce: 'pre',
+              resolveId(source: string) {
+                if (source === 'histoire-style' || source === 'histoire-bundled-style' ||
+                  cssSet.has(source.replaceAll('\\', '/'))) {
+                  return emptyCssId
+                }
+                return null
+              },
+              load(id: string) { return id === emptyCssId ? '' : null },
+            })
+          }
+        } else if (observeState) {
+          cfg.plugins.unshift(createGraphVendorObservePlugin(root, base, observeState))
+        }
+
         cfg.plugins.push({
           name: 'design-histoire-sandbox-only',
           enforce: 'post',
@@ -1085,12 +2104,50 @@ export async function buildHistoireFast(
         const styleOutput = result.output.find((o: any) => o.name === 'style.css' && o.type === 'asset')
         const sandboxOutput = result.output.find((o: any) => o.name === 'bundle-sandbox' && o.type === 'chunk')
         if (!sandboxOutput) throw new Error('Histoire sandbox entry was not emitted')
-        const sandboxHtml = mods.generateEntryHtml(sandboxOutput.fileName, styleOutput?.fileName ?? '', {}, ctx)
+        let sandboxHtml: string = mods.generateEntryHtml(sandboxOutput.fileName, styleOutput?.fileName ?? '', {}, ctx)
+        if (vendorEntry) {
+          if (vendorEntry.cssFile) {
+            const cssTag = `  <link rel="stylesheet" href="/__vendor/${vendorEntry.cssFile}">`
+            if (sandboxHtml.includes('<link rel="stylesheet"')) {
+              sandboxHtml = sandboxHtml.replace('<link rel="stylesheet"', cssTag.trimStart() + '\n  <link rel="stylesheet"')
+            } else if (sandboxHtml.includes('</head>')) {
+              sandboxHtml = sandboxHtml.replace('</head>', cssTag + '\n</head>')
+            } else {
+              sandboxHtml = cssTag + '\n' + sandboxHtml
+            }
+          }
+          const preloads = vendorEntry.files
+            .map(file => `  <link rel="modulepreload" href="/__vendor/${file}">`)
+            .join('\n')
+          sandboxHtml = sandboxHtml.includes('</head>')
+            ? sandboxHtml.replace('</head>', preloads + '\n</head>')
+            : preloads + '\n' + sandboxHtml
+        }
         await mkdir(output, { recursive: true })
+        if (vendorEntry) await copyVendorFiles(vendorEntry, output)
         await writeFile(join(output, '__sandbox.html'), sandboxHtml, 'utf8')
         await writeFile(join(output, 'histoire.json'), JSON.stringify(mods.getSerializedStoryData(ctx)), 'utf8')
         await applyHistoireControls(output, options)
+
+        if (shouldObserve && observeState && observeState.frontier.length > 0 && state && vendorRoot && vendorKey) {
+          const pending = prebundleGraphVendor(mods.viteMod, base, {
+            mode: observeState.capturedMode || 'development',
+            define: observeState.capturedDefine,
+            resolve: cfg.resolve,
+            staticCssFiles: hstStaticCss,
+            vendorRoot,
+            key: vendorKey,
+            frontier: observeState.frontier,
+            onReady: entry => { state.hstVendor = entry },
+            onDisable: key => { state.hstVendorDisabledKey = key },
+          }).catch(() => {}).finally(() => {
+            if (state.hstVendorPending === pending) state.hstVendorPending = undefined
+          })
+          state.hstVendorPending = pending
+        }
       } finally {
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV
+        else process.env.NODE_ENV = prevNodeEnv
         if (prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
       }
     })
@@ -1224,10 +2281,152 @@ export async function buildTemporaryStorybookFast(
       changes: opts.changes && { all: true, changed: [], deleted: [] },
       args: opts.args,
       useTempCore: true,
+      cacheDir: opts.cacheDir,
     })
   } finally {
     if (cleanupConfig && configDir) await rm(configDir, { recursive: true, force: true }).catch(() => {})
     if (harness.cleanup) await rm(harness.dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+// Best-effort proactive pre-warming for persistent build workers.
+// Pre-imports Vite, Storybook/Histoire modules, vite.config, and ready on-disk
+// __vendor/ manifests before the first preview.build request arrives.
+// Returns true when this worker is already hot-ready (sub-50ms first build),
+// false when the explorer still requires a first real build to warm up.
+export async function preloadExplorer(
+  root: string,
+  base: string,
+  pkg: Package,
+  options: Options,
+  state: WarmState,
+  cacheDir?: string,
+): Promise<boolean> {
+  try {
+    let warmReady = false
+    await withStdoutToStderr(async () => {
+      const explorer = options.explorer ?? pkg.explorers[0]
+      const vendorRoot = sharedWorkspaceVendorDir(root, cacheDir)
+      const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
+      const tasks: Promise<void>[] = []
+
+      const viteReady: Promise<any> = viteEntry
+        ? (state.viteEntry === viteEntry && state.viteMod
+            ? Promise.resolve(state.viteMod)
+            : import(pathToFileURL(viteEntry).href).then(mod => {
+                state.viteMod = mod
+                state.viteEntry = viteEntry
+                return mod
+              }).catch(() => undefined))
+        : Promise.resolve(undefined)
+
+      if (viteEntry) {
+        tasks.push((async () => {
+          const viteMod = await viteReady
+          if (!viteMod) return
+          await preloadViteAppState(viteMod, viteEntry, root, base, state, cacheDir)
+          if (explorer === 'app' && state.viteConfig && state.vendor) {
+            warmReady = true
+          }
+        })().catch(() => {}))
+
+        // When a Storybook/Histoire package also has a Vite app view, pre-warm
+        // the isolated app worker thread in parallel.
+        if (pkg.application && explorer && explorer !== 'app' && options.useApp !== false && !options.screen) {
+          tasks.push((async () => {
+            if (!state.appWorker || !state.appWorker.isAlive()) {
+              state.appWorker = new AppBuildWorker()
+            }
+            await state.appWorker.preload(viteEntry, root, base, cacheDir)
+          })().catch(() => {}))
+        }
+      }
+
+      if (explorer === 'storybook' || (!options.explorer && pkg.explorers.includes('storybook'))) {
+        tasks.push((async () => {
+          const coreLoc = findStorybookCore([base, root])
+          if (!coreLoc) return
+          const [sbCore, sbPkgRaw] = await Promise.all([
+            state.sbCore ? Promise.resolve(state.sbCore) : import(pathToFileURL(coreLoc.entry).href),
+            state.sbPkg ? Promise.resolve(undefined) : readFile(coreLoc.pkgPath, 'utf8'),
+          ])
+          if (!state.sbCore) {
+            state.sbCore = sbCore
+            if (sbPkgRaw) state.sbPkg = JSON.parse(sbPkgRaw)
+          }
+          const viteMod = await viteReady
+          const viteVersion = viteVersionFromEntry(viteEntry, viteMod)
+          const configDir = join(base, '.storybook')
+          const key = computeStorybookVendorKey(root, base, configDir, coreLoc.pkgPath, viteVersion, false)
+          const loaded = loadVendorFromDisk(vendorRoot, key)
+          if (loaded) state.sbVendor = loaded
+        })().catch(() => {}))
+      }
+
+      if (explorer === 'histoire' || (!options.explorer && pkg.explorers.includes('histoire'))) {
+        tasks.push((async () => {
+          const found = findHistoireModules([base, root])
+          if (!found) return
+          const [hstMods, viteMod] = await Promise.all([
+            loadHistoireModules(found.hnode, state),
+            viteReady,
+          ])
+          if (pkg.config) {
+            const viteVersion = viteVersionFromEntry(found.viteEntry, viteMod)
+            const key = computeHistoireVendorKey(root, base, pkg.config, found.pkgPath, viteVersion)
+            const loaded = loadVendorFromDisk(vendorRoot, key)
+            if (loaded) state.hstVendor = loaded
+            // Pre-initialize the Histoire context, Vite collection server, and
+            // Tinypool worker (minThreads: 1 boots worker.js + jsdom in parallel)
+            // so peer slots are hot before preview.build arrives.
+            if (viteMod && (!state.histoire || state.histoire.base !== base)) {
+              if (state.histoire) {
+                await destroyWarmHistoire(state.histoire)
+                state.histoire = undefined
+              }
+              const prevCwd = process.cwd()
+              if (prevCwd !== base) process.chdir(base)
+              try {
+                const {
+                  createContext, findAllStories, scanMarkdownFiles, getViteConfigWithPlugins,
+                  acquireViteServer, useCollectStories, createBuildViteConfig, generateEntryHtml,
+                  getSerializedStoryData, APP_PATH,
+                } = hstMods
+                const ctx = await createContext({ configFile: join(base, pkg.config), mode: 'build' })
+                ctx.config.collectMaxThreads ??= Math.max(1, Math.min(Math.ceil((pkg.stories.length || 1) / 8), 4))
+                const session: WarmHistoire = {
+                  base, ctx, watcher: new EventEmitter(), collected: false,
+                  mods: { findAllStories, scanMarkdownFiles, createBuildViteConfig, generateEntryHtml, getSerializedStoryData, APP_PATH, viteMod },
+                }
+                state.histoire = session
+                await findAllStories(ctx)
+                await scanMarkdownFiles(ctx)
+                const { viteConfig } = await getViteConfigWithPlugins(true, ctx)
+                const server = await acquireViteServer(viteMod.mergeConfig(viteConfig, {
+                  optimizeDeps: { include: [], noDiscovery: true },
+                  server: { middlewareMode: true, hmr: false, ws: false },
+                }))
+                session.server = server
+                await server.pluginContainer.buildStart({})
+                session.collector = useCollectStories({ server, mainServer: { watcher: session.watcher }, throws: true }, ctx)
+              } catch {
+                if (state.histoire) {
+                  await destroyWarmHistoire(state.histoire)
+                  state.histoire = undefined
+                }
+              } finally {
+                if (prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
+              }
+            }
+          }
+        })().catch(() => {}))
+      }
+
+      await Promise.all(tasks)
+    })
+    return warmReady
+  } catch {
+    return false
   }
 }
 

@@ -7,6 +7,7 @@
 // Usage:
 //   node scripts/perf-bench.ts [--save baseline.json] [--compare baseline.json]
 //                              [--markdown report.md] [--target 80] [--quick]
+//                              [--all | --explorers] [--top 10]
 //                              [--iterations 3] [--files 400] [--json] [--check-regression]
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -25,7 +26,7 @@ const runAsync = promisify(execFile)
 
 export type StageMetric = {
   stage: string
-  category: 'explore' | 'understand' | 'setup' | 'iterate' | 'preview' | 'capture' | 'deliver' | 'transport'
+  category: 'explore' | 'understand' | 'setup' | 'iterate' | 'preview' | 'capture' | 'deliver' | 'export' | 'transport'
   description: string
   samplesMs: number[]
   medianMs: number
@@ -33,6 +34,31 @@ export type StageMetric = {
   minMs: number
   maxMs: number
   substeps?: Record<string, number>
+}
+
+export type RankedStage = {
+  rank: number
+  stage: string
+  category: StageMetric['category']
+  medianMs: number
+  p95Ms: number
+  sharePct: number
+  description: string
+}
+
+export type BenchCliOptions = {
+  save?: string
+  compare?: string
+  markdown?: string
+  targetPct?: number
+  quick: boolean
+  all: boolean
+  top?: number
+  iterations: number
+  monorepoFiles: number
+  binary: string
+  json: boolean
+  checkRegression: boolean
 }
 
 export type EffectivenessReport = {
@@ -56,7 +82,7 @@ export type BenchmarkReport = {
   platform: string
   arch: string
   binary: string
-  config: { iterations: number; monorepoFiles: number }
+  config: { iterations: number; monorepoFiles: number; all?: boolean }
   stages: Record<string, StageMetric>
   totalWorkflowMs: number
   effectiveness: EffectivenessReport
@@ -118,6 +144,133 @@ export type ComparisonReport = {
 
 export type FormatOptions = {
   targetPct?: number
+  top?: number
+}
+
+export const PACKAGE_INSTALL_OPS: ReadonlySet<string> = new Set([
+  'npm/install',
+  'npm/ci',
+  'bun/install',
+  'pnpm/install',
+  'yarn/install',
+])
+
+export function isPackageInstallEvent(event: Record<string, unknown> | null | undefined): boolean {
+  if (!event || event.event !== 'shell.exit') return false
+  const op = typeof event.op === 'string' ? event.op : ''
+  if (op) {
+    return PACKAGE_INSTALL_OPS.has(op) || op.endsWith('/install') || op.endsWith('/ci')
+  }
+  const action = typeof event.action === 'string' ? event.action : ''
+  return action === 'install' || action === 'ci'
+}
+
+export function countWarmInstallEvents(
+  events: ReadonlyArray<Record<string, unknown>>,
+  revisionIds: Iterable<string>,
+): number {
+  const targets = revisionIds instanceof Set ? revisionIds : new Set(revisionIds)
+  if (targets.size === 0) return 0
+  let count = 0
+  for (const event of events) {
+    if (typeof event.revisionId === 'string' && targets.has(event.revisionId) && isPackageInstallEvent(event)) {
+      count += 1
+    }
+  }
+  return count
+}
+
+export function rankSlowestStages(
+  report: BenchmarkReport,
+  limit = 10,
+): RankedStage[] {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error(`rankSlowestStages limit must be a positive integer, got ${limit}`)
+  }
+  const allStages = Object.values(report.stages)
+  const totalMs = allStages.reduce((sum, s) => sum + s.medianMs, 0)
+  return [...allStages]
+    .sort((a, b) => b.medianMs - a.medianMs || a.stage.localeCompare(b.stage))
+    .slice(0, limit)
+    .map((s, idx) => ({
+      rank: idx + 1,
+      stage: s.stage,
+      category: s.category,
+      medianMs: round2(s.medianMs),
+      p95Ms: round2(s.p95Ms),
+      sharePct: totalMs > 0 ? round1((s.medianMs / totalMs) * 100) : 0,
+      description: s.description,
+    }))
+}
+
+export function parseBenchArgs(argv: string[] = process.argv.slice(2)): BenchCliOptions {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      save: { type: 'string' },
+      compare: { type: 'string' },
+      markdown: { type: 'string' },
+      target: { type: 'string' },
+      quick: { type: 'boolean', default: false },
+      all: { type: 'boolean', default: false },
+      explorers: { type: 'boolean', default: false },
+      top: { type: 'string' },
+      iterations: { type: 'string' },
+      files: { type: 'string' },
+      binary: { type: 'string', default: resolve('target/debug/design') },
+      json: { type: 'boolean', default: false },
+      'check-regression': { type: 'boolean', default: false },
+    },
+  })
+  const quick = Boolean(values.quick)
+  const all = Boolean(values.all || values.explorers)
+  const defaultIterations = quick ? 1 : 3
+  const defaultFiles = quick ? 120 : 400
+  const targetPct = values.target !== undefined ? Number(values.target) : undefined
+  if (targetPct !== undefined && (!Number.isFinite(targetPct) || targetPct <= 0 || targetPct > 100)) {
+    throw new Error(`Invalid --target value "${values.target}": expected a number in (0, 100]`)
+  }
+  let top: number | undefined
+  if (values.top !== undefined) {
+    const parsedTop = Number(values.top)
+    if (!Number.isInteger(parsedTop) || parsedTop < 1) {
+      throw new Error(`Invalid --top value "${values.top}": expected a positive integer`)
+    }
+    top = parsedTop
+  } else if (all) {
+    top = 10
+  }
+  return {
+    save: values.save,
+    compare: values.compare,
+    markdown: values.markdown,
+    targetPct,
+    quick,
+    all,
+    top,
+    iterations: Math.max(1, Number(values.iterations) || defaultIterations),
+    monorepoFiles: Math.max(40, Number(values.files) || defaultFiles),
+    binary: resolve(values.binary!),
+    json: Boolean(values.json),
+    checkRegression: Boolean(values['check-regression']),
+  }
+}
+
+function readSiteJs(dir: string, skipDirs: ReadonlySet<string> = new Set(['__vendor'])): string {
+  const chunks: string[] = []
+  const walk = (cur: string) => {
+    if (!existsSync(cur)) return
+    for (const entry of readdirSync(cur, { withFileTypes: true })) {
+      const full = join(cur, entry.name)
+      if (entry.isDirectory()) {
+        if (!skipDirs.has(entry.name)) walk(full)
+      } else if (entry.isFile() && /\.(?:m?js)$/.test(entry.name)) {
+        chunks.push(readFileSync(full, 'utf8'))
+      }
+    }
+  }
+  walk(dir)
+  return chunks.join('\n')
 }
 
 const round2 = (v: number) => Math.round(v * 100) / 100
@@ -411,8 +564,13 @@ class McpClient {
   }
 }
 
-async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; binary: string }): Promise<BenchmarkReport> {
-  const { iterations, monorepoFiles, binary } = opts
+async function runBenchmarks(opts: {
+  iterations: number
+  monorepoFiles: number
+  binary: string
+  all?: boolean
+}): Promise<BenchmarkReport> {
+  const { iterations, monorepoFiles, binary, all = false } = opts
   if (!existsSync(binary)) {
     throw new Error(`Missing design binary at ${binary}. Run cargo build --locked first.`)
   }
@@ -597,7 +755,7 @@ async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; 
     }
 
     // 5b. Warm iterative preview builds (single-slot edits)
-    let lastBuilt: any
+    const warmRevisionIds = new Set<string>()
     {
       const warmSamples: number[] = []
       const revEvent = await callCli('feedback.submit', {
@@ -610,6 +768,7 @@ async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; 
       let allMatched = true
       for (let i = 0; i < iterations; i++) {
         const slot = reserved.slots[i]
+        warmRevisionIds.add(slot.id)
         const pickerPath = join(slot.dir, 'src/Picker.jsx')
         const marker = `BenchWarmLabel${i}`
         writeFileSync(pickerPath, readFileSync(pickerPath, 'utf8').replace('Destination', marker))
@@ -620,7 +779,6 @@ async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; 
         const siteAssets = join(home, 'jobs', built.attempt, 'site', 'assets')
         const js = readdirSync(siteAssets).filter(f => f.endsWith('.js')).map(f => readFileSync(join(siteAssets, f), 'utf8')).join('\n')
         if (!js.includes(marker)) allMatched = false
-        lastBuilt = built
       }
       check('preview_build_warm_isolation', allMatched, `All ${iterations} warm builds reflected exact edits with zero leakage`)
       stages.preview_build_warm = stats('preview_build_warm', 'preview', 'Warm Vite+React preview.build (seal + diff + sync + bundle + capture)', warmSamples)
@@ -1033,13 +1191,365 @@ async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; 
     }
 
     // -----------------------------------------------------------------------
+    // STAGE 8b–8d (--all / --explorers): Portable Exports, Session Roundtrip,
+    // React Storybook & Vue Histoire Full Explorer Suite (Top-10 Coverage)
+    // -----------------------------------------------------------------------
+    let sbTaskId = ''
+    const sbWarmRevisionIds = new Set<string>()
+    let hstTaskId = ''
+    const hstWarmRevisionIds = new Set<string>()
+    if (all) {
+      const exportRevisionIds = parallelSlots.map((s: any) => s.id)
+      const exportPasses = Math.min(iterations, 2)
+
+      // 8b. Portable Exports (4-tile PNG, 4-tile PDF, HTML prototype ZIP) & Session Roundtrip
+      {
+        const pngSamples: number[] = []
+        let pngValid = true
+        let pngBytes = 0
+        for (let i = 0; i < exportPasses; i++) {
+          const t0 = performance.now()
+          const res = await callCli('artifact.export', {
+            taskId: appTaskId,
+            format: 'png',
+            revisionIds: exportRevisionIds,
+          })
+          pngSamples.push(performance.now() - t0)
+          if (typeof res.path !== 'string' || !existsSync(res.path)) {
+            pngValid = false
+            continue
+          }
+          const buf = readFileSync(res.path)
+          pngBytes = buf.length
+          const isPng = buf.length > 24
+            && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+            && buf.readUInt32BE(16) > 0 && buf.readUInt32BE(20) > 0
+          if (!isPng) pngValid = false
+        }
+        check('artifact_export_png_4', pngValid, `Exported verified 4-tile PNG board (${pngBytes} bytes)`)
+        stages.artifact_export_png_4 = stats(
+          'artifact_export_png_4',
+          'export',
+          '4-tile PNG board export (artifact.export format=png)',
+          pngSamples,
+        )
+
+        const pdfSamples: number[] = []
+        let pdfValid = true
+        let pdfBytes = 0
+        for (let i = 0; i < exportPasses; i++) {
+          const t0 = performance.now()
+          const res = await callCli('artifact.export', {
+            taskId: appTaskId,
+            format: 'pdf',
+            revisionIds: exportRevisionIds,
+          })
+          pdfSamples.push(performance.now() - t0)
+          if (typeof res.path !== 'string' || !existsSync(res.path)) {
+            pdfValid = false
+            continue
+          }
+          const buf = readFileSync(res.path)
+          pdfBytes = buf.length
+          const isPdf = buf.length > 8 && buf.subarray(0, 5).toString('ascii') === '%PDF-'
+          if (!isPdf) pdfValid = false
+        }
+        check('artifact_export_pdf_4', pdfValid, `Exported verified 4-tile PDF board (${pdfBytes} bytes)`)
+        stages.artifact_export_pdf_4 = stats(
+          'artifact_export_pdf_4',
+          'export',
+          '4-tile PDF board export (artifact.export format=pdf)',
+          pdfSamples,
+        )
+
+        const htmlSamples: number[] = []
+        let htmlValid = true
+        let htmlBytes = 0
+        for (let i = 0; i < exportPasses; i++) {
+          const t0 = performance.now()
+          const res = await callCli('artifact.export', {
+            taskId: appTaskId,
+            format: 'html',
+            revisionIds: [exportRevisionIds[0]],
+          })
+          htmlSamples.push(performance.now() - t0)
+          if (typeof res.path !== 'string' || !existsSync(res.path)) {
+            htmlValid = false
+            continue
+          }
+          const buf = readFileSync(res.path)
+          htmlBytes = buf.length
+          const isZip = buf.length > 22
+            && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04
+          if (!isZip) htmlValid = false
+        }
+        check('artifact_export_html', htmlValid, `Exported verified interactive HTML prototype ZIP (${htmlBytes} bytes)`)
+        stages.artifact_export_html = stats(
+          'artifact_export_html',
+          'export',
+          'Interactive HTML prototype ZIP export (artifact.export format=html)',
+          htmlSamples,
+        )
+
+        const sessionExportSamples: number[] = []
+        const sessionImportSamples: number[] = []
+        let sessionExportValid = true
+        let sessionImportValid = true
+        let sessionZipBytes = 0
+        let importedTaskId = ''
+        for (let i = 0; i < exportPasses; i++) {
+          const tExp = performance.now()
+          const exported = await callCli('session.export', { taskId: appTaskId })
+          sessionExportSamples.push(performance.now() - tExp)
+          if (typeof exported.path !== 'string' || !existsSync(exported.path)) {
+            sessionExportValid = false
+            sessionImportValid = false
+            continue
+          }
+          const buf = readFileSync(exported.path)
+          sessionZipBytes = buf.length
+          const isZip = buf.length > 22
+            && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04
+          if (!isZip) sessionExportValid = false
+
+          const tImp = performance.now()
+          const imported = await callCli('session.import', {
+            path: exported.path,
+            trusted: true,
+            checkout: appRepoDir,
+          })
+          sessionImportSamples.push(performance.now() - tImp)
+          importedTaskId = typeof imported.id === 'string' ? imported.id : ''
+          if (
+            importedTaskId.length !== 32
+            || importedTaskId === appTaskId
+            || !Array.isArray(imported.revisions)
+            || imported.revisions.length < 4
+          ) {
+            sessionImportValid = false
+          }
+        }
+        check('session_export_zip', sessionExportValid, `Exported verified session ZIP (${sessionZipBytes} bytes)`)
+        check(
+          'session_import_zip',
+          sessionImportValid,
+          `Imported session ZIP as fresh task ${importedTaskId.slice(0, 8)}`,
+        )
+        stages.session_export_zip = stats(
+          'session_export_zip',
+          'export',
+          'Full session archive export (session.export)',
+          sessionExportSamples,
+        )
+        stages.session_import_zip = stats(
+          'session_import_zip',
+          'export',
+          'Full session archive import & verification (session.import)',
+          sessionImportSamples,
+        )
+      }
+
+      // 8c & 8d. Full Explorer Suites: React Storybook & Vue Histoire
+      const runExplorerSuite = async (cfg: {
+        prefix: 'storybook' | 'histoire'
+        label: string
+        starter: 'react-ui-sdk' | 'vue-ui-sdk'
+        explorer: 'storybook' | 'histoire'
+        editRelPath: string
+        editFind: string
+        formatEdit: (marker: string) => string
+        warmRevisionIds: Set<string>
+      }): Promise<string> => {
+        const repoDir = join(workRoot, `${cfg.prefix}-repo`)
+        await create(repoDir, cfg.starter, { explorer: cfg.explorer })
+        initGit(repoDir)
+
+        const task = await callCli('task.bind', {
+          checkout: repoDir,
+          trusted: true,
+          baseline: false,
+          story: 'picker--default',
+          brief: `Benchmark ${cfg.label} cold, warm, and parallel preview builds`,
+          options: { explorer: cfg.explorer },
+        })
+        const taskId: string = task.id
+
+        // Cold build
+        const tCold = performance.now()
+        const coldBuilt = await callCli('preview.build', { taskId, revisionId: task.revisions[0].id })
+        const coldMs = performance.now() - tCold
+        assert.equal(coldBuilt.status, 'ready')
+        check(
+          `${cfg.prefix}_cold`,
+          coldBuilt.status === 'ready' && existsSync(coldBuilt.imagePath),
+          `Cold ${cfg.label} build produced ${coldBuilt.observationId}`,
+        )
+        stages[`${cfg.prefix}_cold`] = stats(
+          `${cfg.prefix}_cold`,
+          'preview',
+          `Cold ${cfg.label} preview.build (install + bundle + capture)`,
+          [coldMs],
+        )
+
+        const verifyBundleIsolation = (attempt: string, expectedMarker: string, forbiddenMarkers: string[]): boolean => {
+          const siteDir = join(home, 'jobs', attempt, 'site')
+          const explorerJs = readSiteJs(siteDir, new Set(['__vendor', '__app']))
+          if (!explorerJs.includes(expectedMarker)) return false
+          if (forbiddenMarkers.some(m => explorerJs.includes(m))) return false
+          const appDir = join(siteDir, '__app')
+          if (existsSync(appDir)) {
+            const appJs = readSiteJs(appDir, new Set(['__vendor']))
+            if (!appJs.includes(expectedMarker)) return false
+            if (forbiddenMarkers.some(m => appJs.includes(m))) return false
+          }
+          return true
+        }
+
+        // Warm iterative builds
+        {
+          const warmSamples: number[] = []
+          const ev = await callCli('feedback.submit', {
+            taskId,
+            requestId: `bench-${cfg.prefix}-warm`,
+            text: `Warm ${cfg.label} copy iterations`,
+            count: iterations,
+          })
+          const reserved = await callCli('round.reserve', { taskId, eventId: ev.id, count: iterations })
+          const priorMarkers: string[] = []
+          let warmIsolated = true
+          for (let i = 0; i < iterations; i++) {
+            const slot = reserved.slots[i]
+            cfg.warmRevisionIds.add(slot.id)
+            const filePath = join(slot.dir, cfg.editRelPath)
+            const marker = `${cfg.prefix}WarmMarker_${i}`
+            const before = readFileSync(filePath, 'utf8')
+            const updated = before.replace(cfg.editFind, cfg.formatEdit(marker))
+            assert.notEqual(updated, before, `Expected ${cfg.editFind} in ${cfg.editRelPath}`)
+            writeFileSync(filePath, updated)
+            const t0 = performance.now()
+            const built = await callCli('preview.build', { taskId, revisionId: slot.id })
+            warmSamples.push(performance.now() - t0)
+            assert.equal(built.status, 'pending')
+            if (!existsSync(built.imagePath) || !verifyBundleIsolation(built.attempt, marker, priorMarkers)) {
+              warmIsolated = false
+            }
+            priorMarkers.push(marker)
+          }
+          check(
+            `${cfg.prefix}_warm_isolation`,
+            warmIsolated,
+            `All ${iterations} warm ${cfg.label} build(s) reflected exact edits with zero leakage`,
+          )
+          stages[`${cfg.prefix}_warm`] = stats(
+            `${cfg.prefix}_warm`,
+            'preview',
+            `Warm ${cfg.label} edit preview.build (seal + diff + sync + bundle + capture)`,
+            warmSamples,
+          )
+        }
+
+        // Parallel 4-slot round builds
+        {
+          const parPasses = Math.min(iterations, 2)
+          const parSamples: number[] = []
+          let parIsolated = true
+          for (let pass = 0; pass < parPasses; pass++) {
+            const ev = await callCli('feedback.submit', {
+              taskId,
+              requestId: `bench-${cfg.prefix}-par-${pass}`,
+              text: `Parallel 4 ${cfg.label} directions pass ${pass}`,
+              count: 4,
+            })
+            const res = await callCli('round.reserve', { taskId, eventId: ev.id, count: 4 })
+            const markers = Array.from({ length: 4 }, (_, idx) => `${cfg.prefix}ParMarker_${pass}_${idx}`)
+            for (let idx = 0; idx < 4; idx++) {
+              const filePath = join(res.slots[idx].dir, cfg.editRelPath)
+              const before = readFileSync(filePath, 'utf8')
+              const updated = before.replace(cfg.editFind, cfg.formatEdit(markers[idx]))
+              assert.notEqual(updated, before, `Expected ${cfg.editFind} in ${cfg.editRelPath}`)
+              writeFileSync(filePath, updated)
+            }
+            const t0 = performance.now()
+            const builtAll = await Promise.all(
+              res.slots.map((s: any) => callCli('preview.build', { taskId, revisionId: s.id })),
+            )
+            parSamples.push(performance.now() - t0)
+            for (let idx = 0; idx < 4; idx++) {
+              const built = builtAll[idx]
+              const siblings = markers.filter((_, j) => j !== idx)
+              if (
+                built.status !== 'pending'
+                || !existsSync(built.imagePath)
+                || !verifyBundleIsolation(built.attempt, markers[idx], siblings)
+              ) {
+                parIsolated = false
+              }
+            }
+          }
+          check(
+            `${cfg.prefix}_parallel_4_isolation`,
+            parIsolated,
+            `All 4 parallel ${cfg.label} builds produced distinct verified previews across ${parPasses} pass(es)`,
+          )
+          stages[`${cfg.prefix}_parallel_4`] = stats(
+            `${cfg.prefix}_parallel_4`,
+            'preview',
+            `4 concurrent ${cfg.label} preview.build calls in one round`,
+            parSamples,
+          )
+        }
+
+        return taskId
+      }
+
+      sbTaskId = await runExplorerSuite({
+        prefix: 'storybook',
+        label: 'React Storybook',
+        starter: 'react-ui-sdk',
+        explorer: 'storybook',
+        editRelPath: 'src/Picker.jsx',
+        editFind: 'Destination',
+        formatEdit: marker => marker,
+        warmRevisionIds: sbWarmRevisionIds,
+      })
+
+      hstTaskId = await runExplorerSuite({
+        prefix: 'histoire',
+        label: 'Vue Histoire',
+        starter: 'vue-ui-sdk',
+        explorer: 'histoire',
+        editRelPath: 'src/Picker.vue',
+        editFind: '>Destination<',
+        formatEdit: marker => `>${marker}<`,
+        warmRevisionIds: hstWarmRevisionIds,
+      })
+    }
+
+    // -----------------------------------------------------------------------
     // STAGE 9: Service Telemetry & Cache Effectiveness Audit
     // -----------------------------------------------------------------------
     const logSummary = JSON.parse(await runCmd(['logs', '--summary', '--since', '1h']))
-    const appEvents = JSON.parse(await runCmd(['logs', '--task', appTaskId, '--limit', '400'])).events
-    const warmInstalls = appEvents.filter(
-      (e: any) => e.revisionId === lastBuilt?.revisionId && e.event === 'shell.exit' && e.action === 'install',
-    ).length
+    const appEvents = JSON.parse(
+      await runCmd(['logs', '--task', appTaskId, '--event', 'shell.exit', '--limit', '500']),
+    ).events
+    const warmInstalls = countWarmInstallEvents(appEvents, warmRevisionIds)
+    let sbWarmInstalls = 0
+    let hstWarmInstalls = 0
+    if (all && sbTaskId) {
+      const sbEvents = JSON.parse(
+        await runCmd(['logs', '--task', sbTaskId, '--event', 'shell.exit', '--limit', '500']),
+      ).events
+      sbWarmInstalls = countWarmInstallEvents(sbEvents, sbWarmRevisionIds)
+      check('storybook_warm_zero_install', sbWarmInstalls === 0, `Warm React Storybook builds ran ${sbWarmInstalls} package installs`)
+    }
+    if (all && hstTaskId) {
+      const hstEvents = JSON.parse(
+        await runCmd(['logs', '--task', hstTaskId, '--event', 'shell.exit', '--limit', '500']),
+      ).events
+      hstWarmInstalls = countWarmInstallEvents(hstEvents, hstWarmRevisionIds)
+      check('histoire_warm_zero_install', hstWarmInstalls === 0, `Warm Vue Histoire builds ran ${hstWarmInstalls} package installs`)
+    }
+    const totalWarmInstalls = warmInstalls + sbWarmInstalls + hstWarmInstalls
     const totalLogErrors = (logSummary.summary ?? []).reduce((sum: number, r: any) => sum + (r.errors ?? 0), 0)
     const totalLogDropped = (logSummary.summary ?? []).reduce((sum: number, r: any) => sum + (r.dropped ?? 0), 0)
 
@@ -1059,7 +1569,7 @@ async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; 
     check('zero_service_errors', totalLogErrors === 0, `Service logged ${totalLogErrors} errors across benchmark`)
 
     const effectiveness = evaluateEffectiveness(checks, {
-      warmBuildSkippedInstall: warmInstalls === 0,
+      warmBuildSkippedInstall: totalWarmInstalls === 0,
       parallelSlotsUsed: maxSlotsUsed,
       logsErrors: totalLogErrors,
       logsDropped: totalLogDropped,
@@ -1075,7 +1585,7 @@ async function runBenchmarks(opts: { iterations: number; monorepoFiles: number; 
       platform: process.platform,
       arch: process.arch,
       binary,
-      config: { iterations, monorepoFiles },
+      config: { iterations, monorepoFiles, ...(all ? { all: true } : {}) },
       stages,
       totalWorkflowMs,
       effectiveness,
@@ -1212,9 +1722,11 @@ export function formatTable(
   options: FormatOptions = {},
 ): string {
   const { targetPct } = options
+  const effectiveTop = options.top ?? (report.config.all ? 10 : undefined)
   const lines: string[] = []
+  const allSuffix = report.config.all ? ' · all=true' : ''
   lines.push(`\nAgentic Design Performance & Effectiveness Report (${report.timestamp})`)
-  lines.push(`Node ${report.nodeVersion} · ${report.platform}/${report.arch} · iterations=${report.config.iterations} · monorepoFiles=${report.config.monorepoFiles}`)
+  lines.push(`Node ${report.nodeVersion} · ${report.platform}/${report.arch} · iterations=${report.config.iterations} · monorepoFiles=${report.config.monorepoFiles}${allSuffix}`)
   lines.push('')
   if (baseline) {
     const cmp = compareReports(baseline, report, { targetPct })
@@ -1271,6 +1783,14 @@ export function formatTable(
     }
     lines.push(`| **TOTAL** | **all** | **${report.totalWorkflowMs.toFixed(1)}** | | | |`)
   }
+  if (effectiveTop !== undefined && Object.keys(report.stages).length > 0) {
+    const ranked = rankSlowestStages(report, effectiveTop)
+    lines.push('')
+    lines.push(`Top ${ranked.length} slowest stages:`)
+    for (const r of ranked) {
+      lines.push(`  ${r.rank}. ${r.stage} (${r.category}): ${r.medianMs.toFixed(1)} ms (${r.sharePct.toFixed(1)}%) — ${r.description}`)
+    }
+  }
   lines.push('')
   lines.push(`Effectiveness: ${report.effectiveness.checksPassed}/${report.effectiveness.checksTotal} checks passed (${report.effectiveness.reliabilityRate}%)`)
   lines.push(`Cache metrics: warmSkippedInstall=${report.effectiveness.cacheMetrics.warmBuildSkippedInstall}, parallelSlotsUsed=${report.effectiveness.cacheMetrics.parallelSlotsUsed}, logErrors=${report.effectiveness.cacheMetrics.logsErrors}, logDropped=${report.effectiveness.cacheMetrics.logsDropped}`)
@@ -1286,12 +1806,14 @@ export function formatMarkdown(
   options: FormatOptions = {},
 ): string {
   const { targetPct } = options
+  const effectiveTop = options.top ?? (report.config.all ? 10 : undefined)
   const lines: string[] = []
+  const allSuffix = report.config.all ? ', all=true' : ''
   lines.push('# Agentic Design Performance & Effectiveness Scorecard')
   lines.push('')
   lines.push(`- **Timestamp:** ${report.timestamp}`)
   lines.push(`- **Environment:** Node ${report.nodeVersion} · ${report.platform}/${report.arch}`)
-  lines.push(`- **Config:** iterations=${report.config.iterations}, monorepoFiles=${report.config.monorepoFiles}`)
+  lines.push(`- **Config:** iterations=${report.config.iterations}, monorepoFiles=${report.config.monorepoFiles}${allSuffix}`)
 
   if (baseline) {
     const cmp = compareReports(baseline, report, { targetPct })
@@ -1410,6 +1932,18 @@ export function formatMarkdown(
     }
   }
 
+  if (effectiveTop !== undefined && Object.keys(report.stages).length > 0) {
+    const ranked = rankSlowestStages(report, effectiveTop)
+    lines.push('')
+    lines.push(`## Top ${ranked.length} Slowest Stages`)
+    lines.push('')
+    lines.push('| Rank | Stage | Category | Median (ms) | p95 (ms) | Share | Description |')
+    lines.push('| ---: | --- | --- | ---: | ---: | ---: | --- |')
+    for (const r of ranked) {
+      lines.push(`| ${r.rank} | \`${r.stage}\` | ${r.category} | ${r.medianMs.toFixed(1)} | ${r.p95Ms.toFixed(1)} | ${r.sharePct.toFixed(1)}% | ${r.description} |`)
+    }
+  }
+
   lines.push('')
   lines.push('## Effectiveness & Cache Verification')
   lines.push('')
@@ -1428,50 +1962,37 @@ export function formatMarkdown(
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const { values } = parseArgs({
-    options: {
-      save: { type: 'string' },
-      compare: { type: 'string' },
-      markdown: { type: 'string' },
-      target: { type: 'string' },
-      quick: { type: 'boolean', default: false },
-      iterations: { type: 'string' },
-      files: { type: 'string' },
-      binary: { type: 'string', default: resolve('target/debug/design') },
-      json: { type: 'boolean', default: false },
-      'check-regression': { type: 'boolean', default: false },
-    },
-  })
-  const defaultIterations = values.quick ? 1 : 3
-  const defaultFiles = values.quick ? 120 : 400
-  const targetPct = values.target !== undefined ? Number(values.target) : undefined
-  if (targetPct !== undefined && (!Number.isFinite(targetPct) || targetPct <= 0 || targetPct > 100)) {
-    throw new Error(`Invalid --target value "${values.target}": expected a number in (0, 100]`)
-  }
+  const cli = parseBenchArgs(process.argv.slice(2))
   const report = await runBenchmarks({
-    iterations: Math.max(1, Number(values.iterations) || defaultIterations),
-    monorepoFiles: Math.max(40, Number(values.files) || defaultFiles),
-    binary: resolve(values.binary!),
+    iterations: cli.iterations,
+    monorepoFiles: cli.monorepoFiles,
+    binary: cli.binary,
+    all: cli.all,
   })
-  if (values.save) {
-    mkdirSync(dirname(resolve(values.save)), { recursive: true })
-    writeFileSync(resolve(values.save), JSON.stringify(report, null, 2) + '\n')
+  if (cli.save) {
+    mkdirSync(dirname(resolve(cli.save)), { recursive: true })
+    writeFileSync(resolve(cli.save), JSON.stringify(report, null, 2) + '\n')
   }
-  const baseline = values.compare ? JSON.parse(readFileSync(resolve(values.compare), 'utf8')) as BenchmarkReport : undefined
-  const comparison = baseline ? compareReports(baseline, report, { targetPct }) : undefined
-  if (values.markdown) {
-    mkdirSync(dirname(resolve(values.markdown)), { recursive: true })
-    writeFileSync(resolve(values.markdown), formatMarkdown(report, baseline, { targetPct }))
+  const baseline = cli.compare ? JSON.parse(readFileSync(resolve(cli.compare), 'utf8')) as BenchmarkReport : undefined
+  const comparison = baseline ? compareReports(baseline, report, { targetPct: cli.targetPct }) : undefined
+  const formatOpts: FormatOptions = { targetPct: cli.targetPct, top: cli.top }
+  if (cli.markdown) {
+    mkdirSync(dirname(resolve(cli.markdown)), { recursive: true })
+    writeFileSync(resolve(cli.markdown), formatMarkdown(report, baseline, formatOpts))
   }
-  if (values.json) {
-    console.log(JSON.stringify(comparison ? { report, comparison } : report, null, 2))
+  const topSlowest = cli.top !== undefined ? rankSlowestStages(report, cli.top) : undefined
+  if (cli.json) {
+    const payload = comparison
+      ? { report, comparison, ...(topSlowest ? { topSlowest } : {}) }
+      : (topSlowest ? { ...report, topSlowest } : report)
+    console.log(JSON.stringify(payload, null, 2))
   } else {
-    console.log(formatTable(report, baseline, { targetPct }))
+    console.log(formatTable(report, baseline, formatOpts))
   }
   if (!report.effectiveness.passed) {
     process.exitCode = 1
   }
-  if (values['check-regression'] && comparison && comparison.regressions.length > 0) {
+  if (cli.checkRegression && comparison && comparison.regressions.length > 0) {
     console.error('\nPerformance regressions detected:', comparison.regressions)
     process.exitCode = 1
   }

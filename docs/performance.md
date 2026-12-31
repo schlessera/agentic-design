@@ -13,18 +13,26 @@ Agentic Design ships a dedicated end-to-end performance & effectiveness benchmar
 ### Common commands
 
 ```sh
-# Full default benchmark (iterations=3, files=400)
+# Full default benchmark (16 core stages, iterations=3, files=400)
 npm run bench
 
-# Fast smoke / CI benchmark (iterations=1, files=120)
+# Fast smoke / CI benchmark (16 core stages, iterations=1, files=120; ~15s)
 npm run bench -- --quick
+
+# Full explorer & export benchmark covering all 10 slowest operations
+# (27 stages: default 16 + PNG/PDF/HTML export + session ZIP roundtrip
+# + React Storybook & Vue Histoire cold/warm/parallel, plus Top-10 ranking)
+npm run bench -- --all
+
+# Fast full-suite smoke run (iterations=1, files=120, all 27 stages)
+npm run bench -- --quick --all
 
 # Record a baseline JSON snapshot
 npm run bench -- --save baseline.json
 
-# Compare current build against baseline with an 80% reduction target
-# and export a Markdown scorecard
-npm run bench -- --compare baseline.json --target 80 --markdown perf-report.md
+# Compare current build against baseline with an 80% reduction target,
+# show the Top-10 slowest stages, and export a Markdown scorecard
+npm run bench -- --all --compare baseline.json --target 80 --top 10 --markdown perf-report.md
 
 # Enforce regression checks in CI (fails if any stage slows >15% and >10ms,
 # or if any effectiveness check fails)
@@ -34,7 +42,7 @@ npm run bench -- --compare baseline.json --check-regression
 You can also invoke the script directly with Node:
 
 ```sh
-node scripts/perf-bench.ts --binary target/release/design --iterations 3 --files 400 --json
+node --experimental-strip-types scripts/perf-bench.ts --binary target/release/design --all --top 10 --json
 ```
 
 ### CLI flags
@@ -43,18 +51,22 @@ node scripts/perf-bench.ts --binary target/release/design --iterations 3 --files
 | --- | --- | --- |
 | `--save <path>` | — | Save the complete JSON `BenchmarkReport` to `<path>` |
 | `--compare <path>` | — | Compare current results against a previously saved JSON baseline |
-| `--markdown <path>` | — | Write a Markdown scorecard (stage table, category rollups, effectiveness, regressions) |
+| `--markdown <path>` | — | Write a Markdown scorecard (stage table, category rollups, optional top-N slowest, effectiveness, regressions) |
 | `--target <pct>` | — | Highlight per-stage and overall progress against a latency reduction target (e.g. `80`) |
 | `--check-regression` | `false` | Exit non-zero if any matched stage regresses by `>15%` and `>10ms` |
-| `--quick` | `false` | Fast profile (`iterations=1`, `files=120`) unless overridden by `--iterations` / `--files` |
+| `--all`, `--explorers` | `false` | Run the full 27-stage explorer & export suite (adds portable PNG/PDF/HTML exports, session ZIP export/import, React Storybook, and Vue Histoire) while keeping the default 16 stages untouched |
+| `--top <n>` | `10` with `--all`, else off | Rank and print the `<n>` slowest stages (with share of total workflow time) in console output, `--markdown`, and `--json` |
+| `--quick` | `false` | Fast profile (`iterations=1`, `files=120`) unless overridden by `--iterations` / `--files`. Does **not** implicitly enable `--all` unless both flags are passed |
 | `--iterations <n>` | `3` | Timed samples per stage (`1` with `--quick`) |
 | `--files <n>` | `400` | Generated source modules in the monorepo fixture (`120` with `--quick`) |
 | `--binary <path>` | `target/debug/design` | Path to the compiled `design` binary |
-| `--json` | `false` | Print machine-readable JSON (including `comparison` when `--compare` is set) |
+| `--json` | `false` | Print machine-readable JSON (including `comparison` when `--compare` is set and `topSlowest` when `--top` / `--all` is active) |
 
-When comparing against an older baseline that does not include newly added stages (such as `task_refresh_4`), `compareReports` keeps matched-stage totals strictly aligned with the baseline stages and reports added or missing stages in separate sections so comparisons stay apples-to-apples.
+When comparing against an older baseline that does not include newly added stages (such as `task_refresh_4` or the `--all` explorer/export stages), `compareReports` keeps matched-stage totals strictly aligned with the baseline stages and reports added or missing stages in separate sections so comparisons stay apples-to-apples.
 
 ### Measured stages
+
+#### Default suite (16 stages — baseline-compatible)
 
 | Stage | Category | What it measures |
 | --- | --- | --- |
@@ -75,13 +87,56 @@ When comparing against an older baseline that does not include newly added stage
 | `cli_roundtrip_15` | `transport` | 15 sequential CLI `design call task.get` invocations |
 | `mcp_roundtrip_15` | `transport` | 15 sequential persistent MCP `design_task_get` calls |
 
+#### Extended explorer & export suite (`--all` / `--explorers` — +11 stages, 27 total)
+
+Passing `--all` (or its alias `--explorers`) keeps the 16 core stages identical and appends full coverage of the remaining heaviest operations in Agentic Design:
+
+| Stage | Category | What it measures |
+| --- | --- | --- |
+| `artifact_export_png_4` | `export` | 4-tile PNG board export (`artifact.export`, `format: "png"`) with PNG signature & dimension check |
+| `artifact_export_pdf_4` | `export` | 4-tile PDF board export (`artifact.export`, `format: "pdf"`) with `%PDF-` signature check |
+| `artifact_export_html` | `export` | Interactive HTML prototype ZIP export (`artifact.export`, `format: "html"`) with ZIP signature check |
+| `session_export_zip` | `export` | Full session archive export (`session.export`) with ZIP signature check |
+| `session_import_zip` | `export` | Full session archive import (`session.import`) verifying fresh task ID & restored revisions |
+| `storybook_cold` | `preview` | Cold React Storybook starter `preview.build` (install + bundle + capture) |
+| `storybook_warm` | `preview` | Warm React Storybook edit `preview.build` with strict bundle isolation verification |
+| `storybook_parallel_4` | `preview` | 4 concurrent React Storybook `preview.build` calls with zero cross-slot leakage |
+| `histoire_cold` | `preview` | Cold Vue Histoire starter `preview.build` (install + bundle + capture) |
+| `histoire_warm` | `preview` | Warm Vue Histoire edit `preview.build` with strict bundle isolation verification |
+| `histoire_parallel_4` | `preview` | 4 concurrent Vue Histoire `preview.build` calls with zero cross-slot leakage |
+
 Every benchmark run also validates effectiveness invariants:
 - Exact package discovery and transitive consumer counts
-- Zero cross-slot leakage across warm edits, parallel 4-slot rounds, and 4-tile refreshes (all tiles include the checkout edit while preserving their distinct variation text)
-- Zero package installs during warm iterative builds (`warmBuildSkippedInstall`)
+- Zero cross-slot leakage across warm edits, parallel 4-slot rounds, 4-tile refreshes, and (under `--all`) React Storybook and Vue Histoire explorer + companion `__app` bundles
+- Zero package installs during warm iterative builds across **any** package manager (`npm/install`, `npm/ci`, `bun/install`, `pnpm/install`, `yarn/install`, or any `*/install` / `*/ci` `shell.exit` event) via `warmBuildSkippedInstall`
+- Non-empty, header-verified portable exports (PNG, PDF, HTML prototype ZIP) and verified `session.export` -> `session.import` roundtrip (under `--all`)
 - Zero service errors or dropped diagnostic events in `design logs --summary`
 
-Unit tests for benchmark statistics, comparison math, target scoring, regression detection, and Markdown formatting live in [`tests/perf-bench.test.ts`](../tests/perf-bench.test.ts).
+Unit tests for benchmark statistics, CLI flag parsing, top-N slowest ranking, multi-package-manager install detection, comparison math, target scoring, regression detection, and Markdown formatting live in [`tests/perf-bench.test.ts`](../tests/perf-bench.test.ts).
+
+---
+
+## Profiling the Slowest Operations
+
+To identify and track the slowest operations across both core workflows and heavy explorer/export paths:
+
+```sh
+# 1. Run the full 27-stage suite and rank the Top-10 slowest operations
+npm run bench -- --all --top 10 --save before-all.json --markdown top10-before.md
+
+# 2. For rapid edit-test-profile loops on the full suite (~1 sample per stage)
+npm run bench -- --quick --all --top 10
+
+# 3. Inspect live sub-stage timings (installMs, syncMs, bundleMs, captureMs, handlerMs)
+design logs --perf --since 1h
+design logs --slow-ms 500 --since 30m
+design logs --op preview.build --since 1h
+
+# 4. Compare after optimizing while preserving apples-to-apples totals
+npm run bench -- --all --compare before-all.json --top 10 --markdown top10-after.md --check-regression
+```
+
+Use `--top N` on any run (with or without `--all`) to highlight the highest-leverage bottlenecks by median latency and percentage share of total workflow time.
 
 ---
 
@@ -139,3 +194,32 @@ Local MCP agents can query the same summaries via `design_logs_query` with `{ "s
 6. **Agent & Tool Transport — Direct HTTP MCP & Parallel Workflow Skills**
    - [`scripts/mcp.ts`](../scripts/mcp.ts) communicates with the local Rust service over a persistent keep-alive HTTP connection instead of spawning a new `design` CLI process per tool call.
    - Shipped workflow skills ([`skills/`](../skills)) guide agents to prefer MCP tools, batch edits across reserved slots and launch `preview.build` calls in parallel (`1a`–`1d` simultaneously), use `reviewInput` directly without redundant `task.get`/`policy.get` polling, and use `state.captureBatch` / `state.reviewBatch` for multi-state verification.
+
+---
+
+## Round-2 Architectural Optimizations (Top-10 Slowest Operations)
+
+Building on the core pipeline above, Round-2 optimizations specifically target the 10 slowest end-to-end operations measured by `npm run bench -- --all`:
+
+1. **Bun Fast-Install for Unlocked Manifests (`preview_build_cold`, `storybook_cold`, `histoire_cold`)**
+   - For projects with a `package.json` but no explicit lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`), the explorer adapter prefers `bun install --ignore-scripts` when Bun is available on the host (automatically falling back to offline/prefer-offline `npm install` when absent or incompatible).
+   - Projects with an existing lockfile continue to run their exact lockfile package manager (`npm ci`, `pnpm --frozen-lockfile`, `yarn --frozen-lockfile`, `bun --frozen-lockfile`) for reproducibility, while starters and unlocked repositories gain substantially faster cold dependency resolution and installation.
+
+2. **Top-Level Package Symlink Dependency Cloning (`preview_build_parallel_4`, `storybook_parallel_4`, `histoire_parallel_4`, `task_refresh_4`)**
+   - When hydrating parallel build slots (`slot-1`..`slot-3`) from a warm peer slot or cached dependency snapshot, `build_pool` links top-level `node_modules` entries (unscoped packages, `@scope/*` packages, and `.bin` executables) instead of recursively copying or hard-linking tens of thousands of deep package files per slot.
+   - Each slot retains its own writable source tree, Vite/Storybook/Histoire caches, and output directory so concurrent builds stay strictly isolated without paying O(files) dependency cloning overhead.
+
+3. **Proactive Slot Pre-Warming on `round.reserve` (`preview_build_parallel_4`, `storybook_parallel_4`, `histoire_parallel_4`)**
+   - When `round.reserve` materializes draft directories (`1a`–`1d`), the service proactively kicks off background slot hydration and persistent build-worker warmup for the reserved slots while the agent is still writing edits.
+   - By the time parallel `preview.build` calls arrive, sibling slots already have dependencies linked and persistent Node/Vite workers booted, hiding slot-setup latency behind agent edit time.
+
+4. **Storybook & Histoire Persistent `__vendor/` Pre-Bundling & Warm Bypass (`storybook_warm`, `storybook_parallel_4`, `histoire_warm`, `histoire_parallel_4`)**
+   - Heavy, rarely changing framework and explorer dependencies (`react`, `react-dom`, `vue`, `@storybook/*`, `histoire`, `@ui-sdk/*`) are pre-bundled into a content-addressed `__vendor/` directory cached across revisions.
+   - Warm incremental builds bypass redundant vendor re-bundling and unchanged story work, recompiling only edited component/story modules while referencing the cached `__vendor/` assets and preserving strict per-revision isolation.
+
+5. **Warm `RenderPool` Portable PNG/PDF/HTML Export (`artifact_export_png_4`, `artifact_export_pdf_4`, `artifact_export_html`)**
+   - Portable exports (`artifact.export` for `png`, `pdf`, and `html`) route through the persistent warm Chromium `RenderPool` instead of cold-spawning a fresh Playwright browser process on every export call.
+   - Reusing the warm browser and spare contexts eliminates Playwright launch overhead across multi-tile PNG/PDF boards and offline HTML prototype verification.
+
+6. **Pure-Rust Fast ZIP Packing & Unpacking (`artifact_export_html`, `session_export_zip`, `session_import_zip`, `archive.import`)**
+   - Archive packing and unpacking in [`src/portable.rs`](../src/portable.rs) run natively in pure Rust rather than spawning a Python `zipfile` subprocess, removing interpreter startup and pipe overhead while preserving all path-normalization, traversal, symlink, size-limit, and SHA-256 `checksums.json` integrity checks.

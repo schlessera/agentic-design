@@ -1,6 +1,7 @@
 // This adapter runs in a disposable copy. It never writes to the selected checkout.
 import { execFileSync } from 'node:child_process'
 import { printBuild, recordBuildTiming, runBuildCommand } from './commands.ts'
+import * as fast from './fast.ts'
 import {
   buildHistoireFast,
   buildStorybookFast,
@@ -10,9 +11,9 @@ import {
   type FileChanges,
   type WarmState,
 } from './fast.ts'
-import { existsSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
-import { basename, dirname, join, posix, relative, resolve, sep } from 'node:path'
+import { basename, delimiter, dirname, join, posix, relative, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { discover, selectPackage, type Package } from './discover.ts'
 import { histoireCatalog, selectExample, storybookCatalog, type Built, type Example, type Options } from './catalog.ts'
@@ -38,7 +39,95 @@ function run(cwd: string, command: string, ...args: string[]) {
   })
 }
 
-const OFFLINE_MISS = /ENOTCACHED|ERR_OFFLINE|EAI_AGAIN|ENOTFOUND|not in cache|only-if-cached|\boffline\b/i
+const OFFLINE_MISS = /ENOTCACHED|ERR_OFFLINE|EAI_AGAIN|ENOTFOUND|not in cache|no cached|only-if-cached|\boffline\b/i
+
+function findInPath(cmd: string): { path: string; index: number } | undefined {
+  const dirs = (process.env.PATH ?? '').split(delimiter)
+  for (let index = 0; index < dirs.length; index++) {
+    const dir = dirs[index]
+    if (!dir) continue
+    const candidate = join(dir, cmd)
+    try {
+      if (statSync(candidate).isFile()) {
+        accessSync(candidate, fsConstants.X_OK)
+        return { path: candidate, index }
+      }
+    } catch {}
+  }
+  return undefined
+}
+
+function runBunLockedInstall(cwd: string, commonArgs: string[]) {
+  const offlineArgs = ['install', ...commonArgs, '--offline']
+  const start = performance.now()
+  try {
+    const out = execFileSync('bun', offlineArgs, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanEnv(),
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    if (out?.length) process.stderr.write(out)
+    recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, 0)
+    return
+  } catch (error: any) {
+    const stderr = error?.stderr ? String(error.stderr) : ''
+    if (!OFFLINE_MISS.test(stderr)) {
+      if (error?.stdout?.length) process.stderr.write(error.stdout)
+      if (error?.stderr?.length) process.stderr.write(error.stderr)
+      const exitCode = typeof error?.status === 'number' ? error.status : null
+      recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, exitCode)
+      throw error
+    }
+  }
+  // Offline cache missed a package; retry online and record one install timing.
+  const fallbackArgs = ['install', ...commonArgs]
+  let exitCode: number | null = 0
+  try {
+    execFileSync('bun', fallbackArgs, {
+      cwd,
+      stdio: ['ignore', 2, 2],
+      env: cleanEnv(),
+    })
+  } catch (error: any) {
+    exitCode = typeof error?.status === 'number' ? error.status : null
+    throw error
+  } finally {
+    recordBuildTiming('bun', 'install', fallbackArgs.length, fallbackArgs, start, exitCode)
+  }
+}
+
+function runBunInstall(cwd: string, bunBin = 'bun'): boolean {
+  const start = performance.now()
+  const offlineArgs = ['install', '--ignore-scripts', '--no-save', '--offline']
+  try {
+    const out = execFileSync(bunBin, offlineArgs, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanEnv(),
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    if (out?.length) process.stderr.write(out)
+    recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, 0)
+    return true
+  } catch {
+    // Offline cache missed or failed; retry online to populate bun's cache once.
+  }
+  const onlineArgs = ['install', '--ignore-scripts', '--no-save']
+  try {
+    const out = execFileSync(bunBin, onlineArgs, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanEnv(),
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    if (out?.length) process.stderr.write(out)
+    recordBuildTiming('bun', 'install', onlineArgs.length, onlineArgs, start, 0)
+    return true
+  } catch {
+    return false
+  }
+}
 
 function runNpmInstall(cwd: string, subcmd: string, commonArgs: string[]) {
   const offlineArgs = [subcmd, ...commonArgs, '--offline']
@@ -83,10 +172,16 @@ function runNpmInstall(cwd: string, subcmd: string, commonArgs: string[]) {
 export function install(root: string, filters: string[] = []) {
   const has = (name: string) => existsSync(join(root, name))
   if (!has('package.json')) return
-  if (has('bun.lock') || has('bun.lockb')) run(root, 'bun', 'install', '--frozen-lockfile', '--ignore-scripts', ...filters.flatMap(name => ['--filter', name]))
-  else if (has('pnpm-lock.yaml')) run(root, 'pnpm', 'install', '--frozen-lockfile', '--ignore-scripts')
-  else if (has('yarn.lock')) run(root, 'yarn', 'install', '--frozen-lockfile', '--ignore-scripts')
-  else {
+  if (has('bun.lock') || has('bun.lockb')) {
+    runBunLockedInstall(root, [
+      '--frozen-lockfile', '--ignore-scripts',
+      ...filters.flatMap(name => ['--filter', name]),
+    ])
+  } else if (has('pnpm-lock.yaml')) {
+    run(root, 'pnpm', 'install', '--frozen-lockfile', '--ignore-scripts')
+  } else if (has('yarn.lock')) {
+    run(root, 'yarn', 'install', '--frozen-lockfile', '--ignore-scripts')
+  } else {
     const hasLock = has('package-lock.json')
     const subcmd = hasLock ? 'ci' : 'install'
     const commonArgs = [
@@ -94,6 +189,13 @@ export function install(root: string, filters: string[] = []) {
       '--ignore-scripts', '--no-fund', '--no-audit', '--no-progress', '--loglevel=error',
       ...(filters.length ? ['--include-workspace-root', ...filters.map(name => '--workspace=' + name)] : []),
     ]
+    if (!hasLock && !has('npm-shrinkwrap.json') && filters.length === 0 && process.env.DESIGN_USE_NPM !== '1') {
+      const bunBin = findInPath('bun')
+      const npmBin = findInPath('npm')
+      if (bunBin && (!npmBin || bunBin.index <= npmBin.index)) {
+        if (runBunInstall(root, bunBin.path)) return
+      }
+    }
     runNpmInstall(root, subcmd, commonArgs)
   }
 }
@@ -173,11 +275,12 @@ async function buildRequestedStories(root: string, base: string, output: string,
     args: options.args,
     state: runtime.state,
     changes: scopeChanges(runtime.changes, pkg.path),
+    cacheDir: runtime.cacheDir,
   })
 }
 
 async function nativeHistoire(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
-  await buildHistoireFast(root, base, pkg, output, options, runtime.state, scopeChanges(runtime.changes, pkg.path))
+  await buildHistoireFast(root, base, pkg, output, options, runtime.state, scopeChanges(runtime.changes, pkg.path), runtime.cacheDir)
   return await histoireCatalog(output, options)
 }
 
@@ -249,6 +352,57 @@ function needsRediscover(state: WarmState | undefined, root: string, changes?: F
   return false
 }
 
+function cacheDiscovery(state: WarmState | undefined, root: string, packages: Package[]) {
+  if (!state) return
+  const knownFiles = new Set<string>()
+  for (const p of packages) {
+    const prefix = p.path === '.' ? '' : p.path.replaceAll('\\', '/') + '/'
+    for (const s of p.stories) knownFiles.add(prefix + s.replaceAll('\\', '/'))
+    for (const c of p.components) knownFiles.add(prefix + c.replaceAll('\\', '/'))
+  }
+  state.discovery = { root, packages, knownFiles }
+}
+
+function resolveSelection(packages: Package[], options: Options) {
+  const project = previewSettings(options.previewSettings)
+  // A named component can belong to another package. Find its owner as usual.
+  const requested = options.package ?? (options.component ? undefined : project?.package)
+  // An accepted installation can add Storybook to an initially temporary
+  // task. Resolve the real settings in that revision, preserving the story ID.
+  const automatic = options.explorer === 'temporary' && packages.some(p =>
+    (!options.package || p.path === options.package) && p.explorers.includes('storybook') &&
+    p.stories.includes('Design.stories.js'))
+  const { pkg, explorer } = selectPackage(packages, requested, automatic ? 'storybook' : options.explorer, options.component)
+  const settings = project?.package === pkg.path ? project : undefined
+  return { pkg, explorer, settings }
+}
+
+export async function preload(
+  source: string,
+  options: Options = {},
+  runtime: BuildRuntime = {},
+): Promise<boolean> {
+  const root = await realpath(source)
+  if (existsSync(join(root, '.git'))) throw new Error('Use a disposable source copy without Git metadata')
+  let packages: Package[]
+  if (runtime.state?.discovery && runtime.state.discovery.root === root) {
+    packages = runtime.state.discovery.packages
+  } else {
+    packages = (await discover(root)).packages
+    cacheDiscovery(runtime.state, root, packages)
+  }
+  const { pkg, explorer } = resolveSelection(packages, options)
+  const base = join(root, pkg.path)
+  return Boolean(await (fast as any).preloadExplorer?.(
+    root,
+    base,
+    pkg,
+    { ...options, explorer },
+    runtime.state,
+    runtime.cacheDir ?? envCacheDir,
+  ))
+}
+
 export async function build(
   source: string,
   destination: string,
@@ -267,28 +421,11 @@ export async function build(
   let packages: Package[]
   if (needsRediscover(effectiveRuntime.state, root, effectiveRuntime.changes)) {
     packages = (await discover(root)).packages
-    if (effectiveRuntime.state) {
-      const knownFiles = new Set<string>()
-      for (const p of packages) {
-        const prefix = p.path === '.' ? '' : p.path.replaceAll('\\', '/') + '/'
-        for (const s of p.stories) knownFiles.add(prefix + s.replaceAll('\\', '/'))
-        for (const c of p.components) knownFiles.add(prefix + c.replaceAll('\\', '/'))
-      }
-      effectiveRuntime.state.discovery = { root, packages, knownFiles }
-    }
+    cacheDiscovery(effectiveRuntime.state, root, packages)
   } else {
     packages = effectiveRuntime.state!.discovery!.packages
   }
-  const project = previewSettings(options.previewSettings)
-  // A named component can belong to another package. Find its owner as usual.
-  const requested = options.package ?? (options.component ? undefined : project?.package)
-  // An accepted installation can add Storybook to an initially temporary
-  // task. Resolve the real settings in that revision, preserving the story ID.
-  const automatic = options.explorer === 'temporary' && packages.some(p =>
-    (!options.package || p.path === options.package) && p.explorers.includes('storybook') &&
-    p.stories.includes('Design.stories.js'))
-  const { pkg, explorer } = selectPackage(packages, requested, automatic ? 'storybook' : options.explorer, options.component)
-  const settings = project?.package === pkg.path ? project : undefined
+  const { pkg, explorer, settings } = resolveSelection(packages, options)
   const base = join(root, pkg.path)
   const installAt = existsSync(join(root, 'package.json')) ? root : base
   if (!options.staticPackage && !effectiveRuntime.skipInstall) install(installAt, options.workspaceFilters)
@@ -321,7 +458,7 @@ export async function build(
     const explorerPromise = (async () => {
       if (explorer === 'storybook') {
         if (settings?.stories === 'requested') await buildRequestedStories(root, base, output, pkg, [wanted, ...(options.screen ? [options.screen] : [])], options, effectiveRuntime)
-        else await buildStorybookFast(root, base, output, { args: options.args, state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path) })
+        else await buildStorybookFast(root, base, output, { args: options.args, state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path), cacheDir: effectiveRuntime.cacheDir })
         return await storybookCatalog(output, options)
       } else if (explorer === 'histoire') {
         return await nativeHistoire(root, base, pkg, output, options, effectiveRuntime)

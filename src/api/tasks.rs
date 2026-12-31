@@ -33,7 +33,10 @@ pub(super) const OPERATIONS: &[Operation] = &[
     })
     .manager(),
     Operation::service("archive.import", |r| {
-        imported(r, portable::import_archive(r.store(), r.input)?)
+        imported(
+            r,
+            portable::import_archive_with_pool(r.store(), r.service.jobs.render_pool(), r.input)?,
+        )
     })
     .manager(),
     Operation::task("session.export", |r, task| {
@@ -41,7 +44,13 @@ pub(super) const OPERATIONS: &[Operation] = &[
     })
     .archived(),
     Operation::task("artifact.export", |r, task| {
-        portable::export_artifact(r.store(), task, r.input, r.private)
+        portable::export_artifact_with_pool(
+            r.store(),
+            r.service.jobs.render_pool(),
+            task,
+            r.input,
+            r.private,
+        )
     })
     .workspace()
     .archived(),
@@ -109,7 +118,10 @@ fn adapt(r: &mut Request, task: &Task) -> Result<Value> {
 fn start(r: &Request, task: Task) -> Result<Value> {
     let mut view = r.view(&task)?;
     view["url"] = json!(r.service.pair_url(&task.id));
+    #[cfg(not(test))]
+    r.service.jobs.warmup();
     if task.baseline {
+        #[cfg(test)]
         r.service.jobs.warmup();
         let service = r.service.clone();
         r.service.previews.spawn(move || {

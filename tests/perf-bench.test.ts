@@ -2,9 +2,13 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 import {
   compareReports,
+  countWarmInstallEvents,
   evaluateEffectiveness,
   formatMarkdown,
   formatTable,
+  isPackageInstallEvent,
+  parseBenchArgs,
+  rankSlowestStages,
   stats,
   type BenchmarkReport,
   type StageMetric,
@@ -240,5 +244,148 @@ describe('perf-bench formatTable() and formatMarkdown()', () => {
     assert.match(comparedMd, /## Regression Check/)
     assert.match(comparedMd, /`review_record` \| 100\.0 \| 140\.0 \| \+40\.0 \| \+40\.0%/)
     assert.match(comparedMd, /\| `warm_build_zero_install` \| PASS \| 0 installs \|/)
+  })
+
+  test('formatTable and formatMarkdown render top-N slowest stages when --top or config.all is enabled', () => {
+    const allReport = makeReport(
+      {
+        discover_cli: stats('discover_cli', 'explore', 'CLI discover', [40]),
+        storybook_cold: stats('storybook_cold', 'preview', 'Cold Storybook build', [4500]),
+        histoire_cold: stats('histoire_cold', 'preview', 'Cold Histoire build', [3200]),
+        artifact_export_png_4: stats('artifact_export_png_4', 'export', '4-tile PNG export', [860]),
+      },
+      { config: { iterations: 1, monorepoFiles: 120, all: true } },
+    )
+
+    const tableAuto = formatTable(allReport)
+    assert.match(tableAuto, /all=true/)
+    assert.match(tableAuto, /Top 4 slowest stages:/)
+    assert.match(tableAuto, /1\. storybook_cold \(preview\): 4500\.0 ms/)
+    assert.match(tableAuto, /2\. histoire_cold \(preview\): 3200\.0 ms/)
+
+    const tableTop2 = formatTable(allReport, undefined, { top: 2 })
+    assert.match(tableTop2, /Top 2 slowest stages:/)
+    assert.match(tableTop2, /1\. storybook_cold/)
+    assert.match(tableTop2, /2\. histoire_cold/)
+    assert.doesNotMatch(tableTop2, /3\. artifact_export_png_4/)
+
+    const mdAuto = formatMarkdown(allReport)
+    assert.match(mdAuto, /iterations=1, monorepoFiles=120, all=true/)
+    assert.match(mdAuto, /## Top 4 Slowest Stages/)
+    assert.match(mdAuto, /\| 1 \| `storybook_cold` \| preview \| 4500\.0 \| 4500\.0 \| 52\.3% \|/)
+    assert.match(mdAuto, /\| 3 \| `artifact_export_png_4` \| export \| 860\.0 \| 860\.0 \| 10\.0% \|/)
+
+    const defaultTable = formatTable(current)
+    assert.doesNotMatch(defaultTable, /Top \d+ slowest stages:/)
+    const defaultMd = formatMarkdown(current)
+    assert.doesNotMatch(defaultMd, /## Top \d+ Slowest Stages/)
+  })
+})
+
+describe('perf-bench parseBenchArgs()', () => {
+  test('parses defaults, --quick, --all/--explorers alias, --top, and validates invalid values', () => {
+    const defaults = parseBenchArgs([])
+    assert.equal(defaults.quick, false)
+    assert.equal(defaults.all, false)
+    assert.equal(defaults.top, undefined)
+    assert.equal(defaults.iterations, 3)
+    assert.equal(defaults.monorepoFiles, 400)
+    assert.equal(defaults.json, false)
+    assert.equal(defaults.checkRegression, false)
+
+    // --quick must stay fast and MUST NOT enable --all unless explicitly passed
+    const quickOnly = parseBenchArgs(['--quick'])
+    assert.equal(quickOnly.quick, true)
+    assert.equal(quickOnly.all, false)
+    assert.equal(quickOnly.top, undefined)
+    assert.equal(quickOnly.iterations, 1)
+    assert.equal(quickOnly.monorepoFiles, 120)
+
+    const allMode = parseBenchArgs(['--all'])
+    assert.equal(allMode.all, true)
+    assert.equal(allMode.top, 10)
+    assert.equal(allMode.iterations, 3)
+
+    const explorersAlias = parseBenchArgs(['--explorers', '--quick', '--top', '5'])
+    assert.equal(explorersAlias.all, true)
+    assert.equal(explorersAlias.quick, true)
+    assert.equal(explorersAlias.top, 5)
+    assert.equal(explorersAlias.iterations, 1)
+    assert.equal(explorersAlias.monorepoFiles, 120)
+
+    const explicitTop = parseBenchArgs(['--top', '7', '--target', '80', '--check-regression'])
+    assert.equal(explicitTop.all, false)
+    assert.equal(explicitTop.top, 7)
+    assert.equal(explicitTop.targetPct, 80)
+    assert.equal(explicitTop.checkRegression, true)
+
+    assert.throws(() => parseBenchArgs(['--top', '0']), /Invalid --top/)
+    assert.throws(() => parseBenchArgs(['--top', 'abc']), /Invalid --top/)
+    assert.throws(() => parseBenchArgs(['--top', '2.5']), /Invalid --top/)
+    assert.throws(() => parseBenchArgs(['--target', '0']), /Invalid --target/)
+    assert.throws(() => parseBenchArgs(['--target', '101']), /Invalid --target/)
+  })
+})
+
+describe('perf-bench multi-package-manager install detection', () => {
+  test('isPackageInstallEvent detects installs across npm, bun, pnpm, yarn, and custom */install ops', () => {
+    for (const op of ['npm/install', 'npm/ci', 'bun/install', 'pnpm/install', 'yarn/install', 'deno/install']) {
+      assert.equal(
+        isPackageInstallEvent({ event: 'shell.exit', op }),
+        true,
+        `expected ${op} to be detected as an install`,
+      )
+    }
+    // Fallback when op is omitted and only action is present
+    assert.equal(isPackageInstallEvent({ event: 'shell.exit', command: 'bun', action: 'install' }), true)
+    assert.equal(isPackageInstallEvent({ event: 'shell.exit', command: 'npm', action: 'ci' }), true)
+
+    // Non-install events must never be flagged
+    assert.equal(isPackageInstallEvent({ event: 'shell.exit', op: 'vite/build', action: 'build' }), false)
+    assert.equal(isPackageInstallEvent({ event: 'shell.exit', op: 'storybook/build', action: 'build' }), false)
+    assert.equal(isPackageInstallEvent({ event: 'shell.exit', op: 'histoire/build', action: 'build' }), false)
+    assert.equal(isPackageInstallEvent({ event: 'shell.exit', command: 'node', action: 'preview' }), false)
+    assert.equal(isPackageInstallEvent({ event: 'api.request', op: 'bun/install' }), false)
+    assert.equal(isPackageInstallEvent(null), false)
+    assert.equal(isPackageInstallEvent(undefined), false)
+  })
+
+  test('countWarmInstallEvents counts only install events belonging to target warm revisions', () => {
+    const events = [
+      // Cold baseline build running bun install -> excluded (not a warm revision)
+      { event: 'shell.exit', revisionId: 'rev-cold', command: 'bun', action: 'install', op: 'bun/install' },
+      // Warm build 1 ran only vite build -> not an install
+      { event: 'shell.exit', revisionId: 'rev-warm-1', command: 'vite', action: 'build', op: 'vite/build' },
+      // Warm build 2 erroneously ran bun install -> counted!
+      { event: 'shell.exit', revisionId: 'rev-warm-2', command: 'bun', action: 'install', op: 'bun/install' },
+      // Warm build 3 erroneously ran pnpm install -> counted!
+      { event: 'shell.exit', revisionId: 'rev-warm-3', command: 'pnpm', action: 'install', op: 'pnpm/install' },
+      // Warm build 4 erroneously ran npm ci -> counted!
+      { event: 'shell.exit', revisionId: 'rev-warm-4', command: 'npm', action: 'ci', op: 'npm/ci' },
+    ]
+    assert.equal(countWarmInstallEvents(events, ['rev-warm-1']), 0)
+    assert.equal(countWarmInstallEvents(events, ['rev-warm-1', 'rev-warm-2']), 1)
+    assert.equal(countWarmInstallEvents(events, ['rev-warm-1', 'rev-warm-2', 'rev-warm-3', 'rev-warm-4']), 3)
+  })
+})
+
+describe('perf-bench rankSlowestStages()', () => {
+  test('ranks stages descending by medianMs with deterministic tie-breaking and share percentages', () => {
+    const report = makeReport({
+      fast_op: stats('fast_op', 'transport', 'Fast op', [50]),
+      tie_b: stats('tie_b', 'export', 'Tie B', [200]),
+      tie_a: stats('tie_a', 'preview', 'Tie A', [200]),
+      slowest: stats('slowest', 'preview', 'Slowest op', [550]),
+    })
+    const top3 = rankSlowestStages(report, 3)
+    assert.deepEqual(
+      top3.map(r => ({ rank: r.rank, stage: r.stage, medianMs: r.medianMs, sharePct: r.sharePct })),
+      [
+        { rank: 1, stage: 'slowest', medianMs: 550, sharePct: 55 },
+        { rank: 2, stage: 'tie_a', medianMs: 200, sharePct: 20 },
+        { rank: 3, stage: 'tie_b', medianMs: 200, sharePct: 20 },
+      ],
+    )
+    assert.throws(() => rankSlowestStages(report, 0), /positive integer/)
   })
 })
