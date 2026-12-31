@@ -182,6 +182,18 @@ pub fn inspect(store: &Store, task: &Task) -> Result<Value> {
     changes(store, task)
 }
 
+fn checkout_branch(root: &Path) -> Result<String> {
+    match source::branch_fast(root) {
+        Some(branch) => Ok(branch),
+        None => crate::checkout::branch(root),
+    }
+}
+
+enum RefreshInput<'a> {
+    Prepared(&'a source::Manifest, source::PreparedRefresh),
+    Legacy,
+}
+
 fn refresh(
     store: &Store,
     jobs: &Jobs,
@@ -202,25 +214,53 @@ fn refresh(
     if claim.is_some() {
         store.claimed(id, claim, None, |_| Ok(()))?;
     }
-    let change = changes(store, &task).inspect_err(|error| {
-        let _ = store.update(id, |t| {
-            t.refresh = Flow::start(
-                RefreshStatus::Failed,
-                json!({"error":format!("{error:#}"),"blocked":true,"stale":true}),
-            );
-            Ok(())
-        });
-    })?;
-    if change["changed"] == false {
-        // A restart may have interrupted a build just as the edit was reverted.
-        if task.refresh["stale"] == true {
-            store.update(id, |t| {
-                t.refresh = Flow::default();
+    let prev_manifest = fs::read(store.manifest(&task))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<source::Manifest>(&bytes).ok());
+    let (changed_files, prepared) = if let Some(prev) = &prev_manifest {
+        let maybe =
+            source::probe_refresh(&task.checkout, prev, &task.branch, crate::checkout::branch)
+                .inspect_err(|error| {
+                    let _ = store.update(id, |t| {
+                        t.refresh = Flow::start(
+                            RefreshStatus::Failed,
+                            json!({"error":format!("{error:#}"),"blocked":true,"stale":true}),
+                        );
+                        Ok(())
+                    });
+                })?;
+        let Some(prepared) = maybe else {
+            // A restart may have interrupted a build just as the edit was reverted.
+            if task.refresh["stale"] == true {
+                store.update(id, |t| {
+                    t.refresh = Flow::default();
+                    Ok(())
+                })?;
+            }
+            return Ok(());
+        };
+        (json!(prepared.changed_files), Some(prepared))
+    } else {
+        let change = changes(store, &task).inspect_err(|error| {
+            let _ = store.update(id, |t| {
+                t.refresh = Flow::start(
+                    RefreshStatus::Failed,
+                    json!({"error":format!("{error:#}"),"blocked":true,"stale":true}),
+                );
                 Ok(())
-            })?;
+            });
+        })?;
+        if change["changed"] == false {
+            if task.refresh["stale"] == true {
+                store.update(id, |t| {
+                    t.refresh = Flow::default();
+                    Ok(())
+                })?;
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
+        (change["changedFiles"].clone(), None)
+    };
     // Keep an interrupted server comparison available for an explicit retry.
     // Polling an open Studio must not keep uploading files or switch to local
     // execution when a permission is withdrawn mid-refresh.
@@ -243,13 +283,17 @@ fn refresh(
         t.refresh = Flow::start(
             RefreshStatus::Building,
             json!({"buildingId":next[0].id, "blocked":true,
-            "stale":true, "changedFiles":change["changedFiles"]}),
+            "stale":true, "changedFiles":changed_files}),
         );
         Ok(t.clone())
     })?;
     drop(guard);
     let started = Instant::now();
-    let result = rebuild(store, jobs, &task, &mut next, claim);
+    let input = match (&prev_manifest, prepared) {
+        (Some(prev), Some(prep)) => RefreshInput::Prepared(prev, prep),
+        _ => RefreshInput::Legacy,
+    };
+    let result = rebuild(store, jobs, &task, &mut next, claim, input);
     if auto && result.is_ok() {
         let failed = next
             .iter()
@@ -276,7 +320,7 @@ fn refresh(
                     RefreshStatus::Failed,
                     json!({"error":format!("{error:#}"),
                     "retryRequired":error.is::<InterruptedRefresh>(),
-                    "blocked":true, "stale":true, "changedFiles":change["changedFiles"]}),
+                    "blocked":true, "stale":true, "changedFiles":changed_files}),
                 );
             }
             Ok(())
@@ -394,24 +438,71 @@ fn rebuild(
     task: &Task,
     next: &mut Vec<Revision>,
     claim: Option<&str>,
+    input: RefreshInput<'_>,
 ) -> Result<()> {
     let target = crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
     let dir = store.root(task).join(&next[0].id);
     fs::create_dir(&dir)?;
-    let manifest = source::capture(&task.checkout, &dir.join("source"))?;
-    let scope = crate::packages::plan(task, &dir.join("source"));
-    if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
-        return Err(anyhow::anyhow!(
-            "Server preview scope changed. Check dependencies or reopen with options.fullProject."
-        )
-        .context(InterruptedRefresh));
-    }
-    let branch = crate::checkout::branch(&task.checkout)?;
-    let captured = compare(store, task, &manifest, &branch)?;
-    ensure!(
-        captured["changed"] == true,
-        "Source edit was reverted. Retry."
-    );
+    let source_dir = dir.join("source");
+    let (manifest, scope, branch, captured_changed_files, observed) = match input {
+        RefreshInput::Prepared(prev_manifest, prepared) => {
+            let branch = prepared.branch.clone();
+            let prev_snapshot = store.snapshot(task, &task.revisions[0]);
+            let (manifest, observed) = source::materialize_refresh_unverified(
+                &task.checkout,
+                &prev_snapshot,
+                prev_manifest,
+                prepared,
+                &source_dir,
+            )?;
+            let req_id = crate::logs::request_id();
+            let (verified, scope) = std::thread::scope(|s| {
+                let v = s.spawn(|| {
+                    crate::logs::scoped(req_id, || {
+                        source::verify_observed(&task.checkout, &manifest, Some(&observed))
+                    })
+                });
+                let scope = crate::packages::plan(task, &source_dir);
+                (v.join().unwrap(), scope)
+            });
+            verified?;
+            if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
+                return Err(anyhow::anyhow!(
+                    "Server preview scope changed. Check dependencies or reopen with options.fullProject."
+                )
+                .context(InterruptedRefresh));
+            }
+            ensure!(
+                manifest != *prev_manifest || branch != task.branch,
+                "Source edit was reverted. Retry."
+            );
+            let changed_files = json!(prev_manifest.diff_files(&manifest));
+            (manifest, scope, branch, changed_files, Some(observed))
+        }
+        RefreshInput::Legacy => {
+            let manifest = source::capture(&task.checkout, &source_dir)?;
+            let scope = crate::packages::plan(task, &source_dir);
+            if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
+                return Err(anyhow::anyhow!(
+                    "Server preview scope changed. Check dependencies or reopen with options.fullProject."
+                )
+                .context(InterruptedRefresh));
+            }
+            let branch = checkout_branch(&task.checkout)?;
+            let captured = compare(store, task, &manifest, &branch)?;
+            ensure!(
+                captured["changed"] == true,
+                "Source edit was reverted. Retry."
+            );
+            (
+                manifest,
+                scope,
+                branch,
+                captured["changedFiles"].clone(),
+                None,
+            )
+        }
+    };
     let mut staged = task.clone();
     staged.revisions[0] = next[0].clone();
     staged.input_scope = scope.clone();
@@ -431,6 +522,8 @@ fn rebuild(
         r.intent = old.intent.clone();
         next.push(r);
     }
+    let manifest_tmp = dir.join("manifest.json.tmp");
+    let mut manifest_synced = false;
     if target.is_none() && next.len() > 1 {
         let queue = Mutex::new(
             std::mem::take(next)
@@ -442,7 +535,15 @@ fn rebuild(
         let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let request_id = crate::logs::request_id();
         let workers = queue.lock().unwrap().len().min(4);
-        std::thread::scope(|s| {
+        let manifest_write = std::thread::scope(|s| {
+            let manifest_ref = &manifest;
+            let manifest_tmp_ref = &manifest_tmp;
+            let writer = s.spawn(move || -> Result<()> {
+                let mut file = fs::File::create(manifest_tmp_ref)?;
+                file.write_all(&serde_json::to_vec(manifest_ref)?)?;
+                file.sync_all()?;
+                Ok(())
+            });
             for _ in 0..workers {
                 let queue = &queue;
                 let results = &results;
@@ -483,10 +584,13 @@ fn rebuild(
                     });
                 });
             }
+            writer.join().unwrap()
         });
         if let Some(err) = fatal.into_inner().unwrap() {
             return Err(err);
         }
+        manifest_write?;
+        manifest_synced = true;
         let mut built = results.into_inner().unwrap();
         built.sort_by_key(|(idx, _)| *idx);
         *next = built.into_iter().map(|(_, r)| r).collect();
@@ -517,16 +621,21 @@ fn rebuild(
     {
         return Err(anyhow::anyhow!("Build permission changed").context(InterruptedRefresh));
     }
-    source::verify(&task.checkout, &manifest)?;
+    source::verify_observed(&task.checkout, &manifest, observed.as_ref())?;
     ensure!(
-        branch == crate::checkout::branch(&task.checkout)?,
+        branch == checkout_branch(&task.checkout)?,
         "Branch changed during refresh. Retry."
     );
     // The saved task decides which baseline is current. Until then, the
     // manifest of the previous one must stay as it is.
-    let mut file = fs::File::create(dir.join("manifest.json"))?;
-    file.write_all(&serde_json::to_vec(&manifest)?)?;
-    file.sync_all()?;
+    let manifest_path = dir.join("manifest.json");
+    if manifest_synced {
+        fs::rename(&manifest_tmp, &manifest_path)?;
+    } else {
+        let mut file = fs::File::create(&manifest_path)?;
+        file.write_all(&serde_json::to_vec(&manifest)?)?;
+        file.sync_all()?;
+    }
     let publish = |t: &mut Task| {
         ensure!(
             t.refresh["buildingId"] == next[0].id
@@ -542,7 +651,7 @@ fn rebuild(
         t.head = manifest.head;
         t.index = manifest.index;
         t.branch = branch;
-        t.refresh["changedFiles"] = captured["changedFiles"].clone();
+        t.refresh["changedFiles"] = captured_changed_files;
         publish_comparison(t, next)
     };
     if claim.is_some() {

@@ -33,9 +33,11 @@ pub(super) const OPERATIONS: &[Operation] = &[
     })
     .manager(),
     Operation::service("archive.import", |r| {
+        let pool = r.service.jobs.render_pool();
+        pool.set_home(&r.store().home);
         imported(
             r,
-            portable::import_archive_with_pool(r.store(), r.service.jobs.render_pool(), r.input)?,
+            portable::import_archive_with_pool(r.store(), pool, r.input)?,
         )
     })
     .manager(),
@@ -44,13 +46,9 @@ pub(super) const OPERATIONS: &[Operation] = &[
     })
     .archived(),
     Operation::task("artifact.export", |r, task| {
-        portable::export_artifact_with_pool(
-            r.store(),
-            r.service.jobs.render_pool(),
-            task,
-            r.input,
-            r.private,
-        )
+        let pool = r.service.jobs.render_pool();
+        pool.set_home(&r.store().home);
+        portable::export_artifact_with_pool(r.store(), pool, task, r.input, r.private)
     })
     .workspace()
     .archived(),
@@ -119,10 +117,10 @@ fn start(r: &Request, task: Task) -> Result<Value> {
     let mut view = r.view(&task)?;
     view["url"] = json!(r.service.pair_url(&task.id));
     #[cfg(not(test))]
-    r.service.jobs.warmup();
+    r.service.jobs.warmup_home(&r.store().home);
     if task.baseline {
         #[cfg(test)]
-        r.service.jobs.warmup();
+        r.service.jobs.warmup_home(&r.store().home);
         let service = r.service.clone();
         r.service.previews.spawn(move || {
             // Jobs records the result, including background failures.
@@ -134,6 +132,9 @@ fn start(r: &Request, task: Task) -> Result<Value> {
                 &Value::Null,
             );
         });
+    } else {
+        #[cfg(not(test))]
+        r.service.jobs.warmup_task(r.store(), &task);
     }
     Ok(view)
 }

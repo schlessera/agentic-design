@@ -25,3 +25,6 @@ tempfile = "3"
 
 [dev-dependencies]
 rusqlite = { version = "0.37", features = ["hooks"] }
+
+[profile.dev.package.sha2]
+opt-level = 3
