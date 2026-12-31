@@ -11,12 +11,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const LEASE: Duration = Duration::from_secs(30);
@@ -122,20 +123,60 @@ fn others(db: &Connection, task: &str) -> Result<Vec<Task>> {
 
 const IMAGE_CACHE_MAX_ENTRIES: usize = 64;
 const IMAGE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const TASK_CACHE_MAX_ENTRIES: usize = 128;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImageMetaKey {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ImageMetaKey {
+    fn from_meta(path: &Path, meta: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+fn is_racy_clean(meta: &fs::Metadata) -> bool {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .is_some_and(|now| meta.ctime() < now.as_secs() as i64 - 2)
+}
+
+struct ImageEntry {
+    meta: Option<ImageMetaKey>,
+    bytes: Vec<u8>,
+}
 
 #[derive(Default)]
 struct ImageCache {
-    entries: HashMap<String, Vec<u8>>,
+    entries: HashMap<String, ImageEntry>,
     total_bytes: usize,
 }
 
 impl ImageCache {
-    fn insert(&mut self, hash: String, bytes: Vec<u8>) {
+    fn insert(&mut self, hash: String, meta: Option<ImageMetaKey>, bytes: Vec<u8>) {
         if bytes.len() > 2 * 1024 * 1024 {
             return;
         }
         if let Some(prev) = self.entries.remove(&hash) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
         }
         if self.entries.len() >= IMAGE_CACHE_MAX_ENTRIES
             || self.total_bytes + bytes.len() > IMAGE_CACHE_MAX_BYTES
@@ -144,15 +185,52 @@ impl ImageCache {
             self.total_bytes = 0;
         }
         self.total_bytes += bytes.len();
-        self.entries.insert(hash, bytes);
+        self.entries.insert(hash, ImageEntry { meta, bytes });
+    }
+}
+
+#[derive(Clone)]
+struct CachedTask {
+    version: u64,
+    raw: Arc<String>,
+    task: Task,
+}
+
+#[derive(Default)]
+struct TaskCache {
+    entries: HashMap<String, CachedTask>,
+}
+
+impl TaskCache {
+    fn get(&self, id: &str) -> Option<&CachedTask> {
+        self.entries.get(id)
+    }
+
+    fn insert(&mut self, id: String, version: u64, raw: Arc<String>, task: Task) {
+        if self.entries.len() >= TASK_CACHE_MAX_ENTRIES
+            && !self.entries.contains_key(&id)
+            && let Some(evict) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.version)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&evict);
+        }
+        self.entries.insert(id, CachedTask { version, raw, task });
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.entries.remove(id);
     }
 }
 
 pub struct Store {
     pub home: PathBuf,
     db: Mutex<Connection>,
-    cache: Mutex<HashMap<String, (u64, Task)>>,
+    cache: RwLock<TaskCache>,
     next_version: AtomicU64,
+    has_handoffs: AtomicBool,
     image_cache: Mutex<ImageCache>,
     boot: String,
     port: u16,
@@ -160,22 +238,44 @@ pub struct Store {
     cli_work: Mutex<HashMap<String, Instant>>,
 }
 
-fn load(db: &Connection, id: &str) -> Result<Task> {
+fn load_with_raw(db: &Connection, id: &str) -> Result<(String, Task)> {
     let raw: String = db
         .query_row("SELECT state FROM tasks WHERE id=?1", [id], |row| {
             row.get(0)
         })
         .context("Unknown task")?;
-    Ok(Task::parse(&raw)?)
+    let task = Task::parse(&raw)?;
+    Ok((raw, task))
 }
 
-fn save(db: &Connection, task: &Task) -> Result<()> {
+fn load(db: &Connection, id: &str) -> Result<Task> {
+    load_with_raw(db, id).map(|(_, task)| task)
+}
+
+fn serialize_compact(task: &Task) -> Result<String> {
+    let non_empty_catalogs = task
+        .revisions
+        .iter()
+        .filter(|r| !r.catalog.is_empty())
+        .count();
+    if non_empty_catalogs <= 1 {
+        Ok(serde_json::to_string(task)?)
+    } else {
+        Ok(serde_json::to_string(&task.compact(|_| true))?)
+    }
+}
+
+fn save_raw(db: &Connection, id: &str, raw: &str) -> Result<()> {
     db.execute(
         "INSERT INTO tasks(id,state) VALUES(?1,?2)
         ON CONFLICT(id) DO UPDATE SET state=excluded.state",
-        [&task.id, &serde_json::to_string(&task.compact(|_| true))?],
+        [id, raw],
     )?;
     Ok(())
+}
+
+fn save(db: &Connection, task: &Task) -> Result<()> {
+    save_raw(db, &task.id, &serialize_compact(task)?)
 }
 
 // A saved task never keeps an implementation request for a changed design.
@@ -221,11 +321,17 @@ impl Store {
             tx.execute("UPDATE profile SET root=?1 WHERE id=1", [here])?;
         }
         tx.commit()?;
+        let has_handoffs: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE json_extract(state,'$.handoff.listener') IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
         let store = Self {
             home,
             db: Mutex::new(db),
-            cache: Mutex::default(),
+            cache: RwLock::default(),
             next_version: AtomicU64::new(1),
+            has_handoffs: AtomicBool::new(has_handoffs),
             image_cache: Mutex::default(),
             boot: id(),
             port,
@@ -264,21 +370,51 @@ impl Store {
         self.next_version.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn note_handoff(&self, task: &Task) {
+        if task.handoff.is_some() {
+            self.has_handoffs.store(true, Ordering::Release);
+        }
+    }
+
+    fn cache_get(&self, id: &str) -> Option<CachedTask> {
+        self.cache.read().unwrap().get(id).cloned()
+    }
+
+    fn cache_put(&self, id: String, version: u64, raw: Arc<String>, task: Task) {
+        self.cache.write().unwrap().insert(id, version, raw, task);
+    }
+
+    fn load_cached(&self, db: &Connection, id: &str) -> Result<Task> {
+        if let Some(entry) = self.cache_get(id) {
+            return Ok(entry.task);
+        }
+        let (raw, task) = load_with_raw(db, id)?;
+        self.note_handoff(&task);
+        let ver = self.next_ver();
+        self.cache_put(id.to_owned(), ver, Arc::new(raw), task.clone());
+        Ok(task)
+    }
+
+    fn save_cached(&self, db: &Connection, task: &Task) -> Result<u64> {
+        let raw = serialize_compact(task)?;
+        save_raw(db, &task.id, &raw)?;
+        self.note_handoff(task);
+        let ver = self.next_ver();
+        self.cache_put(task.id.clone(), ver, Arc::new(raw), task.clone());
+        Ok(ver)
+    }
+
     pub fn insert(&self, t: &Task) -> Result<()> {
         ensure!(
             t.id.len() == 32 && t.id.bytes().all(|v| v.is_ascii_hexdigit()),
             "Invalid new task ID"
         );
+        let raw = serialize_compact(t)?;
         let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO tasks(id,state) VALUES(?1,?2)",
-            [&t.id, &serde_json::to_string(&t.compact(|_| true))?],
-        )?;
+        db.execute("INSERT INTO tasks(id,state) VALUES(?1,?2)", [&t.id, &raw])?;
+        self.note_handoff(t);
         let ver = self.next_ver();
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(t.id.clone(), (ver, t.clone()));
+        self.cache_put(t.id.clone(), ver, Arc::new(raw), t.clone());
         Ok(())
     }
 
@@ -291,26 +427,41 @@ impl Store {
     }
 
     pub fn get_versioned(&self, task: &str) -> Result<(Task, u64)> {
+        if let Some(cached) = self.cache_get(task) {
+            let mut current = cached.task;
+            if !candidate::expire(&mut current) {
+                return Ok((current, cached.version));
+            }
+            // Rare deadline expiration: persist under the DB lock against the latest state.
+            let db = self.db.lock().unwrap();
+            let (mut ver, mut latest) = match self.cache_get(task) {
+                Some(entry) => (entry.version, entry.task),
+                None => {
+                    let (raw, parsed) = load_with_raw(&db, task)?;
+                    let ver = self.next_ver();
+                    self.cache_put(task.to_owned(), ver, Arc::new(raw), parsed.clone());
+                    (ver, parsed)
+                }
+            };
+            if candidate::expire(&mut latest) {
+                ver = self.save_cached(&db, &latest)?;
+            }
+            return Ok((latest, ver));
+        }
+
         let db = self.db.lock().unwrap();
-        let (mut ver, mut current) = match self.cache.lock().unwrap().get(task).cloned() {
-            Some(cached) => cached,
+        let (mut ver, mut current) = match self.cache_get(task) {
+            Some(entry) => (entry.version, entry.task),
             None => {
-                let parsed = load(&db, task)?;
+                let (raw, parsed) = load_with_raw(&db, task)?;
+                self.note_handoff(&parsed);
                 let ver = self.next_ver();
-                self.cache
-                    .lock()
-                    .unwrap()
-                    .insert(task.to_owned(), (ver, parsed.clone()));
+                self.cache_put(task.to_owned(), ver, Arc::new(raw), parsed.clone());
                 (ver, parsed)
             }
         };
         if candidate::expire(&mut current) {
-            save(&db, &current)?;
-            ver = self.next_ver();
-            self.cache
-                .lock()
-                .unwrap()
-                .insert(task.to_owned(), (ver, current.clone()));
+            ver = self.save_cached(&db, &current)?;
         }
         Ok((current, ver))
     }
@@ -321,7 +472,16 @@ impl Store {
 
     /// Every task except this one.
     pub fn others(&self, task: &str) -> Result<Vec<Task>> {
-        others(&self.db.lock().unwrap(), task)
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare("SELECT id FROM tasks WHERE id<>?1 ORDER BY rowid")?;
+        let ids: Vec<String> = query
+            .query_map([task], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(self.load_cached(&db, &id)?);
+        }
+        Ok(out)
     }
 
     /// Remove a task that no agent is working on. `unlink` clears what another
@@ -333,10 +493,13 @@ impl Store {
         let mut links = self.links.lock().unwrap();
         let mut cli = self.cli_work.lock().unwrap();
         let mut busy = cli.get(key).is_some_and(|when| when.elapsed() < LEASE);
+        let check_assigned = self.has_handoffs.load(Ordering::Acquire);
         for listener in [key, task.listener()] {
             if let Some(link) = links.get(listener).filter(|link| link.active()) {
                 busy |= link.busy(&task)
-                    || listener == key && assigned(&tx, key)?.iter().any(|t| link.busy(t));
+                    || (listener == key
+                        && check_assigned
+                        && assigned(&tx, key)?.iter().any(|t| link.busy(t)));
             }
         }
         ensure!(
@@ -347,18 +510,19 @@ impl Store {
         for mut other in others(&tx, key)? {
             if unlink(&mut other) {
                 retire_stale(&mut other);
-                save(&tx, &other)?;
-                updated_others.push(other);
+                let raw = serialize_compact(&other)?;
+                save_raw(&tx, &other.id, &raw)?;
+                updated_others.push((other, raw));
             }
         }
         tx.execute("DELETE FROM tasks WHERE id=?1", [key])?;
         tx.commit()?;
         {
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.write().unwrap();
             cache.remove(key);
-            for other in updated_others {
+            for (other, raw) in updated_others {
                 let ver = self.next_ver();
-                cache.insert(other.id.clone(), (ver, other));
+                cache.insert(other.id.clone(), ver, Arc::new(raw), other);
             }
         }
         links.remove(key);
@@ -384,8 +548,12 @@ impl Store {
     pub fn agent_busy(&self) -> Result<bool> {
         let db = self.db.lock().unwrap();
         let links = self.links.lock().unwrap();
+        let check_assigned = self.has_handoffs.load(Ordering::Acquire);
         for (id, link) in links.iter().filter(|(_, link)| link.active()) {
-            if link.busy(&load(&db, id)?) || assigned(&db, id)?.iter().any(|t| link.busy(t)) {
+            let task = self.load_cached(&db, id)?;
+            if link.busy(&task)
+                || (check_assigned && assigned(&db, id)?.iter().any(|t| link.busy(t)))
+            {
                 return Ok(true);
             }
         }
@@ -398,17 +566,28 @@ impl Store {
     // transaction. No host wake-up may happen before the commit succeeds.
     pub fn update<R>(&self, task: &str, change: impl FnOnce(&mut Task) -> Result<R>) -> Result<R> {
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let mut t = match self.cache.lock().unwrap().get(task).map(|(_, t)| t.clone()) {
-            Some(cached) => cached,
-            None => load(&tx, task)?,
+        let (was_cached, old_raw, mut t) = match self.cache_get(task) {
+            Some(entry) => (true, entry.raw, entry.task),
+            None => {
+                let (raw, parsed) = load_with_raw(&db, task)?;
+                self.note_handoff(&parsed);
+                (false, Arc::new(raw), parsed)
+            }
         };
         let result = change(&mut t)?;
         retire_stale(&mut t);
-        save(&tx, &t)?;
-        tx.commit()?;
-        let ver = self.next_ver();
-        self.cache.lock().unwrap().insert(task.to_owned(), (ver, t));
+        let new_raw = serialize_compact(&t)?;
+        if new_raw != *old_raw {
+            let tx = db.transaction()?;
+            save_raw(&tx, &t.id, &new_raw)?;
+            tx.commit()?;
+            self.note_handoff(&t);
+            let ver = self.next_ver();
+            self.cache_put(task.to_owned(), ver, Arc::new(new_raw), t);
+        } else if !was_cached {
+            let ver = self.next_ver();
+            self.cache_put(task.to_owned(), ver, old_raw, t);
+        }
         Ok(result)
     }
 
@@ -420,31 +599,62 @@ impl Store {
     ) -> Result<R> {
         ensure!(first != second, "Choose two distinct tasks");
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let (mut a, mut b) = {
-            let cache = self.cache.lock().unwrap();
-            let a = match cache.get(first).map(|(_, t)| t.clone()) {
-                Some(cached) => cached,
-                None => load(&tx, first)?,
-            };
-            let b = match cache.get(second).map(|(_, t)| t.clone()) {
-                Some(cached) => cached,
-                None => load(&tx, second)?,
-            };
-            (a, b)
+        let (cached_a, cached_b) = (self.cache_get(first), self.cache_get(second));
+        let (was_a, old_a, mut a) = match cached_a {
+            Some(entry) => (true, entry.raw, entry.task),
+            None => {
+                let (raw, parsed) = load_with_raw(&db, first)?;
+                self.note_handoff(&parsed);
+                (false, Arc::new(raw), parsed)
+            }
+        };
+        let (was_b, old_b, mut b) = match cached_b {
+            Some(entry) => (true, entry.raw, entry.task),
+            None => {
+                let (raw, parsed) = load_with_raw(&db, second)?;
+                self.note_handoff(&parsed);
+                (false, Arc::new(raw), parsed)
+            }
         };
         let result = change(&mut a, &mut b)?;
         retire_stale(&mut a);
         retire_stale(&mut b);
-        save(&tx, &a)?;
-        save(&tx, &b)?;
-        tx.commit()?;
-        {
-            let mut cache = self.cache.lock().unwrap();
-            let va = self.next_ver();
-            let vb = self.next_ver();
-            cache.insert(first.to_owned(), (va, a));
-            cache.insert(second.to_owned(), (vb, b));
+        let new_a = serialize_compact(&a)?;
+        let new_b = serialize_compact(&b)?;
+        let changed_a = new_a != *old_a;
+        let changed_b = new_b != *old_b;
+        if changed_a || changed_b {
+            let tx = db.transaction()?;
+            if changed_a {
+                save_raw(&tx, &a.id, &new_a)?;
+            }
+            if changed_b {
+                save_raw(&tx, &b.id, &new_b)?;
+            }
+            tx.commit()?;
+            if changed_a {
+                self.note_handoff(&a);
+            }
+            if changed_b {
+                self.note_handoff(&b);
+            }
+        }
+        if changed_a || !was_a || changed_b || !was_b {
+            let mut cache = self.cache.write().unwrap();
+            if changed_a {
+                let va = self.next_ver();
+                cache.insert(first.to_owned(), va, Arc::new(new_a), a);
+            } else if !was_a {
+                let va = self.next_ver();
+                cache.insert(first.to_owned(), va, old_a, a);
+            }
+            if changed_b {
+                let vb = self.next_ver();
+                cache.insert(second.to_owned(), vb, Arc::new(new_b), b);
+            } else if !was_b {
+                let vb = self.next_ver();
+                cache.insert(second.to_owned(), vb, old_b, b);
+            }
         }
         Ok(result)
     }
@@ -616,23 +826,52 @@ impl Store {
     pub fn image(&self, t: &Task, o: &Observation) -> Result<PathBuf> {
         let hash = o.hash.as_deref().context("No image was captured")?;
         let path = self.root(t).join(format!("{hash}.png"));
+        let meta = fs::metadata(&path).context("Missing evidence file")?;
+        let safe = meta.is_file() && is_racy_clean(&meta);
+        let meta_key = safe.then(|| ImageMetaKey::from_meta(&path, &meta));
+        if let Some(ref key) = meta_key
+            && self
+                .image_cache
+                .lock()
+                .unwrap()
+                .entries
+                .get(hash)
+                .is_some_and(|cached| cached.meta.as_ref() == Some(key))
+        {
+            return Ok(path);
+        }
         let bytes = fs::read(&path).context("Missing evidence file")?;
-        let verified_fast = self
-            .image_cache
-            .lock()
-            .unwrap()
-            .entries
-            .get(hash)
-            .is_some_and(|cached| *cached == bytes);
+        let verified_fast = {
+            let mut cache = self.image_cache.lock().unwrap();
+            if let Some(cached) = cache.entries.get_mut(hash)
+                && cached.bytes == bytes
+            {
+                if let Some(key) = meta_key.clone()
+                    && fs::metadata(&path).is_ok_and(|post| {
+                        is_racy_clean(&post) && ImageMetaKey::from_meta(&path, &post) == key
+                    })
+                {
+                    cached.meta = Some(key);
+                }
+                true
+            } else {
+                false
+            }
+        };
         if !verified_fast {
             ensure!(
                 hash == format!("{:x}", Sha256::digest(&bytes)),
                 "Evidence content changed"
             );
+            let verified_meta = meta_key.filter(|key| {
+                fs::metadata(&path).is_ok_and(|post| {
+                    is_racy_clean(&post) && ImageMetaKey::from_meta(&path, &post) == *key
+                })
+            });
             self.image_cache
                 .lock()
                 .unwrap()
-                .insert(hash.to_owned(), bytes);
+                .insert(hash.to_owned(), verified_meta, bytes);
         }
         Ok(path)
     }
@@ -646,18 +885,36 @@ impl Store {
         );
         let hash = format!("{:x}", Sha256::digest(bytes));
         let path = self.root(t).join(format!("{hash}.png"));
-        let already_stored = fs::metadata(&path)
-            .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
-            && fs::read(&path).is_ok_and(|existing| existing == bytes);
+        let already_stored = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() == bytes.len() as u64 => {
+                let fast_hit = is_racy_clean(&meta)
+                    && self
+                        .image_cache
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .get(&hash)
+                        .is_some_and(|cached| {
+                            cached.meta.as_ref() == Some(&ImageMetaKey::from_meta(&path, &meta))
+                                && cached.bytes == bytes
+                        });
+                fast_hit || fs::read(&path).is_ok_and(|existing| existing == bytes)
+            }
+            _ => false,
+        };
         if !already_stored {
             let tmp = self.root(t).join(id());
             fs::write(&tmp, bytes)?;
             fs::rename(tmp, &path)?;
         }
+        let stored_meta = fs::metadata(&path)
+            .ok()
+            .filter(|m| m.is_file() && is_racy_clean(m))
+            .map(|m| ImageMetaKey::from_meta(&path, &m));
         self.image_cache
             .lock()
             .unwrap()
-            .insert(hash.clone(), bytes.to_vec());
+            .insert(hash.clone(), stored_meta, bytes.to_vec());
         Ok((hash, path))
     }
 
@@ -730,6 +987,9 @@ impl Store {
     }
 
     pub fn has_assigned_work(&self, key: &str) -> Result<bool> {
+        if !self.has_handoffs.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         Ok(assigned(&self.db.lock().unwrap(), key)?
             .iter()
             .any(|a| a.mode == "persistent" && a.unfinished()))
@@ -740,12 +1000,12 @@ impl Store {
     // old task and committing a different recipient.
     pub fn candidates(&self, task_id: &str) -> Result<Value> {
         let db = self.db.lock().unwrap();
-        let task = load(&db, task_id)?;
+        let task = self.load_cached(&db, task_id)?;
         let links = self.links.lock().unwrap();
         let mut choices = Vec::new();
         if can_transfer(&links, &task) {
             for (key, link) in links.iter().filter(|(_, l)| l.active()) {
-                let to = load(&db, key)?;
+                let to = self.load_cached(&db, key)?;
                 if eligible(&task, &to) {
                     let mode = if task.mode == "temporary" {
                         "temporary"
@@ -772,8 +1032,8 @@ impl Store {
 
     pub fn offer(&self, listener: &str, task_id: &str) -> Result<Value> {
         let db = self.db.lock().unwrap();
-        let task = load(&db, task_id)?;
-        let to = load(&db, listener)?;
+        let task = self.load_cached(&db, task_id)?;
+        let to = self.load_cached(&db, listener)?;
         let mut links = self.links.lock().unwrap();
         ensure!(
             can_transfer(&links, &task) && eligible(&task, &to),
@@ -790,7 +1050,7 @@ impl Store {
 
     pub fn resume(&self, task_id: &str, candidate: &str) -> Result<Task> {
         let db = self.db.lock().unwrap();
-        let mut task = load(&db, task_id)?;
+        let mut task = self.load_cached(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
         ensure!(
             can_transfer(&links, &task),
@@ -798,16 +1058,11 @@ impl Store {
         );
         for (key, link) in links.iter() {
             if link.active() && candidate_id(&task, link)? == candidate {
-                let to = load(&db, key)?;
+                let to = self.load_cached(&db, key)?;
                 ensure!(eligible(&task, &to), "Agent no longer eligible");
                 task.transfer(&to)?;
                 task.listener_key = None;
-                save(&db, &task)?;
-                let ver = self.next_ver();
-                self.cache
-                    .lock()
-                    .unwrap()
-                    .insert(task.id.clone(), (ver, task.clone()));
+                self.save_cached(&db, &task)?;
                 links.remove(task_id);
                 for l in links.values_mut() {
                     l.offers.remove(task_id);
@@ -821,7 +1076,7 @@ impl Store {
     /// Open the inbox of the coding session that a task is attached to.
     pub fn connect(&self, task_id: &str, input: &Value) -> Result<Value> {
         let db = self.db.lock().unwrap();
-        let mut t = load(&db, task_id)?;
+        let mut t = self.load_cached(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
         ensure!(
             t.handoff.is_none()
@@ -851,12 +1106,7 @@ impl Store {
             id()
         };
         t.listener_key = Some(fingerprint(&claim));
-        save(&db, &t)?;
-        let ver = self.next_ver();
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(t.id.clone(), (ver, t.clone()));
+        self.save_cached(&db, &t)?;
         for other in links.values_mut() {
             other.offers.remove(task_id);
         }
@@ -895,13 +1145,11 @@ impl Store {
 
     pub fn disconnect(&self, task_id: &str, input: &Value) -> Result<Value> {
         let db = self.db.lock().unwrap();
-        let mut t = load(&db, task_id)?;
+        let mut t = self.load_cached(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
         self.connected(&mut links, task_id, input)?;
         t.listener_key = Some(id());
-        save(&db, &t)?;
-        let ver = self.next_ver();
-        self.cache.lock().unwrap().insert(t.id.clone(), (ver, t));
+        self.save_cached(&db, &t)?;
         links.remove(task_id);
         Ok(json!({"status":"disconnected"}))
     }
@@ -914,18 +1162,17 @@ impl Store {
         input: &Value,
     ) -> Result<Option<(Task, Event, String)>> {
         let db = self.db.lock().unwrap();
-        let mut t = load(&db, task_id)?;
+        let mut t = self.load_cached(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
         let link = self.connected(&mut links, task_id, input)?;
-        let mut routed = assigned(&db, task_id)?;
+        let mut routed = if self.has_handoffs.load(Ordering::Acquire) {
+            assigned(&db, task_id)?
+        } else {
+            Vec::new()
+        };
         for work in std::iter::once(&mut t).chain(&mut routed) {
             if candidate::expire(work) {
-                save(&db, work)?;
-                let ver = self.next_ver();
-                self.cache
-                    .lock()
-                    .unwrap()
-                    .insert(work.id.clone(), (ver, work.clone()));
+                self.save_cached(&db, work)?;
             }
         }
         let next = std::iter::once(&t).chain(&routed).find_map(|work| {
@@ -951,14 +1198,14 @@ impl Store {
 
     pub fn receive_event(&self, task_id: &str, input: &Value) -> Result<Value> {
         let db = self.db.lock().unwrap();
-        let t = load(&db, task_id)?;
+        let t = self.load_cached(&db, task_id)?;
         let mut links = self.links.lock().unwrap();
         let link = self.connected(&mut links, task_id, input)?;
         let target = input["eventTaskId"].as_str().unwrap_or(task_id);
         let mut work = if target == task_id {
             t
         } else {
-            load(&db, target)?
+            self.load_cached(&db, target)?
         };
         ensure!(
             work.listener() == task_id,
@@ -966,12 +1213,7 @@ impl Store {
         );
         let claim = link.claim_for(&work).context("Inactive host connection")?;
         let result = work.received(arg(input, "eventId")?, Some(&claim))?;
-        save(&db, &work)?;
-        let ver = self.next_ver();
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(work.id.clone(), (ver, work));
+        self.save_cached(&db, &work)?;
         Ok(result)
     }
 }
@@ -1189,6 +1431,122 @@ mod tests {
         assert_eq!(
             task.events[0].result_id.as_ref(),
             Some(&task.revisions[2].id)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_skips_unchanged_writes_and_preserves_version_until_real_mutation() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_owned();
+        let store = Store::open(root.clone(), 0)?;
+        let task = Task::new(
+            &json!({"name":"Alpha"}),
+            root.clone(),
+            "base".into(),
+            "idx".into(),
+        )?;
+        let other = Task::new(&json!({"name":"Beta"}), root, "base".into(), "idx".into())?;
+        store.insert(&task)?;
+        store.insert(&other)?;
+
+        // Install a SQLite trigger that counts actual UPDATE executions on `tasks`.
+        {
+            let db = store.db.lock().unwrap();
+            db.execute_batch(
+                "CREATE TABLE update_log(id TEXT NOT NULL);
+                 CREATE TRIGGER count_updates AFTER UPDATE ON tasks
+                 BEGIN INSERT INTO update_log VALUES(new.id); END;",
+            )?;
+        }
+        let update_count = || -> Result<i64> {
+            let db = store.db.lock().unwrap();
+            Ok(db.query_row("SELECT COUNT(*) FROM update_log", [], |r| r.get(0))?)
+        };
+
+        let (_, v0) = store.get_versioned(&task.id)?;
+        let (_, v_other0) = store.get_versioned(&other.id)?;
+
+        // No-op update, participant, and claimed skip SQLite write and preserve version.
+        store.update(&task.id, |_| Ok(()))?;
+        store.participant(&task.id, false, None, |_| Ok(()))?;
+        store.claimed(&task.id, None, None, |_| Ok(()))?;
+        assert_eq!(update_count()?, 0);
+        assert_eq!(store.get_versioned(&task.id)?.1, v0);
+
+        // update_pair with only `task` mutated writes ONLY `task` and leaves `other`'s version untouched.
+        store.update_pair(&task.id, &other.id, |a, _b| {
+            a.name = "Alpha2".into();
+            Ok(())
+        })?;
+        assert_eq!(update_count()?, 1);
+        let (t_after, v1) = store.get_versioned(&task.id)?;
+        assert_eq!(t_after.name, "Alpha2");
+        assert!(v1 > v0);
+        assert_eq!(store.get_versioned(&other.id)?.1, v_other0);
+
+        // Concurrent lock-free reads return the latest cached state without blocking on DB.
+        let got_other = store.others(&task.id)?;
+        assert_eq!(got_other.len(), 1);
+        assert_eq!(got_other[0].id, other.id);
+        assert!(!store.has_assigned_work(&task.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn get_versioned_persists_deadline_expiration_and_detects_image_tampering() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_owned();
+        let store = Store::open(root.clone(), 0)?;
+        let mut task = Task::new(&json!({}), root.clone(), "base".into(), "idx".into())?;
+        task.locked_id = Some(task.revisions[0].id.clone());
+        task.implementation = Flow::start(
+            ImplementationStatus::Queued,
+            json!({"requestId":"r1","deadlineMs":1,"designDigest":candidate::design(&task)?}),
+        );
+        store.insert(&task)?;
+
+        // Fast-path cache hit detects expired deadline and persists Blocked status to SQLite.
+        let (expired, v1) = store.get_versioned(&task.id)?;
+        assert_eq!(
+            expired.implementation.status(),
+            Some(ImplementationStatus::Blocked)
+        );
+        let (again, v2) = store.get_versioned(&task.id)?;
+        assert_eq!(
+            again.implementation.status(),
+            Some(ImplementationStatus::Blocked)
+        );
+        assert_eq!(v1, v2);
+        // Reopening from disk confirms expiration was persisted.
+        let reopened = Store::open(root, 0)?;
+        assert_eq!(
+            reopened.get(&task.id)?.implementation.status(),
+            Some(ImplementationStatus::Blocked)
+        );
+
+        // Image verification catches same-second on-disk tampering even after put_image.
+        fs::create_dir_all(store.root(&task))?;
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[7u8; 64]);
+        let (hash, path) = store.put_image_path(&task, &png)?;
+        let obs = Observation {
+            id: id(),
+            kind: "render".into(),
+            revision_id: task.revisions[0].id.clone(),
+            attempt: id(),
+            hash: Some(hash.clone()),
+            ..Default::default()
+        };
+        assert_eq!(store.image(&task, &obs)?, path);
+        // Tamper in-place with same length!
+        let mut tampered = png.clone();
+        tampered[20] ^= 0xff;
+        fs::write(&path, &tampered)?;
+        let err = store.image(&task, &obs).unwrap_err();
+        assert!(
+            err.to_string().contains("Evidence content changed"),
+            "{err}"
         );
         Ok(())
     }

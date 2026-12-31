@@ -64,7 +64,7 @@ const CONTROL_ENTRIES: [string, string][] = [
 const CONTROL_NAMES = CONTROL_ENTRIES.map(([name]) => name)
 const CONTROL_SELECTORS = CONTROL_ENTRIES.map(([, selector]) => selector)
 
-type Spare = { context: BrowserContext; page: Page; cdp: CDPSession; pageEnabled: boolean; slot?: BrowserSlot }
+type Spare = { context: BrowserContext; page: Page; cdp: CDPSession; pageEnabled: boolean; frameId?: string; slot?: BrowserSlot }
 
 type BrowserSlot = {
   browser: Browser
@@ -72,10 +72,13 @@ type BrowserSlot = {
   pendingSpares: Array<Promise<Spare | undefined>>
   active: Set<BrowserContext>
   acquiring: number
+  activePixels: number
+  acquiringPixels: number
+  contextPixels: Map<BrowserContext, number>
 }
 
 type RenderHooks = {
-  register: (ctx: BrowserContext, slot?: BrowserSlot) => void
+  register: (ctx: BrowserContext, slot?: BrowserSlot, pixels?: number) => void
   unregister: (ctx: BrowserContext, slot?: BrowserSlot) => void
   aborted: () => boolean
   acquireBlank?: (width: number, height: number, theme: 'light' | 'dark' | undefined, touch: boolean) => Promise<Spare | undefined>
@@ -147,7 +150,7 @@ const FAST_CHECK_FN = `async function(opts) {
       const timer = setTimeout(() => { if (!done) { cleanup(); reject(new Error(message)); } }, Math.max(1, deadline - Date.now()));
       const obs = new MutationObserver(tick);
       obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
-      const interval = poll ? setInterval(tick, 16) : undefined;
+      const interval = poll ? setInterval(tick, 4) : undefined;
       tick();
     });
   };
@@ -194,8 +197,8 @@ const FAST_CHECK_FN = `async function(opts) {
       return isVisible(document.querySelector('[data-design-simulation="settings"]'));
     }, 'Timed out waiting for settings simulation', true);
   }
-  const hasBody = () => !!document.body?.innerText.trim() ||
-    !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe');
+  const hasBody = () => !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe') ||
+    !!document.body?.innerText.trim();
   if (!hasBody()) {
     await waitUntil(hasBody, 'Timed out waiting for preview content');
   }
@@ -334,11 +337,14 @@ async function render(
     viewport: {width, height}, colorScheme:theme, hasTouch:touch,
     serviceWorkers:'block', reducedMotion:'reduce',
   })
-  track?.register(context, slot)
+  track?.register(context, slot, width * height)
+  let cdp: CDPSession | undefined
+  let onReplayPaused: ((event: { requestId: string }) => void) | undefined
   try {
     if (track?.aborted()) throw new Error('Capture canceled')
     const page = blank?.page ?? await context.newPage()
-    const cdp = blank?.cdp ?? await context.newCDPSession(page)
+    const session = blank?.cdp ?? await context.newCDPSession(page)
+    cdp = session
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     let cachedFeatures: string[] | undefined
@@ -355,7 +361,7 @@ async function render(
       if (!blank) return [] as Promise<unknown>[]
       const ops: Promise<unknown>[] = []
       if (width !== 390 || height !== 640) {
-        ops.push(cdp.send('Emulation.setDeviceMetricsOverride', {
+        ops.push(session.send('Emulation.setDeviceMetricsOverride', {
           width,
           height,
           deviceScaleFactor: 1,
@@ -363,7 +369,7 @@ async function render(
         }))
       }
       if (theme) {
-        ops.push(cdp.send('Emulation.setEmulatedMedia', {
+        ops.push(session.send('Emulation.setEmulatedMedia', {
           features: [
             { name: 'prefers-color-scheme', value: theme },
             { name: 'prefers-reduced-motion', value: 'reduce' },
@@ -405,33 +411,36 @@ async function render(
       sbError = Boolean(check.err)
       if (check.flags) cachedFeatures = CONTROL_NAMES.filter((_,i) => check.flags?.[i] === true)
     } else {
-      const onPaused = ({ requestId }: { requestId: string }) => {
-        void cdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+      const activeCdp = cdp
+      onReplayPaused = ({ requestId }: { requestId: string }) => {
+        void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
       }
-      cdp.on('Fetch.requestPaused', onPaused)
+      activeCdp.on('Fetch.requestPaused', onReplayPaused)
       try {
         // Replays operate on existing controls. A script-triggered navigation
-        // cannot stand in for the authorized local preview.
-        await cdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] })
-        const post = await evalCdp<{ err?: boolean; flags?: boolean[]; foundations?: Foundations; replayError?: string }>(
-          cdp,
-          `(${REPLAY_POST_FN})(${JSON.stringify({
-            replay,
-            selectors: CONTROL_SELECTORS,
-            wantControls: inspect,
-            freezeAnimations,
-            wantFoundations: Boolean(settings.foundations),
-          })})`,
-        )
+        // cannot stand in for the authorized local preview. CDP executes
+        // commands in FIFO order on the session, so Fetch.enable takes effect
+        // before Runtime.evaluate begins, and stays active through screenshot
+        // until the disposable context is closed.
+        const [, post] = await Promise.all([
+          activeCdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
+          evalCdp<{ err?: boolean; flags?: boolean[]; foundations?: Foundations; replayError?: string }>(
+            activeCdp,
+            `(${REPLAY_POST_FN})(${JSON.stringify({
+              replay,
+              selectors: CONTROL_SELECTORS,
+              wantControls: inspect,
+              freezeAnimations,
+              wantFoundations: Boolean(settings.foundations),
+            })})`,
+          ),
+        ])
         if (post.replayError !== undefined) throw new Error('Could not replay preview · ' + post.replayError)
         sbError = Boolean(post.err)
         if (post.flags) cachedFeatures = CONTROL_NAMES.filter((_,i) => post.flags?.[i] === true)
         foundations = post.foundations
       } catch (error) {
         throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
-      } finally {
-        cdp.off('Fetch.requestPaused', onPaused)
-        await cdp.send('Fetch.disable').catch(() => {})
       }
     }
     if (errors.length) throw new Error('The preview raised an error. ' + errors[0])
@@ -446,6 +455,7 @@ async function render(
     }
     return {url:url.href, features:inspect ? cachedFeatures : undefined}
   } finally {
+    if (onReplayPaused && cdp) cdp.off('Fetch.requestPaused', onReplayPaused)
     track?.unregister(context, slot)
     if (track?.deferClose) track.deferClose(context, slot)
     else await context.close().catch(() => {})
@@ -502,6 +512,9 @@ async function daemon() {
     pendingSpares: [],
     active: new Set(),
     acquiring: 0,
+    activePixels: 0,
+    acquiringPixels: 0,
+    contextPixels: new Map(),
   })
   const primarySlot = makeSlot(primary)
   const slots: BrowserSlot[] = [primarySlot]
@@ -510,14 +523,17 @@ async function daemon() {
   let scaled = false
   const idleMs = 120_000
   let idleTimer: ReturnType<typeof setTimeout> | undefined
+  let scaleTimer: ReturnType<typeof setTimeout> | undefined
   let refillScheduled = false
 
-  const targetSparesPerSlot = () => (scaled && slots.length < 3 ? 4 : 3)
-  const maxTotalPerSlot = () => (scaled && slots.length < 3 ? 8 : 7)
+  const targetSparesPerSlot = () => (!scaled ? 2 : slots.length < 3 ? 4 : 3)
+  const maxTotalPerSlot = () => (!scaled ? 6 : slots.length < 3 ? 8 : 7)
 
   const ensureScaled = () => {
+    if (scaleTimer) { clearTimeout(scaleTimer); scaleTimer = undefined }
     if (scaled || closing) return
     scaled = true
+    scheduleRefill()
     for (let i = 1; i < workerCount; i++) {
       extraLaunching.push(chromium.launch({ args: LAUNCH_ARGS }).then(extra => {
         if (closing) {
@@ -548,12 +564,15 @@ async function daemon() {
         try {
           const page = await context.newPage()
           const cdp = await context.newCDPSession(page)
-          await cdp.send('Page.enable')
+          const [, { frameTree }] = await Promise.all([
+            cdp.send('Page.enable'),
+            cdp.send('Page.getFrameTree'),
+          ])
           if (closing || !slots.includes(slot)) {
             await context.close().catch(() => {})
             return undefined
           }
-          return { context, page, cdp, pageEnabled: true, slot }
+          return { context, page, cdp, pageEnabled: true, frameId: frameTree.frame.id, slot }
         } catch {
           await context.close().catch(() => {})
           return undefined
@@ -577,10 +596,10 @@ async function daemon() {
   }
 
   const refillSlot = (slot: BrowserSlot) => {
-    if (closing || !slots.includes(slot)) return
+    if (closing || inFlight > 0 || !slots.includes(slot)) return
     const busy = slot.active.size + slot.acquiring
-    // Never contend with active captures on this browser process; refill
-    // immediately as soon as this slot's captures complete.
+    // Never contend with active captures or in-flight batch/export work; refill
+    // immediately after the daemon flushes its reply and goes idle.
     if (busy > 0) return
     const target = targetSparesPerSlot()
     const live = busy + slot.spares.length + slot.pendingSpares.length
@@ -598,9 +617,9 @@ async function daemon() {
   }
 
   const scheduleRefill = () => {
-    if (closing || refillScheduled) return
+    if (closing || inFlight > 0 || refillScheduled) return
     refillScheduled = true
-    queueMicrotask(() => {
+    setImmediate(() => {
       refillScheduled = false
       refillAll()
     })
@@ -609,35 +628,42 @@ async function daemon() {
   const pickBrowser = (): BrowserSlot => {
     let best = slots[0]
     let bestLoad = best.active.size + best.acquiring
+    let bestPx = best.activePixels + best.acquiringPixels
     for (let i = 1; i < slots.length; i++) {
       const candidate = slots[i]
       const load = candidate.active.size + candidate.acquiring
-      if (load < bestLoad) {
+      const px = candidate.activePixels + candidate.acquiringPixels
+      if (load < bestLoad || (load === bestLoad && px < bestPx)) {
         best = candidate
         bestLoad = load
+        bestPx = px
       }
     }
     return best
   }
 
   const acquireBlank = async (
-    _width: number,
-    _height: number,
+    width: number,
+    height: number,
     _theme: 'light' | 'dark' | undefined,
     touch: boolean,
   ) => {
     if (touch) return undefined
-    // Pick the least-loaded browser slot with a ready spare (tie-breaking toward
-    // slot 0 so sequential single captures stay cache-warm while batches fan out evenly).
+    // Pick the least-loaded browser slot with a ready spare; break ties by
+    // active pixel area so concurrent large and small viewports balance evenly
+    // across browsers, while idle sequential captures stay cache-warm on slot 0.
     let chosen: BrowserSlot | undefined
     let bestLoad = Infinity
+    let bestPx = Infinity
     for (let i = 0; i < slots.length; i++) {
       const s = slots[i]
       if (s.spares.length > 0) {
         const load = s.active.size + s.acquiring
-        if (load < bestLoad) {
+        const px = s.activePixels + s.acquiringPixels
+        if (load < bestLoad || (load === bestLoad && px < bestPx)) {
           chosen = s
           bestLoad = load
+          bestPx = px
         }
       }
     }
@@ -646,15 +672,19 @@ async function daemon() {
         const s = slots[i]
         if (s.pendingSpares.length > 0) {
           const load = s.active.size + s.acquiring
-          if (load < bestLoad) {
+          const px = s.activePixels + s.acquiringPixels
+          if (load < bestLoad || (load === bestLoad && px < bestPx)) {
             chosen = s
             bestLoad = load
+            bestPx = px
           }
         }
       }
     }
     if (!chosen) return undefined
+    const px = Math.max(0, width * height)
     chosen.acquiring++
+    chosen.acquiringPixels += px
     try {
       let spare: Spare | undefined = chosen.spares.pop()
       if (!spare && chosen.pendingSpares.length) {
@@ -664,6 +694,7 @@ async function daemon() {
       return spare
     } finally {
       chosen.acquiring--
+      chosen.acquiringPixels -= px
     }
   }
 
@@ -685,6 +716,7 @@ async function daemon() {
     if (closing) return
     closing = true
     if (idleTimer) clearTimeout(idleTimer)
+    if (scaleTimer) { clearTimeout(scaleTimer); scaleTimer = undefined }
     for (const launching of extraLaunching) {
       const extra = await launching.catch(() => undefined)
       if (extra && !slots.some(s => s.browser === extra)) {
@@ -741,7 +773,7 @@ async function daemon() {
   type RunPortable = (browsers: Browser[], request: unknown, hooks?: {
     acquireBlank?: (width: number, height: number, theme: 'light' | 'dark' | undefined, touch: boolean) => Promise<Spare | undefined>
     deferClose?: (ctx: BrowserContext, slot?: BrowserSlot) => void
-    register?: (ctx: BrowserContext, slot?: BrowserSlot) => void
+    register?: (ctx: BrowserContext, slot?: BrowserSlot, pixels?: number) => void
     unregister?: (ctx: BrowserContext, slot?: BrowserSlot) => void
   }) => Promise<unknown>
   // Warm up portable.ts import asynchronously in the background so the first
@@ -767,22 +799,40 @@ async function daemon() {
       reply({ id: req.id, ok: true, result: 'pong' })
       continue
     }
-    if (req.op === 'batch') {
-      ensureScaled()
-    } else if (req.op === 'portable' && ((req.request?.tiles?.length ?? 0) > 1 || req.request?.format === 'inspect')) {
+    // Only spin up extra browser workers eagerly before a multi-job request or
+    // when another capture is already in flight. A single cold capture (e.g.
+    // initial preview.build) runs uncontended on the primary browser, then
+    // scales out in the background after its reply is flushed.
+    const multiJob =
+      (req.op === 'batch' && (req.jobs?.length ?? 0) > 1) ||
+      (req.op === 'portable' && ((req.request?.tiles?.length ?? 0) > 1 || req.request?.format === 'inspect'))
+    if (multiJob || inFlight > 0) {
       ensureScaled()
     }
     const id = req.id
     const owned = new Set<BrowserContext>()
     contexts.set(id, owned)
     const track: RenderHooks = {
-      register: (ctx: BrowserContext, slot?: BrowserSlot) => {
+      register: (ctx: BrowserContext, slot?: BrowserSlot, pixels = 0) => {
         owned.add(ctx)
-        slot?.active.add(ctx)
+        if (slot) {
+          slot.active.add(ctx)
+          if (pixels > 0) {
+            slot.contextPixels.set(ctx, pixels)
+            slot.activePixels += pixels
+          }
+        }
       },
       unregister: (ctx: BrowserContext, slot?: BrowserSlot) => {
         owned.delete(ctx)
-        slot?.active.delete(ctx)
+        if (slot) {
+          slot.active.delete(ctx)
+          const px = slot.contextPixels.get(ctx)
+          if (px) {
+            slot.contextPixels.delete(ctx)
+            slot.activePixels -= px
+          }
+        }
         scheduleRefill()
       },
       aborted: () => canceled.has(id) || closing,
@@ -792,6 +842,7 @@ async function daemon() {
     }
     inFlight++
     if (idleTimer) clearTimeout(idleTimer)
+    if (scaleTimer) { clearTimeout(scaleTimer); scaleTimer = undefined }
     void (async () => {
       await acquire()
       try {
@@ -821,7 +872,13 @@ async function daemon() {
         contexts.delete(id)
         canceled.delete(id)
         inFlight--
-        ensureScaled()
+        if (inFlight === 0 && !closing && !scaled && !scaleTimer) {
+          scaleTimer = setTimeout(() => {
+            scaleTimer = undefined
+            if (!closing && inFlight === 0) ensureScaled()
+          }, 150)
+          scaleTimer.unref?.()
+        }
         armIdle()
       }
     })()

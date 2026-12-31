@@ -138,26 +138,24 @@ impl Plan {
                 && task.checkout == self.destination,
             "The source or locked design changed"
         );
-        reviewed(store, task, &self.revision_id)?;
-        let board = if self.candidate_id.is_some() {
+        let r_design = reviewed(store, task, &self.revision_id)?;
+        let (board, attempt) = if self.candidate_id.is_some() {
             crate::policy::check_delivery(store, task, &self.revision_id)?;
-            implementation::target(store, task, self.candidate_id.as_deref())?
+            let board = implementation::target(store, task, self.candidate_id.as_deref())?;
+            let attempt = reviewed(store, &board, self.target())?.attempt.clone();
+            (board, attempt)
         } else {
-            task.clone()
+            (task.clone(), r_design.attempt.clone())
         };
-        let r = reviewed(store, &board, self.target())?;
         ensure!(
-            r.attempt.as_ref() == Some(&self.attempt),
+            attempt.as_ref() == Some(&self.attempt),
             "Choose the current reviewed build"
         );
         crate::policy::check_delivery(store, &board, self.target())?;
         Ok(board)
     }
 
-    // One authorization decision for the report, checkout preflight and CI
-    // evidence. Approval to write and the actual checkout position are separate.
-    fn requirements(&self, store: &Store, task: &Task) -> Result<Registry> {
-        let board = self.board(store, task)?;
+    fn check_gaps(&self, task: &Task, board: &Task) -> Result<()> {
         let gaps = task.gaps();
         ensure!(
             gaps.is_empty(),
@@ -179,6 +177,14 @@ impl Plan {
                 "Request and verify an implementation before delivery."
             );
         }
+        Ok(())
+    }
+
+    // One authorization decision for the report, checkout preflight and CI
+    // evidence. Approval to write and the actual checkout position are separate.
+    fn requirements(&self, store: &Store, task: &Task) -> Result<Registry> {
+        let board = self.board(store, task)?;
+        self.check_gaps(task, &board)?;
         self.registry(store, &board)?
             .context("Register project checks with verification.plan on the checkout machine.")
     }
@@ -238,24 +244,21 @@ impl Inputs {
 
     fn validate_trees(&self, plan: &Plan) -> Result<(Tree, Tree)> {
         let patch = self.dir.join("design.patch");
-        let (before, after, digest) = std::thread::scope(|s| {
-            let b = s.spawn(|| -> Result<(Tree, String)> {
-                let t = tree(&self.base)?;
-                let h = tree_hash(&t)?;
-                Ok((t, h))
-            });
-            let a = s.spawn(|| -> Result<(Tree, String)> {
-                let t = tree(&self.result)?;
-                let h = tree_hash(&t)?;
-                Ok((t, h))
-            });
+        let (trees_res, digest_res) = std::thread::scope(|s| {
             let d = s.spawn(|| source::digest(&patch));
-            (b.join().unwrap(), a.join().unwrap(), d.join().unwrap())
+            let t = checkout::trees_pair(&self.base, &self.result);
+            (t, d.join().unwrap())
         });
-        let (before_tree, before_hash) = before?;
-        let (after_tree, after_hash) = after?;
+        let (before_tree, after_tree) = trees_res?;
+        let (before_hash, after_hash) = std::thread::scope(|s| {
+            let bh = s.spawn(|| tree_hash(&before_tree));
+            let ah = tree_hash(&after_tree);
+            (bh.join().unwrap(), ah)
+        });
         ensure!(
-            before_hash == plan.before && after_hash == plan.after && digest? == plan.design_hash,
+            before_hash? == plan.before
+                && after_hash? == plan.after
+                && digest_res? == plan.design_hash,
             "The reviewed source, base or patch changed. Review a new revision."
         );
         Ok((before_tree, after_tree))
@@ -282,19 +285,29 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
         r.status == RevisionStatus::Ready && r.id != task.revisions[0].id,
         "This revision is not ready"
     );
+    let mut checked_images: BTreeSet<&'a str> = BTreeSet::new();
+    let mut verify_image = |obs: &'a crate::model::Observation| -> Result<()> {
+        if let Some(h) = obs.hash.as_deref()
+            && !checked_images.insert(h)
+        {
+            return Ok(());
+        }
+        store.image(task, obs)?;
+        Ok(())
+    };
     let obs = r
         .observations
         .iter()
         .find(|o| Some(&o.id) == r.review.as_ref() && Some(&o.attempt) == r.attempt.as_ref())
         .context("The review does not match the current build")?;
-    store.image(task, obs)?;
+    verify_image(obs)?;
     if let Some(oid) = &r.screen_review {
         let evidence = r
             .observations
             .iter()
             .find(|o| &o.id == oid && Some(&o.attempt) == r.attempt.as_ref())
             .context("The screen review does not match the current build")?;
-        store.image(task, evidence)?;
+        verify_image(evidence)?;
     }
     for case in task
         .cases
@@ -310,9 +323,7 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
                     && o.context.get("caseId").and_then(Value::as_str) == Some(case.id.as_str())
             })
             .with_context(|| format!("Review {} again on this revision", case.title))?;
-        store
-            .image(task, obs)
-            .with_context(|| format!("Missing visual evidence for {}", case.title))?;
+        verify_image(obs).with_context(|| format!("Missing visual evidence for {}", case.title))?;
     }
     Ok(r)
 }
@@ -374,28 +385,24 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         return Ok((paths, plan));
     }
     let manifest = (!task.standalone).then(|| store.manifest(task));
-    let (submodules_res, before_res, after_res) = std::thread::scope(|s| {
+    let (submodules_res, trees_res) = std::thread::scope(|s| {
         let sub = s.spawn(|| -> Result<()> {
             if let Some(manifest) = &manifest {
                 source::check_submodules(manifest, &paths.base, &paths.result)?;
             }
             Ok(())
         });
-        let b = s.spawn(|| -> Result<(Tree, String)> {
-            let t = tree(&paths.base)?;
-            let h = tree_hash(&t)?;
-            Ok((t, h))
-        });
-        let a = s.spawn(|| -> Result<(Tree, String)> {
-            let t = tree(&paths.result)?;
-            let h = tree_hash(&t)?;
-            Ok((t, h))
-        });
-        (sub.join().unwrap(), b.join().unwrap(), a.join().unwrap())
+        let pair = checkout::trees_pair(&paths.base, &paths.result);
+        (sub.join().unwrap(), pair)
     });
     submodules_res?;
-    let (before, before_hash) = before_res?;
-    let (after, after_hash) = after_res?;
+    let (before, after) = trees_res?;
+    let (before_hash, after_hash) = std::thread::scope(|s| {
+        let bh = s.spawn(|| tree_hash(&before));
+        let ah = tree_hash(&after);
+        (bh.join().unwrap(), ah)
+    });
+    let (before_hash, after_hash) = (before_hash?, after_hash?);
     if candidate.is_some() {
         let impact = &task.implementation["privateFacts"]["impact"];
         if impact.is_object() {
@@ -485,24 +492,26 @@ fn dirty_paths(plan: &Plan, base: &Path) -> Result<BTreeSet<String>> {
     if let Some(cached) = DIRTY_CACHE.lock().unwrap().get(&cache_key).cloned() {
         return Ok(cached);
     }
+    let git_dir = checkout::git_dir(&plan.destination)?;
+    let submodules_from_manifest = (|| -> Option<BTreeSet<PathBuf>> {
+        #[derive(Deserialize)]
+        struct StoredManifest {
+            head: String,
+            index: String,
+            #[serde(default)]
+            submodules: BTreeSet<PathBuf>,
+        }
+        let path = base.parent()?.join("manifest.json");
+        let bytes = fs::read(path).ok()?;
+        let stored: StoredManifest = serde_json::from_slice(&bytes).ok()?;
+        (stored.head == plan.head && stored.index == plan.index).then_some(stored.submodules)
+    })();
     let private = tempfile::tempdir()?;
-    let (common_res, submodules_res) = std::thread::scope(|s| {
-        let c = s.spawn(|| -> Result<String> {
-            Ok(String::from_utf8(git(
-                &plan.destination,
-                &["rev-parse", "--absolute-git-dir"],
-            )?)?)
-        });
-        let sub = s.spawn(|| source::submodules(&plan.destination));
-        (c.join().unwrap(), sub.join().unwrap())
-    });
-    let common = common_res?;
-    let git_dir = common.trim();
     let index_file = private.path().join("index");
     let run = |args: &[&str]| -> Result<Vec<u8>> {
         let output = Command::new("git")
             .current_dir(base)
-            .env("GIT_DIR", git_dir)
+            .env("GIT_DIR", &git_dir)
             .env("GIT_INDEX_FILE", &index_file)
             .env("GIT_WORK_TREE", base)
             .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
@@ -514,34 +523,66 @@ fn dirty_paths(plan: &Plan, base: &Path) -> Result<BTreeSet<String>> {
         );
         Ok(output.stdout)
     };
-    run(&["read-tree", &plan.head])?;
-    let (diff_res, others_res, stage_res) = std::thread::scope(|s| {
-        let d = s.spawn(|| {
-            run(&[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--name-only",
-                "-z",
-            ])
-        });
-        let o = s.spawn(|| run(&["ls-files", "--others", "-z"]));
-        let st = s.spawn(|| run(&["ls-files", "--stage", "-z"]));
-        (d.join().unwrap(), o.join().unwrap(), st.join().unwrap())
-    });
-    let mut names = diff_res?;
-    names.extend_from_slice(&others_res?);
+    let req_id = crate::logs::request_id();
+    let (read_tree_res, live_submodules_res) = if let Some(subs) = submodules_from_manifest {
+        (run(&["read-tree", &plan.head]), Ok(subs))
+    } else {
+        std::thread::scope(|s| {
+            let sub = s.spawn(|| {
+                crate::logs::scoped(req_id.clone(), || source::submodules(&plan.destination))
+            });
+            let rt = run(&["read-tree", &plan.head]);
+            (rt, sub.join().unwrap())
+        })
+    };
+    read_tree_res?;
     // A submodule belongs to another repository, so it has no edits to attribute.
-    let mut submodules = submodules_res?;
-    for row in stage_res?.split(|&v| v == 0) {
-        if row.starts_with(b"160000 ")
-            && let Some((_, path)) = std::str::from_utf8(row)?.split_once('\t')
+    let mut submodules = live_submodules_res?;
+    let (diff_res, ls_res) = std::thread::scope(|s| {
+        let req_d = req_id.clone();
+        let req_ls = req_id;
+        let run_ref = &run;
+        let d = s.spawn(move || {
+            crate::logs::scoped(req_d, || {
+                run_ref(&[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "-z",
+                ])
+            })
+        });
+        let ls = s.spawn(move || {
+            crate::logs::scoped(req_ls, || {
+                run_ref(&["ls-files", "-t", "--stage", "--others", "-z"])
+            })
+        });
+        (d.join().unwrap(), ls.join().unwrap())
+    });
+    let diff_names = diff_res?;
+    let ls_out = ls_res?;
+    let mut raw_paths: Vec<&[u8]> = diff_names
+        .split(|&v| v == 0)
+        .filter(|v| !v.is_empty())
+        .collect();
+    for row in ls_out.split(|&v| v == 0).filter(|v| !v.is_empty()) {
+        ensure!(
+            row.len() >= 3 && row[1] == b' ',
+            "The original feature base is unavailable"
+        );
+        let tag = row[0];
+        let rest = &row[2..];
+        if tag == b'?' {
+            raw_paths.push(rest);
+        } else if rest.starts_with(b"160000 ")
+            && let Some((_, path)) = std::str::from_utf8(rest)?.split_once('\t')
         {
             submodules.insert(path.into());
         }
     }
     let mut result = BTreeSet::new();
-    for path in names.split(|&v| v == 0).filter(|v| !v.is_empty()) {
+    for path in raw_paths {
         let p = std::str::from_utf8(path)?;
         validate_path(p)?;
         if !Path::new(p).ancestors().any(|dir| submodules.contains(dir)) {
@@ -793,13 +834,10 @@ fn ignored_inputs(plan: &Plan, work: &Path) -> Result<()> {
     if plan.branch.is_empty() {
         return Ok(());
     }
-    let common = String::from_utf8(git(
-        &plan.destination,
-        &["rev-parse", "--absolute-git-dir"],
-    )?)?;
+    let git_dir = checkout::git_dir(&plan.destination)?;
     let output = Command::new("git")
         .current_dir(work)
-        .env("GIT_DIR", common.trim())
+        .env("GIT_DIR", &git_dir)
         .env("GIT_WORK_TREE", work)
         .env_remove("GIT_INDEX_FILE")
         .args([
@@ -851,7 +889,7 @@ fn same_git_view(a: &Tree, b: &Tree) -> Result<bool> {
     Ok(true)
 }
 
-fn replay(paths: &Inputs, plan: &Plan, work: &Path, expected_result: &Tree) -> Result<Tree> {
+fn replay_work(paths: &Inputs, plan: &Plan, work: &Path) -> Result<(Tree, Result<()>)> {
     source::copy_tree(&paths.base, work)?;
     let result = Command::new("git")
         .current_dir(work)
@@ -869,32 +907,23 @@ fn replay(paths: &Inputs, plan: &Plan, work: &Path, expected_result: &Tree) -> R
     );
     // Git stores only the executable bit. Delivery additionally guards the
     // complete mode, including changes by an editor or a different umask.
+    let req_id = crate::logs::request_id();
     let (work_tree_res, ignored_res) = std::thread::scope(|s| {
         let wt = s.spawn(|| tree(work));
-        let ig = s.spawn(|| ignored_inputs(plan, work));
+        let ig = s.spawn(|| crate::logs::scoped(req_id, || ignored_inputs(plan, work)));
         (wt.join().unwrap(), ig.join().unwrap())
     });
-    let work_tree = work_tree_res?;
-    ensure!(
-        same_git_view(&work_tree, expected_result)?,
-        "Replayed patch differs from the reviewed snapshot"
-    );
-    ignored_res?;
-    Ok(work_tree)
+    Ok((work_tree_res?, ignored_res))
 }
 
 fn capture_destination(plan: &Plan, work: &Path) -> Result<Tree> {
     let captured = source::capture(&plan.destination, work)?;
-    let (branch_res, work_tree_res) = std::thread::scope(|s| {
-        let br = s.spawn(|| branch(&plan.destination));
-        let wt = s.spawn(|| tree(work));
-        (br.join().unwrap(), wt.join().unwrap())
-    });
-    let work_tree = work_tree_res?;
+    let cur_branch = branch(&plan.destination)?;
+    let work_tree = tree(work)?;
     ensure!(
         captured.head == plan.head
             && captured.index == plan.index
-            && branch_res? == plan.branch
+            && cur_branch == plan.branch
             && tree_hash(&work_tree)? == plan.after,
         "The captured destination differs from the reviewed source"
     );
@@ -907,6 +936,7 @@ pub(crate) struct Run {
     plan: Plan,
     paths: Inputs,
     destination: bool,
+    background: bool,
     checks: Vec<Requirement>,
     diagnostics: Vec<Vec<String>>,
     private: bool,
@@ -963,32 +993,85 @@ pub(crate) fn start_verification(
         plan.destination_checks = Receipt::default();
     }
     let claim = input["claimId"].as_str();
-    let (current, checks) = store.participant(&task.id, private, claim, |task| {
-        let board = plan.board(store, task)?;
-        let registry = plan.registry(store, &board)?;
-        let checks = if ids.is_empty() {
-            Vec::new()
-        } else {
+    let (current, board, registry, checks) =
+        store.participant(&task.id, private, claim, |task| {
+            let board = plan.board(store, task)?;
+            let registry = plan.registry(store, &board)?;
+            let checks = if ids.is_empty() {
+                Vec::new()
+            } else {
+                registry
+                    .as_ref()
+                    .context(
+                        "Register project checks with verification.plan before running checks by ID",
+                    )?
+                    .select(&ids)?
+            };
+            plan.receipt_mut().begin(&checks, destination);
+            paths.save(&plan)?;
+            Ok((task.clone(), board, registry, checks))
+        })?;
+    let report = if background {
+        report_with(
+            store,
+            &current,
+            &plan,
+            &paths,
+            private,
+            Some(pos_result),
+            false,
+            true,
+            Some((&board, registry.as_ref())),
+        )?
+    } else {
+        let mut gaps = current.gaps();
+        let required = plan.check_gaps(&current, &board).and_then(|()| {
             registry
-                .context(
-                    "Register project checks with verification.plan before running checks by ID",
-                )?
-                .select(&ids)?
+                .as_ref()
+                .context("Register project checks with verification.plan on the checkout machine.")
+        });
+        let required_reg = match required {
+            Ok(reg) => Some(reg),
+            Err(e) => {
+                gaps.push(e.to_string());
+                None
+            }
         };
-        plan.receipt_mut().begin(&checks, destination);
-        paths.save(&plan)?;
-        Ok((task.clone(), checks))
-    })?;
-    let report = report_with(
-        store,
-        &current,
-        &plan,
-        &paths,
-        private,
-        Some(pos_result),
-        false,
-        background,
-    )?;
+        let checks_plan = required_reg.or(registry.as_ref());
+        let rows = plan.receipt().rows(checks_plan, true);
+        if required_reg.is_some() {
+            for row in &rows {
+                if row["status"] != CheckStatus::Passed {
+                    gaps.push(format!(
+                        "{}: {}",
+                        row["name"].as_str().unwrap_or("Check"),
+                        row["status"].as_str().unwrap_or("missing")
+                    ));
+                }
+            }
+        }
+        if let Err(e) = crate::reconcile::can_deliver(store, &current) {
+            gaps.push(e.to_string());
+        }
+        if matches!(pos_result.0, Position::Changed | Position::Mixed) {
+            gaps.push(
+                "Checkout changed. Inspect the destination and refresh before applying.".into(),
+            );
+        }
+        if plan.branch.is_empty() {
+            gaps.push("Adapt to a checkout to apply this standalone design.".into());
+        }
+        json!({
+            "patchId": plan.patch_id,
+            "revisionId": plan.revision_id,
+            "candidateId": plan.candidate_id,
+            "planId": plan.plan_id,
+            "runId": plan.run_id,
+            "verificationScope": plan.verification_scope,
+            "checks": rows,
+            "gaps": gaps,
+        })
+    };
     Ok((
         report,
         Run {
@@ -997,6 +1080,7 @@ pub(crate) fn start_verification(
             plan,
             paths,
             destination,
+            background,
             checks,
             diagnostics,
             private,
@@ -1037,7 +1121,7 @@ impl Run {
         } else {
             None
         };
-        let task =
+        let (task, board, registry) =
             store.participant(&self.task.id, self.private, self.claim.as_deref(), |task| {
                 let board = plan.board(store, task)?;
                 let registry = plan.registry(store, &board)?;
@@ -1073,7 +1157,7 @@ impl Run {
                 }
                 self.lease.current()?;
                 paths.save(&plan)?;
-                Ok(task.clone())
+                Ok((task.clone(), board, registry))
             })?;
         if finish {
             let mut result = report_with(
@@ -1085,6 +1169,7 @@ impl Run {
                 cached_pos,
                 validated,
                 true,
+                Some((&board, registry.as_ref())),
             )?;
             result["runId"] = json!(self.lease.id);
             Ok(Some(result))
@@ -1140,23 +1225,69 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
     run.lease.current()?;
     let scratch = tempfile::tempdir()?;
     let work = scratch.path().join("verification");
-    let result: Result<Tree> = run
-        .paths
-        .validate_trees(&run.plan)
-        .and_then(|(_, after_tree)| {
-            if run.plan.candidate_id.is_some() {
-                crate::write_scope::validate(
-                    &run.paths.base,
-                    &run.paths.result,
-                    &run.task.implementation["scope"],
-                )?;
-            }
-            if run.destination {
-                capture_destination(&run.plan, &work)
-            } else {
-                replay(&run.paths, &run.plan, &work, &after_tree)
-            }
+    let result: Result<Tree> = (|| {
+        let patch = run.paths.dir.join("design.patch");
+        ensure!(
+            source::digest(&patch)? == run.plan.design_hash,
+            "The reviewed source, base or patch changed. Review a new revision."
+        );
+        let req_id = crate::logs::request_id();
+        let (trees_res, scope_res, work_res) = std::thread::scope(|s| {
+            let run_ref = &run;
+            let work_ref = &work;
+            let req_sc = req_id.clone();
+            let req_wk = req_id;
+            let t = s.spawn(move || -> Result<(Tree, Tree)> {
+                let (before_tree, after_tree) =
+                    checkout::trees_pair(&run_ref.paths.base, &run_ref.paths.result)?;
+                let (before_hash, after_hash) = std::thread::scope(|s2| {
+                    let bh = s2.spawn(|| tree_hash(&before_tree));
+                    let ah = tree_hash(&after_tree);
+                    (bh.join().unwrap(), ah)
+                });
+                ensure!(
+                    before_hash? == run_ref.plan.before && after_hash? == run_ref.plan.after,
+                    "The reviewed source, base or patch changed. Review a new revision."
+                );
+                Ok((before_tree, after_tree))
+            });
+            let sc = s.spawn(move || -> Result<()> {
+                crate::logs::scoped(req_sc, || {
+                    if run_ref.plan.candidate_id.is_some() {
+                        crate::write_scope::validate(
+                            &run_ref.paths.base,
+                            &run_ref.paths.result,
+                            &run_ref.task.implementation["scope"],
+                        )?;
+                    }
+                    Ok(())
+                })
+            });
+            let wk = s.spawn(move || -> Result<(Tree, Option<Result<()>>)> {
+                crate::logs::scoped(req_wk, || {
+                    if run_ref.destination {
+                        Ok((capture_destination(&run_ref.plan, work_ref)?, None))
+                    } else {
+                        let (work_tree, ignored_res) =
+                            replay_work(&run_ref.paths, &run_ref.plan, work_ref)?;
+                        Ok((work_tree, Some(ignored_res)))
+                    }
+                })
+            });
+            (t.join().unwrap(), sc.join().unwrap(), wk.join().unwrap())
         });
+        let (_, after_tree) = trees_res?;
+        scope_res?;
+        let (work_tree, ignored_res) = work_res?;
+        if let Some(ignored_res) = ignored_res {
+            ensure!(
+                same_git_view(&work_tree, &after_tree)?,
+                "Replayed patch differs from the reviewed snapshot"
+            );
+            ignored_res?;
+        }
+        Ok(work_tree)
+    })();
     let name = if run.destination {
         "Destination capture"
     } else {
@@ -1180,7 +1311,15 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
             .publish(store, |receipt| receipt.replay = Some(base), true, false)?
             .context("Missing verification report");
     }
-    run.publish(store, |receipt| receipt.replay = Some(base), false, false)?;
+    let mut pending_replay = if run.background {
+        run.publish(store, |receipt| receipt.replay = Some(base), false, false)?;
+        None
+    } else {
+        if run.claim.is_some() {
+            store.claimed(&run.task.id, run.claim.as_deref(), None, |_| Ok(()))?;
+        }
+        Some(base)
+    };
     let logs = run.paths.dir.join("checks");
     fs::create_dir_all(&logs)?;
     let before = before.unwrap();
@@ -1205,8 +1344,18 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
     let mut checks = checks.peekable();
     while let Some((requirement, argv)) = checks.next() {
         let mut item = verification::execute(&run.lease, store, &work, &logs, requirement, argv)?;
+        let last = checks.peek().is_none();
+        let (modified, validated_res) = if last {
+            std::thread::scope(|s| {
+                let v = s.spawn(|| run.paths.validate(&run.plan));
+                let m = check_protected(&work, &protected);
+                (m, Some(v.join().unwrap()))
+            })
+        } else {
+            (check_protected(&work, &protected), None)
+        };
         let mut issue = None;
-        if let Some(path) = check_protected(&work, &protected)? {
+        if let Some(path) = modified? {
             issue = Some(check(
                 "Source integrity",
                 CheckStatus::Failed,
@@ -1217,13 +1366,20 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
         }
         // Never save the final pass separately from the generation commit.
         // A crash between those writes would let a replay-only retry earn it.
-        let finish = issue.is_some() || checks.peek().is_none();
+        let finish = issue.is_some() || last;
         if finish {
-            run.paths.validate(&run.plan)?;
+            match validated_res {
+                Some(res) => res?,
+                None => run.paths.validate(&run.plan)?,
+            }
         }
+        let replay_row = pending_replay.take();
         let report = run.publish(
             store,
             |receipt| {
+                if let Some(replay_row) = replay_row {
+                    receipt.replay = Some(replay_row);
+                }
                 if let Some(test) = requirement {
                     receipt.results.insert(test.id.clone(), item);
                 } else {
@@ -1258,8 +1414,9 @@ enum Position {
 
 fn check_head(plan: &Plan) -> Result<bool> {
     let root = &plan.destination;
-    Ok(branch(root)? == plan.branch
-        && String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?.trim() == plan.head
+    let (head, cur_branch) = checkout::head_and_branch(root)?;
+    Ok(cur_branch == plan.branch
+        && head == plan.head
         && hash(git(root, &["ls-files", "--stage", "-z"])?) == plan.index)
 }
 
@@ -1267,13 +1424,17 @@ fn position(plan: &Plan) -> Result<(Position, Vec<String>)> {
     if plan.branch.is_empty() {
         return Ok((Position::Detached, vec![]));
     }
-    let (manifest_res, branch_res) = std::thread::scope(|s| {
-        let m = s.spawn(|| source::inspect(&plan.destination));
-        let b = s.spawn(|| branch(&plan.destination));
-        (m.join().unwrap(), b.join().unwrap())
-    });
-    let manifest = manifest_res?;
-    if manifest.head != plan.head || manifest.index != plan.index || branch_res? != plan.branch {
+    if let Ok((head, cur_branch)) = checkout::head_and_branch(&plan.destination)
+        && (head != plan.head || cur_branch != plan.branch)
+    {
+        return Ok((
+            Position::Changed,
+            vec!["Git branch, HEAD or staging changed".into()],
+        ));
+    }
+    let manifest = source::inspect(&plan.destination)?;
+    let cur_branch = branch(&plan.destination)?;
+    if manifest.head != plan.head || manifest.index != plan.index || cur_branch != plan.branch {
         return Ok((
             Position::Changed,
             vec!["Git branch, HEAD or staging changed".into()],
@@ -1556,7 +1717,7 @@ fn write(
 }
 
 fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool) -> Result<Value> {
-    report_with(store, task, plan, paths, private, None, false, true)
+    report_with(store, task, plan, paths, private, None, false, true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1569,10 +1730,12 @@ fn report_with(
     cached_position: Option<(Position, Vec<String>)>,
     already_validated: bool,
     include_feature: bool,
+    precomputed: Option<(&Task, Option<&Registry>)>,
 ) -> Result<Value> {
     let ((pos, drift), feature_result) = if include_feature {
+        let req_id = crate::logs::request_id();
         std::thread::scope(|s| {
-            let feat = s.spawn(|| feature(plan, paths));
+            let feat = s.spawn(|| crate::logs::scoped(req_id, || feature(plan, paths)));
             let pos_val = cached_position.unwrap_or_else(|| inspect_position(plan));
             (pos_val, feat.join().unwrap())
         })
@@ -1584,18 +1747,87 @@ fn report_with(
     };
     let mut status = observed_status(plan, &pos);
     let mut gaps = task.gaps();
-    let required = plan.requirements(store, task).and_then(|registry| {
-        if !already_validated && plan.run_id.is_none() && plan.receipt().passed(Some(&registry)) {
-            paths.validate(plan)?;
-        }
-        Ok(registry)
-    });
-    let registry = match required.as_ref() {
-        Ok(plan) => Some(plan),
-        Err(e) => {
+    let owned_board_and_reg = match precomputed {
+        Some(_) => None,
+        None => Some(plan.board(store, task).map(|board| {
+            let reg = plan.registry(store, &board);
+            (board, reg)
+        })),
+    };
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_required<'a>(
+        plan: &Plan,
+        paths: &Inputs,
+        task: &Task,
+        board: &Task,
+        reg_opt: Option<&'a Registry>,
+        reg_err: Option<&anyhow::Error>,
+        already_validated: bool,
+        gaps: &mut Vec<String>,
+    ) -> Option<&'a Registry> {
+        if let Err(e) = plan.check_gaps(task, board) {
             gaps.push(e.to_string());
-            None
+            return None;
         }
+        if let Some(e) = reg_err {
+            gaps.push(e.to_string());
+            return None;
+        }
+        let Some(reg) = reg_opt else {
+            gaps.push(
+                "Register project checks with verification.plan on the checkout machine.".into(),
+            );
+            return None;
+        };
+        if !already_validated
+            && plan.run_id.is_none()
+            && plan.receipt().passed(Some(reg))
+            && let Err(e) = paths.validate(plan)
+        {
+            gaps.push(e.to_string());
+            return None;
+        }
+        Some(reg)
+    }
+    let (registry, visible_reg) = match precomputed {
+        Some((board, reg)) => (
+            resolve_required(
+                plan,
+                paths,
+                task,
+                board,
+                reg,
+                None,
+                already_validated,
+                &mut gaps,
+            ),
+            reg,
+        ),
+        None => match owned_board_and_reg.as_ref().unwrap() {
+            Ok((board, reg_res)) => {
+                let (reg_opt, reg_err) = match reg_res {
+                    Ok(opt) => (opt.as_ref(), None),
+                    Err(e) => (None, Some(e)),
+                };
+                (
+                    resolve_required(
+                        plan,
+                        paths,
+                        task,
+                        board,
+                        reg_opt,
+                        reg_err,
+                        already_validated,
+                        &mut gaps,
+                    ),
+                    reg_opt,
+                )
+            }
+            Err(e) => {
+                gaps.push(e.to_string());
+                (None, None)
+            }
+        },
     };
     let active = plan.verifying();
     let replay_passed = plan.run_id.is_none() && plan.replay.passed(registry);
@@ -1604,17 +1836,7 @@ fn report_with(
     if status == PatchStatus::Verified && !replay_passed {
         status = PatchStatus::Prepared;
     }
-    let visible;
-    let checks_plan = if registry.is_some() {
-        registry
-    } else {
-        visible = plan
-            .board(store, task)
-            .and_then(|board| plan.registry(store, &board))
-            .ok()
-            .flatten();
-        visible.as_ref()
-    };
+    let checks_plan = registry.or(visible_reg);
     let mut checks = plan.receipt().rows(checks_plan, active);
     if plan.receipt().replay.is_none() && !plan.checks.is_empty() {
         checks.extend(plan.checks.clone());
@@ -2192,6 +2414,7 @@ fn change_checkout(
         Some(final_pos),
         false,
         true,
+        None,
     )
 }
 

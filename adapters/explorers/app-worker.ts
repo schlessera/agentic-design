@@ -25,28 +25,49 @@ type BuildRequest = {
   edited: string[]
   cacheDir?: string
   changes?: FileChanges
+  skipPrebundle?: boolean
 }
 
 const workerState: WarmState = {}
+let viteLoading: { entry: string; promise: Promise<any> } | undefined
+let pendingPreload: Promise<void> | undefined
 
 async function ensureVite(viteEntry: string) {
-  if (workerState.viteEntry !== viteEntry || !workerState.viteMod) {
-    const mod = await import(pathToFileURL(viteEntry).href)
+  if (workerState.viteEntry === viteEntry && workerState.viteMod) {
+    return workerState.viteMod
+  }
+  if (viteLoading?.entry === viteEntry) {
+    return await viteLoading.promise
+  }
+  const promise = import(pathToFileURL(viteEntry).href).then(mod => {
     if (typeof mod.build !== 'function') throw new Error('Vite module missing build()')
     workerState.viteMod = mod
     workerState.viteEntry = viteEntry
+    return mod
+  })
+  viteLoading = { entry: viteEntry, promise }
+  try {
+    return await promise
+  } finally {
+    if (viteLoading?.promise === promise) viteLoading = undefined
   }
-  return workerState.viteMod
 }
 
 parentPort?.on('message', async (req: PreloadRequest | BuildRequest) => {
   try {
     const viteMod = await ensureVite(req.viteEntry)
     if (req.type === 'preload') {
-      await preloadViteAppState(viteMod, req.viteEntry, req.workspaceRoot, req.root, workerState, req.cacheDir)
+      const task = preloadViteAppState(viteMod, req.viteEntry, req.workspaceRoot, req.root, workerState, req.cacheDir)
+      pendingPreload = task
+      try {
+        await task
+      } finally {
+        if (pendingPreload === task) pendingPreload = undefined
+      }
       parentPort?.postMessage({ id: req.id, ok: true })
       return
     }
+    if (pendingPreload) await pendingPreload.catch(() => {})
     await runViteAppBuild(
       viteMod,
       req.viteEntry,
@@ -55,7 +76,12 @@ parentPort?.on('message', async (req: PreloadRequest | BuildRequest) => {
       req.outDir,
       req.base,
       req.edited,
-      { state: workerState, cacheDir: req.cacheDir, changes: req.changes },
+      {
+        state: workerState,
+        cacheDir: req.cacheDir,
+        changes: req.changes,
+        skipPrebundle: req.skipPrebundle,
+      },
     )
     parentPort?.postMessage({ id: req.id, ok: true })
   } catch (error) {

@@ -132,15 +132,19 @@ fn run(
         .spawn(&mut cmd)
         .with_context(|| format!("Cannot start {program}"))?;
     let start = Instant::now();
-    let mut poll_ms = 2u64;
+    let mut last_trim = start;
     loop {
         if let Some(status) = child.try_wait()? {
             trace.finish(Some(status), None);
             ensure!(status.success(), "Command failed ({status})");
             return Ok(());
         }
-        output.trim();
-        let timeout = start.elapsed() > limits::build();
+        let elapsed = start.elapsed();
+        if last_trim.elapsed() >= Duration::from_millis(25) {
+            output.trim();
+            last_trim = Instant::now();
+        }
+        let timeout = elapsed > limits::build();
         if timeout || lease.cancelled() {
             unsafe {
                 libc::killpg(child.id() as i32, libc::SIGKILL);
@@ -155,7 +159,15 @@ fn run(
             lease.current()?;
             bail!("Verification timed out");
         }
+        let poll_ms = if elapsed < Duration::from_millis(150) {
+            1
+        } else if elapsed < Duration::from_millis(400) {
+            2
+        } else if elapsed < Duration::from_millis(1000) {
+            5
+        } else {
+            25
+        };
         std::thread::sleep(Duration::from_millis(poll_ms));
-        poll_ms = (poll_ms * 2).min(50);
     }
 }
