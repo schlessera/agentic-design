@@ -15,7 +15,7 @@ use std::{
         fs::FileExt,
         process::{CommandExt, ExitStatusExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::Mutex,
     time::{Duration, Instant},
@@ -24,7 +24,6 @@ use std::{
 #[derive(Default)]
 pub struct Jobs {
     running: Mutex<HashMap<String, (u32, bool)>>,
-    batch: Mutex<()>,
     renders: crate::render_pool::RenderPool,
     builds: crate::build_pool::BuildPool,
 }
@@ -51,6 +50,10 @@ fn stop(group: u32) {
 }
 
 impl Jobs {
+    pub fn warmup(&self) {
+        self.renders.warmup();
+    }
+
     pub fn shutdown(&self) {
         self.renders.shutdown();
         self.builds.shutdown();
@@ -736,6 +739,7 @@ impl Jobs {
         if let Some(server) = &rev.build_server {
             reply["buildServer"] = json!(server);
         }
+        let mut shared_capture: Option<(String, PathBuf)> = None;
         for (index, ((name, mut context), row)) in contexts.into_iter().zip(rows).enumerate() {
             let url = arg(&row, "url")?;
             let actual = url
@@ -745,20 +749,28 @@ impl Jobs {
             if let Some(features) = row["features"].as_array() {
                 context["features"] = json!(features);
             }
-            let png_index = if same_view_capture { 0 } else { index };
-            let hash =
-                store.put_image(t, &fs::read(tmp.path().join(format!("{png_index}.png")))?)?;
+            let (hash, image_path) = if same_view_capture {
+                if let Some(cached) = &shared_capture {
+                    cached.clone()
+                } else {
+                    let stored = store.put_image_path(t, &fs::read(tmp.path().join("0.png"))?)?;
+                    shared_capture = Some(stored.clone());
+                    stored
+                }
+            } else {
+                store.put_image_path(t, &fs::read(tmp.path().join(format!("{index}.png")))?)?
+            };
             rev.observe("render", Some(hash))?;
             let obs = rev.observations.last_mut().unwrap();
             obs.context = context.as_object().cloned().unwrap_or_default();
             if name == "screen" {
                 reply["screenUrl"] = json!(url);
                 reply["screenObservationId"] = json!(obs.id);
-                reply["screenImagePath"] = json!(store.image(t, obs)?);
+                reply["screenImagePath"] = json!(image_path);
             } else {
                 reply["url"] = json!(url);
                 reply["observationId"] = json!(obs.id);
-                reply["imagePath"] = json!(store.image(t, obs)?);
+                reply["imagePath"] = json!(image_path);
             }
         }
         rev.catalog = catalog.into();
@@ -783,40 +795,84 @@ impl Jobs {
             requests.push(case_target(store, t, rid, key)?);
         }
         let rev = t.revision(rid)?;
-        // A caller can split a large board into several batches, but only
-        // one batch owns an active browser here at a time.
-        let _slot = self.batch.lock().unwrap();
+        // Deduplicate identical (url, render settings) entries so duplicate states
+        // only render once while preserving original case indices in errors.
+        let mut unique_jobs: Vec<Value> = Vec::new();
+        let mut dedup_index: HashMap<String, usize> = HashMap::new();
+        let mut request_map: Vec<usize> = Vec::with_capacity(requests.len());
+        for (orig_idx, req) in requests.iter().enumerate() {
+            let mut key_settings = req["settings"].as_object().cloned().unwrap_or_default();
+            key_settings.remove("caseId");
+            let dedup_key =
+                serde_json::to_string(&(req["url"].as_str().unwrap_or(""), &key_settings))?;
+            if let Some(&u_idx) = dedup_index.get(&dedup_key) {
+                request_map.push(u_idx);
+            } else {
+                let u_idx = unique_jobs.len();
+                dedup_index.insert(dedup_key, u_idx);
+                request_map.push(u_idx);
+                let mut job = req.clone();
+                job["index"] = json!(orig_idx);
+                unique_jobs.push(job);
+            }
+        }
         let temp = tempfile::tempdir_in(&store.home)?;
         let folder = temp.path();
         self.verify_active(store, t, rev, true)?;
         let rendered = self
             .renders
-            .batch(folder, &json!(requests), None, &t.id, &rev.id)
+            .batch(folder, &json!(unique_jobs), None, &t.id, &rev.id)
             .map_err(|e| {
                 anyhow::anyhow!(
                     "Case capture failed. {}",
                     e.to_string().trim().chars().take(1024).collect::<String>()
                 )
             })?;
-        ensure!(rendered.len() == requests.len(), "Missing batch capture");
+        ensure!(rendered.len() == unique_jobs.len(), "Missing batch capture");
 
         // Stage content-addressed PNGs before acquiring the writer lock.
         // A stale case or failed replay cannot commit a partial board.
-        let mut captures = Vec::new();
-        for (index, row) in rendered.iter().enumerate() {
+        let expected_prefix = store.preview_url(rev.attempt.as_ref().unwrap(), "");
+        let store_one = |index: usize, row: &Value| -> Result<(String, PathBuf, usize)> {
             ensure!(
-                arg(row, "url")?.starts_with(&store.preview_url(rev.attempt.as_ref().unwrap(), "")),
+                arg(row, "url")?.starts_with(&expected_prefix),
                 "Unexpected render origin"
             );
             let bytes = fs::read(folder.join(format!("{index}.png")))?;
-            captures.push((store.put_image(t, &bytes)?, bytes.len()));
-        }
+            let size = bytes.len();
+            let (hash, path) = store.put_image_path(t, &bytes)?;
+            Ok((hash, path, size))
+        };
+        let unique_captures: Vec<(String, PathBuf, usize)> = if rendered.len() >= 4 {
+            let store_one = &store_one;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = rendered
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| s.spawn(move || store_one(index, row)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap())
+                    .collect::<Result<Vec<_>>>()
+            })?
+        } else {
+            rendered
+                .iter()
+                .enumerate()
+                .map(|(index, row)| store_one(index, row))
+                .collect::<Result<Vec<_>>>()?
+        };
+        let captures: Vec<(String, PathBuf, usize)> = request_map
+            .into_iter()
+            .map(|u_idx| unique_captures[u_idx].clone())
+            .collect();
         store.claimed(&t.id, input["claimId"].as_str(), None, |task| {
             let board = crate::implementation::review_target(store, task, rid)?;
             let mut results = Vec::new();
             let mut images = HashMap::new();
             let mut remaining = 8 * 1024 * 1024;
-            for ((case_id, request), (hash, size)) in ids.iter().zip(requests).zip(captures) {
+            for ((case_id, request), (hash, path, size)) in ids.iter().zip(requests).zip(captures) {
                 let key = case_id.as_str().unwrap();
                 ensure!(
                     case_target(store, &board, rid, key)? == request,
@@ -842,7 +898,7 @@ impl Jobs {
                     } else {
                         if size <= remaining {
                             remaining -= size;
-                            row["imagePath"] = json!(store.root(t).join(format!("{hash}.png")));
+                            row["imagePath"] = json!(path);
                         } else {
                             row["fetchImage"] = json!(true);
                         }
@@ -956,7 +1012,7 @@ impl Jobs {
             let details: Value = serde_json::from_slice(&fs::read(file)?)?;
             return Ok(json!({"revisionId":rid,"url":url,"view":view,"foundations":details}));
         }
-        let hash = store.put_image(t, &fs::read(&file)?)?;
+        let (hash, image_path) = store.put_image_path(t, &fs::read(&file)?)?;
         context.insert("view".into(), json!(view));
         store.claimed(&t.id,input["claimId"].as_str(),None,|task|{
             if let Some(case) = case {
@@ -969,7 +1025,7 @@ impl Jobs {
             rev.observe(if case.is_some(){"render"}else{"replay"},Some(hash))?;
             let obs=rev.observations.last_mut().unwrap();
             obs.context=context;
-            let mut result = json!({"observationId":obs.id,"revisionId":rid,"observation":obs,"imagePath":store.image(t,obs)?,"url":url});
+            let mut result = json!({"observationId":obs.id,"revisionId":rid,"observation":obs,"imagePath":image_path,"url":url});
             if obs.kind == "replay" {
                 result["eligibleForReview"] = json!(false);
             }

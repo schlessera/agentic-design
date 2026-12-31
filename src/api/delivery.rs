@@ -130,7 +130,8 @@ fn verify(r: &mut Request, task: &Task) -> Result<Value> {
             return Ok(observed);
         }
     }
-    let (report, run) = delivery::start_verification(&service.store, task, input, private)?;
+    let (report, run) =
+        delivery::start_verification(&service.store, task, input, private, background)?;
     let generation = arg(&report, "runId")?.to_owned();
     let mut receipt = report.clone();
     receipt["requestedRunId"] = json!(client_id);

@@ -7,19 +7,37 @@ import type { TemplateChildNode } from '@vue/compiler-core'
 type Range = { start:number; end:number }
 type Selection = { shared:string; selected:string; bindings:Map<string,string>; writes:Set<string> }
 
+const SKIP_KEYS = new Set(['loc','extra','leadingComments','trailingComments','innerComments','comments','tokens'])
+const TS_NO_JSX = /\.[mc]?ts$/
+const OBJECT_WRITE_METHODS = new Set(['assign','defineProperty','defineProperties'])
+const ARRAY_WRITE_METHODS = new Set(['push','pop','shift','unshift','splice','sort','reverse','fill'])
+const STORY_TEST_MODULES = new Set(['storybook/test','@storybook/test','@storybook/testing-library'])
+
 export function parseModule(source:string, path:string) {
   return babelParse(source, {
     sourceType:'unambiguous',
-    plugins:['decorators-legacy','importAttributes', ...(/\.[mc]?ts$/.test(path) ? [] as const : ['jsx'] as const), 'typescript'],
+    plugins: TS_NO_JSX.test(path)
+      ? ['decorators-legacy','importAttributes','typescript']
+      : ['decorators-legacy','importAttributes','jsx','typescript'],
   }).program
 }
 
 export function walk(node:Node, visit:(node:Node) => void) {
   visit(node)
-  for (const [key,child] of Object.entries(node)) {
-    if (['loc','extra','leadingComments','trailingComments','innerComments','comments','tokens'].includes(key)) continue
-    for (const item of Array.isArray(child) ? child : [child]) {
-      if (item && typeof item === 'object' && typeof item.type === 'string') walk(item,visit)
+  const record = node as unknown as Record<string, unknown>
+  for (const key in record) {
+    if (SKIP_KEYS.has(key)) continue
+    const child = record[key]
+    if (!child || typeof child !== 'object') continue
+    if (Array.isArray(child)) {
+      for (let i = 0; i < child.length; i++) {
+        const item = child[i]
+        if (item && typeof item === 'object' && typeof (item as {type?: unknown}).type === 'string') {
+          walk(item as Node, visit)
+        }
+      }
+    } else if (typeof (child as {type?: unknown}).type === 'string') {
+      walk(child as Node, visit)
     }
   }
 }
@@ -50,8 +68,8 @@ function writtenBinding(node:Node) {
     const method = !computed && property.type === 'Identifier' ? property.name :
       property.type === 'StringLiteral' ? property.value : ''
     if (object.type === 'Identifier' && object.name === 'Object' &&
-      ['assign','defineProperty','defineProperties'].includes(method)) target = node.arguments[0]
-    else if (['push','pop','shift','unshift','splice','sort','reverse','fill'].includes(method)) target = object
+      OBJECT_WRITE_METHODS.has(method)) target = node.arguments[0]
+    else if (ARRAY_WRITE_METHODS.has(method)) target = object
   }
   while (target?.type === 'MemberExpression' || target?.type === 'TSAsExpression' || target?.type === 'TSNonNullExpression')
     target = target.type === 'MemberExpression' ? target.object : target.expression
@@ -79,7 +97,7 @@ function example(source:string, path:string, name:string):Selection {
       // Only a named import from existing story tooling can be added to a
       // named grant. Other imports, including side effects, are shared setup.
       if (node.type === 'ImportDeclaration' && node.specifiers.length &&
-        ['storybook/test','@storybook/test','@storybook/testing-library'].includes(node.source.value) &&
+        STORY_TEST_MODULES.has(node.source.value) &&
         !node.attributes?.length && node.specifiers.every(s => s.type === 'ImportSpecifier')) {
         bindingsOf(node,bindings)
         ranges.push(slice(node,offset))

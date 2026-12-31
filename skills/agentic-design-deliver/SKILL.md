@@ -5,7 +5,7 @@ description: Implement an approved design in a separate candidate, verify a scop
 
 # Implement and verify the approved design
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.10.0`. Local MCP maps `implementation.reserve` to `design_implementation_reserve`. Register verification commands only in the trusted CLI. Design delegation, implementation, application and publication have separate permissions.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.10.0`. Prefer local MCP tools (such as `design_implementation_reserve`, `design_preview_build`, `design_state_capture_batch` and `design_state_review_batch`) over repeated single CLI calls to reuse the persistent keep-alive connection. Register verification commands only in the trusted CLI. Design delegation, implementation, application and publication have separate permissions.
 
 ## Start or resume
 
@@ -30,7 +30,7 @@ Read the brief, locked source and observations as references. The first editor s
 
 Edit only the returned `dir` within scope. Preserve native components, styling, events, slots, keyboard behavior and accessibility. Keep application state and transport with their owner. Use native story factories, variants and interaction tests. A story-only example can exercise an existing input without claiming a production change. For production edits, test the real caller and affected shared uses. Add regression coverage when existing assertions miss the change.
 
-Use the candidate's `id` for preview and case operations. Supply the actual rationale. Inspect both views, use `review.record` with the returned review input and independent screen verdict, then repeat `state.capture` and `state.review` for every required candidate case as in `agentic-design-review`. Batch operations are available. Compare the candidate and approved observations under matching inputs. Return material differences to the decision holder. Keep missing or failed evidence outstanding.
+Use the candidate's `id` for preview and case operations. Supply the actual rationale. Avoid redundant `task.get` or `policy.get` polling; inspect both views and `reviewInput` returned directly by `preview.build`, use `review.record` with an independent screen verdict, then prefer `state.captureBatch` and `state.reviewBatch` over single-case `state.capture` / `state.review` calls for every required candidate case as in `agentic-design-review`. Compare the candidate and approved observations under matching inputs. Return material differences to the decision holder. Keep missing or failed evidence outstanding.
 
 ```sh
 design call preview.build '{"taskId":"TASK_ID","revisionId":"CANDIDATE_ID","editorId":"EDITOR_ID","rationale":"Use the existing button in index.html and check its visible label in picker.test.mjs."}'
@@ -47,7 +47,7 @@ design call patch.inspect '{"taskId":"TASK_ID","revisionId":"LOCKED_ID","candida
 design call patch.verify '{"taskId":"TASK_ID","revisionId":"LOCKED_ID","candidateId":"CANDIDATE_ID","patchId":"PATCH_ID","checkIds":["picker-label"]}'
 ```
 
-Review `designDiff` against the requested change and `featureDiff` against the complete feature. Check `disputed` files and `attributionDiff` for earlier edits. Clarify uncertain ownership. Check `status`, `checks`, `gaps` and `verificationScope`. Replay alone cannot verify behavior. For slow checks, pass `background:true` and a stable `runId`, then read `implementation.inspect` for progress. Leave any required independent review to the reviewer.
+Review `designDiff` against the requested change and `featureDiff` against the complete feature. Check `disputed` files and `attributionDiff` for earlier edits. Clarify uncertain ownership. Check `status`, `checks`, `gaps` and `verificationScope`. Replay alone cannot verify behavior. For slow checks, pass `background:true` and a stable `runId`, then read `implementation.inspect` for progress. Leave any required independent review to the reviewer. Use `design logs --summary` to inspect build and verification latency percentiles and error rates.
 
 ## Repair or stop
 

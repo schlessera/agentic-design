@@ -7,8 +7,12 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
     os::unix::fs::PermissionsExt,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 pub type Tree = BTreeMap<String, String>;
@@ -43,12 +47,12 @@ pub fn entry(path: &Path) -> Result<Option<String>> {
     Ok(Some(format!(
         "{:o}:{}",
         meta.permissions().mode() & 0o777,
-        source::digest(path)?
+        source::digest_with_meta(path, &meta)?
     )))
 }
 
 pub fn tree(root: &Path) -> Result<Tree> {
-    fn visit(root: &Path, dir: &Path, files: &mut Tree) -> Result<()> {
+    fn visit(root: &Path, dir: &Path, items: &mut Vec<(String, PathBuf)>) -> Result<()> {
         for item in fs::read_dir(dir)? {
             let item = item?;
             let path = item.path();
@@ -58,19 +62,74 @@ pub fn tree(root: &Path) -> Result<Tree> {
                 .context("Non-UTF8 path in patch")?;
             validate_path(rel)?;
             if item.file_type()?.is_dir() {
-                visit(root, &path, files)?;
+                visit(root, &path, items)?;
             } else {
-                files.insert(
-                    rel.into(),
-                    entry(&path)?.context("Missing file in snapshot")?,
-                );
+                items.push((rel.into(), path));
             }
         }
         Ok(())
     }
-    let mut files = Tree::new();
-    visit(root, root, &mut files)?;
-    Ok(files)
+    let mut items = Vec::new();
+    visit(root, root, &mut items)?;
+    let workers = if items.len() < 16 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(items.len())
+    };
+    if workers <= 1 {
+        let mut files = Tree::new();
+        for (rel, path) in items {
+            files.insert(rel, entry(&path)?.context("Missing file in snapshot")?);
+        }
+        return Ok(files);
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    let results: Mutex<Vec<(String, String)>> = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let items = &items;
+            let next = &next;
+            let failed = &failed;
+            let first_err = &first_err;
+            let results = &results;
+            s.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((rel, path)) = items.get(idx) else {
+                        break;
+                    };
+                    match entry(path).and_then(|v| v.context("Missing file in snapshot")) {
+                        Ok(stamp) => local.push((rel.clone(), stamp)),
+                        Err(err) => {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !local.is_empty() {
+                    results.lock().unwrap().extend(local);
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(results.into_inner().unwrap().into_iter().collect())
 }
 
 pub fn tree_hash(files: &Tree) -> Result<String> {

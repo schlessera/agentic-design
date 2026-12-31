@@ -14,11 +14,15 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::Path,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use tower::ServiceExt;
 use tower_http::services::ServeDir;
+
+static PROTOCOL_HEADER: LazyLock<header::HeaderValue> = LazyLock::new(|| {
+    header::HeaderValue::from_str(&crate::runtime::SERVICE_PROTOCOL.to_string()).unwrap()
+});
 
 fn control(s: &Service, headers: &HeaderMap) -> bool {
     headers
@@ -81,22 +85,41 @@ async fn call(
                 "role":if token==s.secret {"private"} else {"workspace"}
             });
             let run = Instant::now();
-            let mut reply = api::call(&s, &op, &input, &token, &mut trace);
-            if !compact && let Ok(data) = &mut reply {
+            let mut reply = api::call_reply(&s, &op, &input, &token, compact, &mut trace);
+            if !compact && let Ok(api::Reply::Value(data)) = &mut reply {
                 crate::catalog::expand(data);
             }
             trace["handlerMs"] = json!(logs::millis(run));
             let encode = Instant::now();
-            let response = match &reply {
-                Ok(data) => Json(data).into_response(),
+            let mut response = match &reply {
+                Ok(api::Reply::Value(data)) => Json(data).into_response(),
+                Ok(api::Reply::Raw(bytes)) => (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    Body::from(bytes.as_ref().clone()),
+                )
+                    .into_response(),
                 Err(err) => (
                     StatusCode::CONFLICT,
                     Json(json!({"error":format!("{err:#}")})),
                 )
                     .into_response(),
             };
+            response.headers_mut().insert(
+                header::HeaderName::from_static("x-design-release"),
+                header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+            );
+            response.headers_mut().insert(
+                header::HeaderName::from_static("x-design-protocol"),
+                PROTOCOL_HEADER.clone(),
+            );
             trace["encodeMs"] = json!(logs::millis(encode));
-            logs::api(name, &input, &reply, trace, start);
+            let log_reply = match reply {
+                Ok(api::Reply::Value(v)) => Ok(v),
+                Ok(api::Reply::Raw(_)) => Ok(Value::Null),
+                Err(err) => Err(err),
+            };
+            logs::api(name, &input, &log_reply, trace, start);
             response
         })
     })
@@ -131,7 +154,10 @@ async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Respons
     let bridge = !control && request.uri().path() == "/__design-bridge.js";
     if bridge {
         return (
-            [(header::CONTENT_TYPE, "application/javascript")],
+            [
+                (header::CONTENT_TYPE, "application/javascript"),
+                (header::CACHE_CONTROL, "public, max-age=3600, immutable"),
+            ],
             include_str!("../adapters/explorers/bridge.js"),
         )
             .into_response();
@@ -175,6 +201,15 @@ async fn files(State(s): State<Arc<Service>>, request: Request<Body>) -> Respons
         .await
         .unwrap()
         .into_response();
+    if !control
+        && res.status() == StatusCode::OK
+        && (path.starts_with("/assets/") || path.starts_with("/__vendor/"))
+    {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("public, max-age=3600, immutable"),
+        );
+    }
     if !control
         && res.status() == StatusCode::OK
         && res
@@ -225,7 +260,12 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
     let tmp = home.join("service.tmp");
     fs::write(
         &tmp,
-        serde_json::to_vec(&json!({"port":port,"token":service.secret}))?,
+        serde_json::to_vec(&json!({
+            "port": port,
+            "token": service.secret,
+            "releaseVersion": env!("CARGO_PKG_VERSION"),
+            "protocol": crate::runtime::SERVICE_PROTOCOL
+        }))?,
     )?;
     fs::rename(tmp, &info)?;
     logs::record(

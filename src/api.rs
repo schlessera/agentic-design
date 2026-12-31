@@ -195,13 +195,19 @@ pub fn confirmable(op: &str) -> bool {
     find(op).is_some_and(|operation| operation.confirmable)
 }
 
-pub fn call(
+pub enum Reply {
+    Value(Value),
+    Raw(Arc<Vec<u8>>),
+}
+
+pub fn call_reply(
     service: &Arc<Service>,
     op: &str,
     input: &Value,
     token: &str,
+    compact: bool,
     trace: &mut Value,
-) -> Result<Value> {
+) -> Result<Reply> {
     let private = token == service.secret;
     let operation = find(op);
     let alone = private && operation.is_some_and(|o| (o.exclusive)(input));
@@ -240,14 +246,31 @@ pub fn call(
         trace,
     };
     if let Handler::Service(run) = operation.handler {
-        return run(&mut request);
+        return run(&mut request).map(Reply::Value);
     }
     let key = arg(input, "taskId")?;
     ensure!(
         request.scope.as_deref().is_none_or(|scope| scope == key),
         "Workspace is paired with another task"
     );
-    run(operation, &mut request, key)
+    if operation.name == "task.get" {
+        return tasks::get_reply(&mut request, key, compact);
+    }
+    run(operation, &mut request, key).map(Reply::Value)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn call(
+    service: &Arc<Service>,
+    op: &str,
+    input: &Value,
+    token: &str,
+    trace: &mut Value,
+) -> Result<Value> {
+    match call_reply(service, op, input, token, true, trace)? {
+        Reply::Value(v) => Ok(v),
+        Reply::Raw(bytes) => Ok(serde_json::from_slice(&bytes)?),
+    }
 }
 
 fn run(operation: &Operation, request: &mut Request, key: &str) -> Result<Value> {

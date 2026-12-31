@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     fmt, fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -21,17 +22,19 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
-const MAX_SLOTS_PER_KEY: usize = 2;
+const MAX_SLOTS_PER_KEY: usize = 4;
 const MAX_CACHED_WORKSPACES: usize = 16;
+const MAX_CACHED_DEPS: usize = 16;
 const EVICTED: &str = ".evicted-";
-const SLOT_WAIT_BEFORE_SCALE: Duration = Duration::from_millis(500);
+const SLOT_WAIT_BEFORE_SCALE: Duration = Duration::from_millis(20);
+const STALE_TEMP_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
 pub struct BuildCanceled;
@@ -299,6 +302,8 @@ struct SlotEntry {
 struct PoolInner {
     slots: HashMap<String, Vec<SlotEntry>>,
     active: HashMap<String, Arc<Cancel>>,
+    installing_deps: HashSet<String>,
+    snapshots: Vec<thread::JoinHandle<()>>,
 }
 
 pub struct BuildPool {
@@ -313,10 +318,29 @@ impl Default for BuildPool {
             inner: Mutex::new(PoolInner {
                 slots: HashMap::new(),
                 active: HashMap::new(),
+                installing_deps: HashSet::new(),
+                snapshots: Vec::new(),
             }),
             ready: Condvar::new(),
             shutting_down: AtomicBool::new(false),
         }
+    }
+}
+
+struct DepsInstallGuard<'a> {
+    pool: &'a BuildPool,
+    deps_fp: String,
+}
+
+impl Drop for DepsInstallGuard<'_> {
+    fn drop(&mut self) {
+        self.pool
+            .inner
+            .lock()
+            .unwrap()
+            .installing_deps
+            .remove(&self.deps_fp);
+        self.pool.ready.notify_all();
     }
 }
 
@@ -357,18 +381,27 @@ impl BuildPool {
         self.ready.notify_all();
     }
 
+    fn wait_snapshots(&self) {
+        let handles = std::mem::take(&mut self.inner.lock().unwrap().snapshots);
+        for handle in handles {
+            let _ = handle.join();
+        }
+    }
+
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let all_slots: Vec<Arc<Mutex<Slot>>> = {
-            let inner = self.inner.lock().unwrap();
+        let (all_slots, snapshots) = {
+            let mut inner = self.inner.lock().unwrap();
             for cancel in inner.active.values() {
                 cancel.stop();
             }
-            inner
+            let slots: Vec<Arc<Mutex<Slot>>> = inner
                 .slots
                 .values()
                 .flat_map(|v| v.iter().map(|e| e.slot.clone()))
-                .collect()
+                .collect();
+            let snapshots = std::mem::take(&mut inner.snapshots);
+            (slots, snapshots)
         };
         for slot in all_slots {
             if let Ok(mut guard) = slot.try_lock() {
@@ -376,16 +409,59 @@ impl BuildPool {
             }
         }
         self.ready.notify_all();
+        for handle in snapshots {
+            let _ = handle.join();
+        }
     }
 
     /// Stop the workers and forget their workspaces, so that the cache folder
     /// can go. No build may be running.
     pub fn clear(&self) {
-        let slots = std::mem::take(&mut self.inner.lock().unwrap().slots);
+        let (slots, snapshots) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.installing_deps.clear();
+            (
+                std::mem::take(&mut inner.slots),
+                std::mem::take(&mut inner.snapshots),
+            )
+        };
         for entry in slots.into_values().flatten() {
             if let Ok(mut slot) = entry.slot.lock() {
                 slot.reset_worker();
             }
+        }
+        for handle in snapshots {
+            let _ = handle.join();
+        }
+    }
+
+    fn claim_deps_install(
+        &self,
+        cache_root: &Path,
+        ws_dir: &Path,
+        slot_dir: &Path,
+        deps_fp: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<DepsInstallGuard<'_>>> {
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            ensure!(
+                !self.shutting_down.load(Ordering::SeqCst),
+                "Service is shutting down"
+            );
+            cancel.check()?;
+            if has_cached_deps(cache_root, deps_fp)
+                || find_peer_deps_slot(ws_dir, slot_dir, deps_fp).is_some()
+            {
+                return Ok(None);
+            }
+            if inner.installing_deps.insert(deps_fp.to_owned()) {
+                return Ok(Some(DepsInstallGuard {
+                    pool: self,
+                    deps_fp: deps_fp.to_owned(),
+                }));
+            }
+            inner = self.ready.wait(inner).unwrap();
         }
     }
 
@@ -517,14 +593,68 @@ impl BuildPool {
 
         let deps_marker = slot.dir.join(".deps-ready");
         let is_static = req.options["staticPackage"] == true;
-        let deps_ready = !is_static
+        let mut deps_ready = !is_static
             && fs::read_to_string(&deps_marker).ok().as_deref() == Some(deps_fp.as_str());
+        let mut deps_guard: Option<DepsInstallGuard<'_>> = None;
+
+        if !is_static && !deps_ready {
+            let ws_dir = slot.dir.parent().unwrap_or(&slot.dir);
+            if restore_deps_from_cache_or_peer(&cache_root, ws_dir, &slot.dir, &slot.src, &deps_fp)
+            {
+                fs::write(&deps_marker, &deps_fp)?;
+                deps_ready = true;
+            } else {
+                match self.claim_deps_install(
+                    &cache_root,
+                    ws_dir,
+                    &slot.dir,
+                    &deps_fp,
+                    &ticket.cancel,
+                )? {
+                    Some(guard) => {
+                        deps_guard = Some(guard);
+                    }
+                    None => {
+                        if restore_deps_from_cache_or_peer(
+                            &cache_root,
+                            ws_dir,
+                            &slot.dir,
+                            &slot.src,
+                            &deps_fp,
+                        ) {
+                            fs::write(&deps_marker, &deps_fp)?;
+                            deps_ready = true;
+                        } else {
+                            let mut inner = self.inner.lock().unwrap();
+                            ensure!(
+                                !self.shutting_down.load(Ordering::SeqCst),
+                                "Service is shutting down"
+                            );
+                            ticket.cancel.check()?;
+                            if inner.installing_deps.insert(deps_fp.clone()) {
+                                deps_guard = Some(DepsInstallGuard {
+                                    pool: self,
+                                    deps_fp: deps_fp.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let skip_install = is_static || deps_ready;
 
         if !skip_install {
             // An install replaces packages in place. Until it and the build
             // succeed, the workspace matches no known set of dependencies.
+            // Finish any background cache snapshot before removing node_modules
+            // so it never reads a half-deleted tree.
+            self.wait_snapshots();
+            // Remove any prior (possibly hardlinked) node_modules first so an
+            // installer cannot mutate cached files in place or leave stale deps.
             remove_if_exists(&deps_marker)?;
+            remove_node_modules_dirs(&slot.src)?;
         }
 
         let needs_restart = !skip_install
@@ -652,6 +782,27 @@ impl BuildPool {
             slot.unbuilt = SyncChanges::default();
             if !is_static && !deps_ready {
                 let _ = fs::write(&deps_marker, &deps_fp);
+            }
+            drop(deps_guard);
+            if !is_static
+                && !deps_ready
+                && !self.shutting_down.load(Ordering::Relaxed)
+                && !has_cached_deps(&cache_root, &deps_fp)
+            {
+                let bg_cache = cache_root.clone();
+                let bg_src = slot.src.clone();
+                let bg_fp = deps_fp.clone();
+                if let Ok(handle) =
+                    thread::Builder::new()
+                        .name("deps-snapshot".into())
+                        .spawn(move || {
+                            let _ = snapshot_deps_to_cache(&bg_cache, &bg_src, &bg_fp);
+                        })
+                {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.snapshots.retain(|h| !h.is_finished());
+                    inner.snapshots.push(handle);
+                }
             }
             Ok(result)
         } else {
@@ -791,6 +942,8 @@ fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> 
     walk(snapshot, Path::new(""), scope, &mut sha)?;
     sha.update(b"\0filters=");
     sha.update(options["workspaceFilters"].to_string().as_bytes());
+    sha.update(b"\0package=");
+    sha.update(options["package"].to_string().as_bytes());
     sha.update(b"\0static=");
     sha.update(options["staticPackage"].to_string().as_bytes());
     sha.update(b"\0path=");
@@ -798,8 +951,398 @@ fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> 
     Ok(format!("{:x}", sha.finalize()))
 }
 
+fn is_skipped_nm_cache(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".vite" | ".cache" | ".histoire" | ".turbo" | ".tmp")
+    )
+}
+
+fn find_node_modules_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        let dir = root.join(rel);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = entry?;
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == "node_modules" {
+                out.push(rel.join(name));
+                continue;
+            }
+            if matches!(
+                name.to_str(),
+                Some(".git" | ".vite" | ".histoire" | ".turbo" | ".cache")
+            ) {
+                continue;
+            }
+            walk(root, &rel.join(name), out)?;
+        }
+        Ok(())
+    }
+    let mut dirs = Vec::new();
+    walk(root, Path::new(""), &mut dirs)?;
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn remove_node_modules_dirs(root: &Path) -> Result<()> {
+    for rel in find_node_modules_dirs(root)? {
+        remove_if_exists(&root.join(rel))?;
+    }
+    Ok(())
+}
+
+fn clone_entry_rec(src: &Path, dst: &Path, intra_root_check: Option<&Path>) -> Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_symlink() {
+        let target = fs::read_link(src)?;
+        if target.is_absolute() && intra_root_check.is_some_and(|root| target.starts_with(root)) {
+            bail!(
+                "Absolute intra-slot symlink in node_modules: {}",
+                src.display()
+            );
+        }
+        symlink(&target, dst)?;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            clone_entry_rec(&src.join(&name), &dst.join(&name), intra_root_check)?;
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        if fs::hard_link(src, dst).is_err() {
+            fs::copy(src, dst)?;
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// Fast parallel hardlink/symlink-preserving clone of a `node_modules` tree.
+/// Regular files are hardlinked (falling back to copy across filesystems);
+/// symlinks (such as `.bin/*` and workspace links) are recreated as symlinks.
+fn clone_node_modules_tree(src: &Path, dst: &Path, intra_root_check: Option<&Path>) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_skipped_nm_cache(&name) {
+            continue;
+        }
+        let child_src = src.join(&name);
+        let child_dst = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_dir() && name.to_str().is_some_and(|s| s.starts_with('@')) {
+            fs::create_dir_all(&child_dst)?;
+            for sub in fs::read_dir(&child_src)? {
+                let sub = sub?;
+                let sub_name = sub.file_name();
+                items.push((child_src.join(&sub_name), child_dst.join(&sub_name)));
+            }
+        } else {
+            items.push((child_src, child_dst));
+        }
+    }
+    if items.is_empty() {
+        return Ok(());
+    }
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(items.len());
+    if workers <= 1 || items.len() < 8 {
+        for (s, d) in &items {
+            clone_entry_rec(s, d, intra_root_check)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if aborted.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    let (s, d) = &items[idx];
+                    if let Err(err) = clone_entry_rec(s, d, intra_root_check) {
+                        aborted.store(true, Ordering::Relaxed);
+                        let mut guard = first_err.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn deps_cache_dir(cache_root: &Path, deps_fp: &str) -> PathBuf {
+    cache_root.join("deps").join(deps_fp)
+}
+
+fn has_cached_deps(cache_root: &Path, deps_fp: &str) -> bool {
+    let dir = deps_cache_dir(cache_root, deps_fp);
+    dir.join(".ready").is_file() && dir.join("dirs.json").is_file()
+}
+
+fn find_peer_deps_slot(ws_dir: &Path, own_slot_dir: &Path, deps_fp: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(ws_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == own_slot_dir {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if !name.starts_with("slot-") {
+            continue;
+        }
+        if fs::read_to_string(path.join(".deps-ready")).ok().as_deref() == Some(deps_fp)
+            && path.join("src").is_dir()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn is_safe_nm_rel(rel: &Path) -> bool {
+    !rel.as_os_str().is_empty()
+        && rel.file_name() == Some(OsStr::new("node_modules"))
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn restore_deps_from_cache(cache_root: &Path, slot_src: &Path, deps_fp: &str) -> Result<bool> {
+    let cache_dir = deps_cache_dir(cache_root, deps_fp);
+    if !cache_dir.join(".ready").is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read(cache_dir.join("dirs.json"))?;
+    let dirs: Vec<String> = serde_json::from_slice(&raw)?;
+    if dirs.is_empty() {
+        return Ok(false);
+    }
+    let rels: Vec<PathBuf> = dirs.into_iter().map(PathBuf::from).collect();
+    if !rels.iter().all(|p| is_safe_nm_rel(p)) {
+        return Ok(false);
+    }
+    remove_node_modules_dirs(slot_src)?;
+    for rel in &rels {
+        let src_nm = cache_dir.join("tree").join(rel);
+        if !src_nm.is_dir() {
+            let _ = remove_node_modules_dirs(slot_src);
+            return Ok(false);
+        }
+        let dst_nm = slot_src.join(rel);
+        if let Some(parent) = dst_nm.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(err) = clone_node_modules_tree(&src_nm, &dst_nm, None) {
+            let _ = remove_node_modules_dirs(slot_src);
+            return Err(err);
+        }
+    }
+    mark_used(&cache_dir);
+    Ok(true)
+}
+
+fn restore_deps_from_peer(
+    ws_dir: &Path,
+    own_slot_dir: &Path,
+    slot_src: &Path,
+    deps_fp: &str,
+) -> Result<bool> {
+    let Some(peer_dir) = find_peer_deps_slot(ws_dir, own_slot_dir, deps_fp) else {
+        return Ok(false);
+    };
+    let peer_src = peer_dir.join("src");
+    let peer_canon = peer_src.canonicalize().ok();
+    let nm_dirs = find_node_modules_dirs(&peer_src)?;
+    if nm_dirs.is_empty() {
+        return Ok(false);
+    }
+    remove_node_modules_dirs(slot_src)?;
+    for rel in &nm_dirs {
+        let src_nm = peer_src.join(rel);
+        let dst_nm = slot_src.join(rel);
+        if let Some(parent) = dst_nm.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(err) = clone_node_modules_tree(&src_nm, &dst_nm, peer_canon.as_deref()) {
+            let _ = remove_node_modules_dirs(slot_src);
+            return Err(err);
+        }
+    }
+    Ok(true)
+}
+
+fn restore_deps_from_cache_or_peer(
+    cache_root: &Path,
+    ws_dir: &Path,
+    own_slot_dir: &Path,
+    slot_src: &Path,
+    deps_fp: &str,
+) -> bool {
+    if restore_deps_from_cache(cache_root, slot_src, deps_fp).unwrap_or(false) {
+        return true;
+    }
+    restore_deps_from_peer(ws_dir, own_slot_dir, slot_src, deps_fp).unwrap_or(false)
+}
+
+fn snapshot_deps_to_cache(cache_root: &Path, slot_src: &Path, deps_fp: &str) -> Result<()> {
+    let nm_dirs = find_node_modules_dirs(slot_src)?;
+    if nm_dirs.is_empty() {
+        return Ok(());
+    }
+    let deps_root = cache_root.join("deps");
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(&deps_root)?;
+
+    let final_dir = deps_root.join(deps_fp);
+    if final_dir.join(".ready").is_file() {
+        mark_used(&final_dir);
+        return Ok(());
+    }
+
+    let staging = deps_root.join(format!(".tmp-{}", crate::model::id()));
+    builder.create(&staging)?;
+    let slot_canon = slot_src.canonicalize().ok();
+    let mut dir_strings = Vec::with_capacity(nm_dirs.len());
+    for rel in &nm_dirs {
+        let Some(s) = rel.to_str() else {
+            let _ = fs::remove_dir_all(&staging);
+            return Ok(());
+        };
+        dir_strings.push(s.to_owned());
+        let src_nm = slot_src.join(rel);
+        let dst_nm = staging.join("tree").join(rel);
+        if let Some(parent) = dst_nm.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(err) = clone_node_modules_tree(&src_nm, &dst_nm, slot_canon.as_deref()) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    }
+    fs::write(staging.join("dirs.json"), serde_json::to_vec(&dir_strings)?)?;
+    fs::write(staging.join(".ready"), b"ok")?;
+    if fs::rename(&staging, &final_dir).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    } else {
+        mark_used(&final_dir);
+    }
+    evict_deps_cache(&deps_root, deps_fp);
+    Ok(())
+}
+
+fn evict_deps_cache(deps_root: &Path, keep: &str) {
+    let now = SystemTime::now();
+    let mut ready_entries = Vec::new();
+    for entry in fs::read_dir(deps_root).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        if name.starts_with(EVICTED) {
+            let _ = fs::remove_dir_all(&path);
+            continue;
+        }
+        if name.starts_with(".tmp-") {
+            if entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|age| age > STALE_TEMP_AGE)
+            {
+                let _ = fs::remove_dir_all(&path);
+            }
+            continue;
+        }
+        if path.join(".ready").is_file() {
+            let mtime = entry.metadata().ok().and_then(|m| m.modified().ok());
+            ready_entries.push((mtime, name, path));
+        }
+    }
+    let extra = ready_entries.len().saturating_sub(MAX_CACHED_DEPS);
+    if extra == 0 {
+        return;
+    }
+    ready_entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut removed = 0;
+    for (_, name, path) in ready_entries {
+        if removed >= extra {
+            break;
+        }
+        if name == keep {
+            continue;
+        }
+        let target = deps_root.join(format!("{EVICTED}{}", crate::model::id()));
+        if fs::rename(&path, &target).is_ok() {
+            let _ = fs::remove_dir_all(&target);
+            removed += 1;
+        }
+    }
+}
+
 fn is_preserved_name(name: &str) -> bool {
     matches!(name, "node_modules" | ".vite" | ".histoire" | ".turbo")
+}
+
+struct FileSyncTask {
+    rel_path: PathBuf,
+    src_path: PathBuf,
+    dst_path: PathBuf,
+    src_len: u64,
+    src_mode: u32,
+}
+
+fn sync_one_file(task: &FileSyncTask) -> Result<bool> {
+    // Compare content. Every attempt seals its own copy, so file
+    // identity and times never prove that two snapshots match.
+    let same = fs::symlink_metadata(&task.dst_path).is_ok_and(|dst| {
+        dst.is_file()
+            && dst.len() == task.src_len
+            && (dst.permissions().mode() & 0o777) == task.src_mode
+    }) && crate::source::same_bytes(&task.src_path, &task.dst_path)?;
+    if same {
+        return Ok(false);
+    }
+    remove_if_exists(&task.dst_path)?;
+    crate::source::independent_copy(&task.src_path, &task.dst_path)?;
+    Ok(true)
 }
 
 fn sync_tree(
@@ -814,6 +1357,7 @@ fn sync_tree(
     let mut deleted = Vec::new();
     let mut config_changed = false;
     let first_sync = prev.is_empty();
+    let mut file_tasks = Vec::with_capacity(prev.len().max(64));
 
     #[allow(clippy::too_many_arguments)]
     fn visit(
@@ -826,6 +1370,7 @@ fn sync_tree(
         changed: &mut Vec<String>,
         deleted: &mut Vec<String>,
         config_changed: &mut bool,
+        file_tasks: &mut Vec<FileSyncTask>,
         keep_generated: bool,
     ) -> Result<()> {
         let src_dir = src_root.join(rel);
@@ -897,6 +1442,7 @@ fn sync_tree(
                     changed,
                     deleted,
                     config_changed,
+                    file_tasks,
                     keep_generated,
                 )?;
                 continue;
@@ -929,25 +1475,14 @@ fn sync_tree(
                 src_path.display()
             );
             let src_mode = src_meta.permissions().mode() & 0o777;
-            // Compare content. Every attempt seals its own copy, so file
-            // identity and times never prove that two snapshots match.
-            let same = fs::symlink_metadata(&dst_path).is_ok_and(|dst| {
-                dst.is_file()
-                    && dst.len() == src_meta.len()
-                    && (dst.permissions().mode() & 0o777) == src_mode
-            }) && crate::source::same_bytes(&src_path, &dst_path)?;
             new_synced.insert(rel_path.clone());
-            if same {
-                continue;
-            }
-            remove_if_exists(&dst_path)?;
-            crate::source::independent_copy(&src_path, &dst_path)?;
-            if is_config_path(&rel_path) {
-                *config_changed = true;
-            }
-            if let Some(s) = rel_path.to_str() {
-                changed.push(s.to_owned());
-            }
+            file_tasks.push(FileSyncTask {
+                rel_path,
+                src_path,
+                dst_path,
+                src_len: src_meta.len(),
+                src_mode,
+            });
         }
         Ok(())
     }
@@ -962,9 +1497,75 @@ fn sync_tree(
         &mut changed,
         &mut deleted,
         &mut config_changed,
+        &mut file_tasks,
         // Without an earlier sync, nothing tells sources from generated files.
         keep_generated && !first_sync,
     )?;
+
+    if file_tasks.len() < 16 {
+        for task in &file_tasks {
+            if sync_one_file(task)? {
+                if is_config_path(&task.rel_path) {
+                    config_changed = true;
+                }
+                if let Some(s) = task.rel_path.to_str() {
+                    changed.push(s.to_owned());
+                }
+            }
+        }
+    } else {
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8)
+            .min((file_tasks.len() / 4).max(1));
+        let changed_flags: Vec<AtomicBool> = (0..file_tasks.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+        let next = AtomicUsize::new(0);
+        let aborted = AtomicBool::new(false);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        if aborted.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= file_tasks.len() {
+                            break;
+                        }
+                        match sync_one_file(&file_tasks[idx]) {
+                            Ok(true) => changed_flags[idx].store(true, Ordering::Relaxed),
+                            Ok(false) => {}
+                            Err(err) => {
+                                aborted.store(true, Ordering::Relaxed);
+                                let mut guard = first_err.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        for (idx, task) in file_tasks.iter().enumerate() {
+            if changed_flags[idx].load(Ordering::Relaxed) {
+                if is_config_path(&task.rel_path) {
+                    config_changed = true;
+                }
+                if let Some(s) = task.rel_path.to_str() {
+                    changed.push(s.to_owned());
+                }
+            }
+        }
+    }
 
     Ok((
         new_synced,
@@ -1269,5 +1870,81 @@ mod tests {
         );
         assert_eq!(names, expected);
         assert!(!pool.inner.lock().unwrap().slots.contains_key("ws-02"));
+    }
+
+    #[test]
+    fn sync_tree_parallel_handles_many_files_and_tracks_exact_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("snap");
+        let dst = tmp.path().join("slot");
+        fs::create_dir_all(src.join("src")).unwrap();
+        for i in 0..32 {
+            fs::write(src.join(format!("src/f{i:02}.js")), format!("v1-{i}\n")).unwrap();
+        }
+        let (synced1, changes1) = sync_tree(&src, &dst, None, &HashSet::new(), false).unwrap();
+        assert!(changes1.all);
+        assert_eq!(synced1.len(), 32);
+
+        fs::write(src.join("src/f05.js"), "v2-05\n").unwrap();
+        fs::write(src.join("src/f27.js"), "v2-27\n").unwrap();
+        let (_, changes2) = sync_tree(&src, &dst, None, &synced1, false).unwrap();
+        assert!(!changes2.all);
+        assert_eq!(changes2.changed, vec!["src/f05.js", "src/f27.js"]);
+        assert_eq!(
+            fs::read_to_string(dst.join("src/f05.js")).unwrap(),
+            "v2-05\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("src/f27.js")).unwrap(),
+            "v2-27\n"
+        );
+    }
+
+    #[test]
+    fn deps_cache_snapshots_clones_hardlinks_symlinks_and_skips_bundler_caches() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let slot0_src = tmp.path().join("ws/slot-0/src");
+        let slot1_src = tmp.path().join("ws/slot-1/src");
+        fs::create_dir_all(slot0_src.join("node_modules/@scope/pkg")).unwrap();
+        fs::create_dir_all(slot0_src.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(slot0_src.join("node_modules/.vite")).unwrap();
+        fs::create_dir_all(&slot1_src).unwrap();
+        fs::write(
+            slot0_src.join("node_modules/@scope/pkg/index.js"),
+            "export const x = 1\n",
+        )
+        .unwrap();
+        fs::write(slot0_src.join("node_modules/.vite/stale"), "skip me").unwrap();
+        symlink(
+            "../@scope/pkg/index.js",
+            slot0_src.join("node_modules/.bin/tool"),
+        )
+        .unwrap();
+
+        snapshot_deps_to_cache(&cache, &slot0_src, "fp-a").unwrap();
+        assert!(has_cached_deps(&cache, "fp-a"));
+
+        // Put stale node_modules in slot-1 to confirm clean replacement.
+        fs::create_dir_all(slot1_src.join("node_modules/stale-pkg")).unwrap();
+        fs::write(slot1_src.join("node_modules/stale-pkg/index.js"), "old").unwrap();
+
+        assert!(restore_deps_from_cache(&cache, &slot1_src, "fp-a").unwrap());
+        assert!(!slot1_src.join("node_modules/stale-pkg").exists());
+        assert!(!slot1_src.join("node_modules/.vite").exists());
+        assert_eq!(
+            fs::read_link(slot1_src.join("node_modules/.bin/tool")).unwrap(),
+            PathBuf::from("../@scope/pkg/index.js")
+        );
+        // Hardlinked regular files share the exact inode with slot-0.
+        assert_eq!(
+            fs::metadata(slot0_src.join("node_modules/@scope/pkg/index.js"))
+                .unwrap()
+                .ino(),
+            fs::metadata(slot1_src.join("node_modules/@scope/pkg/index.js"))
+                .unwrap()
+                .ino(),
+        );
     }
 }

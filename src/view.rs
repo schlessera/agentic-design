@@ -1,14 +1,117 @@
 //! What the API shows of a task: the full view, a project row and a comparison.
 use crate::{
-    implementation,
+    catalog, implementation,
     model::{PERMISSIONS, Revision, Task, round_number},
     offload, origin, policy, project,
+    source::FileMetaKey,
     status::RevisionStatus,
     store::Store,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    fs,
+    sync::{Arc, LazyLock, Mutex},
+};
+
+#[derive(Hash, PartialEq, Eq)]
+struct ViewCacheKey {
+    boot: String,
+    task_id: String,
+    version: u64,
+    private: bool,
+    compact: bool,
+    connected: bool,
+    offers: usize,
+    auto_active: bool,
+    task_root_meta: Option<FileMetaKey>,
+    offload_meta: Option<FileMetaKey>,
+    project_policy_meta: Option<FileMetaKey>,
+    personal_policy_meta: Option<FileMetaKey>,
+}
+
+static VIEW_BYTES_CACHE: LazyLock<Mutex<HashMap<ViewCacheKey, Arc<Vec<u8>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn full_cached_bytes(
+    store: &Store,
+    t: &Task,
+    version: u64,
+    private: bool,
+    compact: bool,
+) -> Result<Arc<Vec<u8>>> {
+    let (connected, offers) = store.connection(t);
+    let static_automation = t.automation.is_null()
+        || (t.automation["active"] != true && t.automation["usage"]["startedAtMs"].is_null());
+    let cacheable = static_automation
+        && !t.integration.is_object()
+        && !(private
+            && !connected
+            && t.host == "pi"
+            && t.mode == "persistent"
+            && t.handoff.is_none());
+    if !cacheable {
+        let mut v = full(store, t, private)?;
+        if !compact {
+            catalog::expand(&mut v);
+        }
+        return Ok(Arc::new(serde_json::to_vec(&v)?));
+    }
+    let auto_active = t.auto_origin.is_some() && origin::active(&store.home, t);
+    let task_root_meta = fs::symlink_metadata(store.root(t))
+        .ok()
+        .map(|m| FileMetaKey::from_meta(&m));
+    let offload_meta = if t.standalone {
+        None
+    } else {
+        let builds = store.home.join("network/builds");
+        fs::symlink_metadata(&builds).ok().and_then(|_| {
+            let grant = builds.join(format!(
+                "{:x}",
+                Sha256::digest(t.checkout.as_os_str().as_encoded_bytes())
+            ));
+            fs::symlink_metadata(grant)
+                .ok()
+                .map(|m| FileMetaKey::from_meta(&m))
+        })
+    };
+    let project_policy_meta = fs::symlink_metadata(t.checkout.join(".agentic-design/project.json"))
+        .ok()
+        .map(|m| FileMetaKey::from_meta(&m));
+    let personal_policy_meta = fs::symlink_metadata(store.home.join("settings.json"))
+        .ok()
+        .map(|m| FileMetaKey::from_meta(&m));
+    let key = ViewCacheKey {
+        boot: store.boot().to_owned(),
+        task_id: t.id.clone(),
+        version,
+        private,
+        compact,
+        connected,
+        offers,
+        auto_active,
+        task_root_meta,
+        offload_meta,
+        project_policy_meta,
+        personal_policy_meta,
+    };
+    if let Some(hit) = VIEW_BYTES_CACHE.lock().unwrap().get(&key).cloned() {
+        return Ok(hit);
+    }
+    let mut v = full(store, t, private)?;
+    if !compact {
+        catalog::expand(&mut v);
+    }
+    let bytes = Arc::new(serde_json::to_vec(&v)?);
+    let mut cache = VIEW_BYTES_CACHE.lock().unwrap();
+    if cache.len() >= 64 {
+        cache.clear();
+    }
+    cache.insert(key, bytes.clone());
+    Ok(bytes)
+}
 
 /// Each story list is there once. The service puts all of them back for a
 /// client that needs that, see `catalog::expand`.
@@ -51,6 +154,9 @@ pub fn full(store: &Store, t: &Task, private: bool) -> Result<Value> {
         v["hasAssignedWork"] = json!(store.has_assigned_work(&t.id)?);
     }
     v["permissions"] = json!(PERMISSIONS);
+    let task_root = store.root(t);
+    let mut image_exists: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     for (row, r) in v["revisions"]
         .as_array_mut()
         .unwrap()
@@ -76,10 +182,13 @@ pub fn full(store: &Store, t: &Task, private: bool) -> Result<Value> {
             .iter_mut()
             .zip(&r.observations)
         {
-            if let Some(hash) = &obs.hash
-                && !store.root(t).join(format!("{hash}.png")).is_file()
-            {
-                item["kind"] = json!("unavailable");
+            if let Some(hash) = &obs.hash {
+                let present = *image_exists
+                    .entry(hash.clone())
+                    .or_insert_with(|| task_root.join(format!("{hash}.png")).is_file());
+                if !present {
+                    item["kind"] = json!("unavailable");
+                }
             }
         }
         if !private {

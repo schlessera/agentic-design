@@ -1,7 +1,6 @@
 //! Choose the packages that a build needs. Narrow only known build boundaries.
 //! Anything else gets the complete project.
 use crate::{
-    logs::process::LoggedCommand,
     model::Task,
     policy, runtime,
     scope::{Kind, Scope},
@@ -12,6 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 fn manifest(path: &Path) -> Option<Value> {
@@ -74,17 +74,11 @@ pub fn initial(task: &mut Task, root: &Path, files: &crate::source::Manifest) ->
 }
 
 fn discover(task: &Task, root: &Path) -> Option<String> {
-    let output = std::process::Command::new("node")
-        .arg("--experimental-strip-types")
-        .arg(runtime::worker("adapters/explorers/discover.ts"))
-        .arg(root)
-        .arg("--select")
-        .arg(serde_json::json!({"explorer":task.options["explorer"],"component":task.options["component"]}).to_string())
-        .logged_output("discover").ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
+    crate::discover::select_package_path(
+        root,
+        task.options["explorer"].as_str(),
+        task.options["component"].as_str(),
+    )
 }
 
 pub fn plan(task: &Task, root: &Path) -> Option<Scope> {
@@ -251,12 +245,57 @@ fn workspace(root: &Path, selected: &Path, outer: &Value) -> Option<Scope> {
         .filter(|name| !filters.contains(*name))
         .map(String::as_str)
         .collect();
-    for (dir, _) in packages.values() {
-        if roots.contains(dir) {
-            if !independent(&root.join(dir), Some(&omitted)) {
-                return None;
+    let included: Vec<_> = packages
+        .values()
+        .filter_map(|(dir, _)| roots.contains(dir).then_some(dir))
+        .collect();
+    let all_independent = if included.len() <= 1 {
+        included
+            .iter()
+            .all(|dir| independent(&root.join(dir), Some(&omitted)))
+    } else {
+        let failed = AtomicBool::new(false);
+        let total_budget = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(2, 8);
+        let per_pkg_budget = (total_budget / included.len()).max(1);
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(included.len() - 1);
+            for dir in &included[1..] {
+                let failed = &failed;
+                let omitted = &omitted;
+                handles.push(s.spawn(move || {
+                    if !failed.load(Ordering::Relaxed)
+                        && !independent_with_budget(
+                            &root.join(dir),
+                            Some(omitted),
+                            failed,
+                            per_pkg_budget,
+                        )
+                    {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }));
             }
-        } else {
+            if !independent_with_budget(
+                &root.join(included[0]),
+                Some(&omitted),
+                &failed,
+                per_pkg_budget,
+            ) {
+                failed.store(true, Ordering::Relaxed);
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+        !failed.load(Ordering::Relaxed)
+    };
+    if !all_independent {
+        return None;
+    }
+    for (dir, _) in packages.values() {
+        if !roots.contains(dir) {
             roots.insert(dir.join("package.json"));
         }
     }
@@ -475,12 +514,34 @@ fn closure(
 // Be conservative about path aliases, parent-relative imports and scripts
 // that read outside the package. Dynamic configs require the full checkout.
 fn independent(base: &Path, omitted: Option<&BTreeSet<&str>>) -> bool {
-    fn check(base: &Path, dir: &Path, omitted: Option<&BTreeSet<&str>>) -> Option<()> {
+    let cancel = AtomicBool::new(false);
+    let budget = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(2, 8);
+    independent_with_budget(base, omitted, &cancel, budget)
+}
+
+fn independent_with_budget(
+    base: &Path,
+    omitted: Option<&BTreeSet<&str>>,
+    cancel: &AtomicBool,
+    max_threads: usize,
+) -> bool {
+    fn collect(
+        base: &Path,
+        dir: &Path,
+        has_omitted: bool,
+        cancel: &AtomicBool,
+        files: &mut Vec<(PathBuf, bool)>,
+    ) -> Option<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         for entry in fs::read_dir(dir).ok()? {
             let entry = entry.ok()?;
             let ty = entry.file_type().ok()?;
             if ty.is_dir() {
-                check(base, &entry.path(), omitted)?;
+                collect(base, &entry.path(), has_omitted, cancel, files)?;
                 continue;
             }
             if !ty.is_file() {
@@ -516,43 +577,102 @@ fn independent(base: &Path, omitted: Option<&BTreeSet<&str>>) -> bool {
                     | "yaml"
                     | "lock"
             ) {
-                let text = fs::read_to_string(&path).ok()?;
-                // Only the package manifest had its workspace edges checked
-                // by dependencies(). A bare sibling import outside the
-                // declared graph may resolve via hoisting in the full app.
-                if text.contains("workspace:")
-                    && !(omitted.is_some() && dir == base && name == "package.json")
-                {
-                    return None;
-                }
-                if let Some(siblings) = omitted
-                    && text.split(['\'', '"', '`']).skip(1).any(|s| {
-                        let end = s
-                            .match_indices('/')
-                            .nth(usize::from(s.starts_with('@')))
-                            .map_or(s.len(), |(i, _)| i);
-                        siblings.contains(&s[..end])
-                    })
-                {
-                    return None;
-                }
-                if [
-                    "../",
-                    "..\\",
-                    "file:",
-                    "link:",
-                    "import.meta.glob",
-                    "process.cwd(",
-                    "node:fs",
-                ]
-                .iter()
-                .any(|s| text.contains(s))
-                {
-                    return None;
-                }
+                let allow_workspace = has_omitted && dir == base && name == "package.json";
+                files.push((path, allow_workspace));
             }
         }
         Some(())
     }
-    check(base, base, omitted).is_some()
+
+    let mut files = Vec::new();
+    if collect(base, base, omitted.is_some(), cancel, &mut files).is_none() {
+        return false;
+    }
+
+    let sibling_filter = omitted.filter(|s| !s.is_empty()).map(|siblings| {
+        let mut first_bytes = [false; 256];
+        for name in siblings {
+            if let Some(&b0) = name.as_bytes().first() {
+                first_bytes[usize::from(b0)] = true;
+            }
+        }
+        (siblings, first_bytes)
+    });
+
+    let check_file = |(path, allow_workspace): &(PathBuf, bool)| -> bool {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
+        };
+        // Only the package manifest had its workspace edges checked
+        // by dependencies(). A bare sibling import outside the
+        // declared graph may resolve via hoisting in the full app.
+        if !allow_workspace && text.contains("workspace:") {
+            return false;
+        }
+        if let Some((siblings, first_bytes)) = sibling_filter
+            && text.split(['\'', '"', '`']).skip(1).any(|s| {
+                let Some(&b0) = s.as_bytes().first() else {
+                    return false;
+                };
+                if !first_bytes[usize::from(b0)] {
+                    return false;
+                }
+                let end = s
+                    .match_indices('/')
+                    .nth(usize::from(b0 == b'@'))
+                    .map_or(s.len(), |(i, _)| i);
+                siblings.contains(&s[..end])
+            })
+        {
+            return false;
+        }
+        ![
+            "../",
+            "..\\",
+            "file:",
+            "link:",
+            "import.meta.glob",
+            "process.cwd(",
+            "node:fs",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+    };
+
+    if max_threads <= 1 || files.len() <= 8 {
+        return files.iter().all(check_file);
+    }
+
+    let workers = max_threads.min(files.len() / 8).max(2);
+    let chunk_size = files.len().div_ceil(workers);
+    let chunks: Vec<&[(PathBuf, bool)]> = files.chunks(chunk_size).collect();
+    let local_failed = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(chunks.len() - 1);
+        for chunk in &chunks[1..] {
+            let local_failed = &local_failed;
+            let check_file = &check_file;
+            handles.push(s.spawn(move || {
+                for item in *chunk {
+                    if local_failed.load(Ordering::Relaxed) || !check_file(item) {
+                        local_failed.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }));
+        }
+        for item in chunks[0] {
+            if local_failed.load(Ordering::Relaxed) || !check_file(item) {
+                local_failed.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    !local_failed.load(Ordering::Relaxed)
 }

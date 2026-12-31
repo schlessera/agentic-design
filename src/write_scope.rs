@@ -1,14 +1,26 @@
 //! A build projection is a set of readable inputs. Delivery separately pins
 //! the allowed delta, including any restrictions inherited from the project.
-use crate::{logs::process::LoggedCommand, model::Task, policy};
-use anyhow::{Context, Result, ensure};
+use crate::{checkout::Tree, model::Task, policy};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
-    io::{Seek, Write},
-    path::Path,
-    process::Command,
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fmt, fs,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -348,6 +360,7 @@ pub fn resolve(root: &Path, task: &Task, input: &Value) -> Result<Value> {
 }
 
 pub fn exploration(root: &Path, task: &Task) -> Result<Option<Value>> {
+    warmup_worker();
     resolve_limits(root, task, &Value::Null, true)
 }
 
@@ -364,26 +377,248 @@ pub fn requirements(root: &Path) -> Result<Value> {
     Ok(values)
 }
 
-fn analyze(base: &Path, result: Option<&Path>, input: Value) -> Result<Value> {
-    let mut file = tempfile::tempfile()?;
-    serde_json::to_writer(&mut file, &input)?;
-    file.flush()?;
-    file.rewind()?;
-    let mut command = Command::new("node");
-    command
-        .arg("--experimental-strip-types")
-        .arg(crate::runtime::worker("adapters/explorers/impact.ts"))
-        .arg(base);
-    if let Some(candidate) = result {
-        command.arg(candidate);
+const WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct WorkerClosed;
+
+impl fmt::Display for WorkerClosed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Impact worker closed")
     }
-    let output = command.stdin(file).logged_output("discover")?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr).trim()
+}
+impl std::error::Error for WorkerClosed {}
+
+struct ImpactWorker {
+    pid: u32,
+    stdin: Mutex<Option<ChildStdin>>,
+    pending: Mutex<HashMap<String, Sender<Result<Value>>>>,
+    closed: AtomicBool,
+}
+
+static WORKER: LazyLock<Mutex<Option<Arc<ImpactWorker>>>> = LazyLock::new(|| Mutex::new(None));
+
+impl ImpactWorker {
+    fn get_or_spawn() -> Result<Arc<Self>> {
+        let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref()
+            && !existing.closed.load(Ordering::SeqCst)
+        {
+            return Ok(existing.clone());
+        }
+        let mut cmd = Command::new("node");
+        cmd.arg("--experimental-strip-types")
+            .arg(crate::runtime::worker(
+                "adapters/explorers/impact-worker.ts",
+            ))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child: Child = cmd.spawn().context("Starting impact analysis worker")?;
+        let pid = child.id();
+        let stdin = child.stdin.take().context("Missing impact worker stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("Missing impact worker stdout")?;
+        let worker = Arc::new(Self {
+            pid,
+            stdin: Mutex::new(Some(stdin)),
+            pending: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
+        });
+        let reader_worker = worker.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("impact-worker".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                                continue;
+                            };
+                            let Some(id) = msg["id"].as_str() else {
+                                continue;
+                            };
+                            let tx = reader_worker
+                                .pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(id);
+                            if let Some(tx) = tx {
+                                let res = if msg["ok"] == true {
+                                    Ok(msg["result"].clone())
+                                } else {
+                                    Err(anyhow::anyhow!(
+                                        "{}",
+                                        msg["error"].as_str().unwrap_or("Impact analysis failed")
+                                    ))
+                                };
+                                let _ = tx.send(res);
+                            }
+                        }
+                    }
+                }
+                reader_worker.closed.store(true, Ordering::SeqCst);
+                *reader_worker
+                    .stdin
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+                let mut pending = reader_worker
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (_, tx) in pending.drain() {
+                    let _ = tx.send(Err(anyhow::Error::new(WorkerClosed)));
+                }
+                drop(pending);
+                let _ = child.wait();
+                let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &reader_worker))
+                {
+                    *guard = None;
+                }
+            })
+        {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+                libc::waitpid(pid as i32, std::ptr::null_mut(), 0);
+            }
+            return Err(err).context("Starting impact worker reader");
+        }
+        *guard = Some(worker.clone());
+        Ok(worker)
+    }
+
+    fn write_line(&self, line: &str) -> Result<()> {
+        let mut guard = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(stdin) = guard.as_mut() else {
+            return Err(anyhow::Error::new(WorkerClosed));
+        };
+        if stdin.write_all(line.as_bytes()).is_err()
+            || stdin.write_all(b"\n").is_err()
+            || stdin.flush().is_err()
+        {
+            *guard = None;
+            return Err(anyhow::Error::new(WorkerClosed));
+        }
+        Ok(())
+    }
+
+    fn kill(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        *self.stdin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        unsafe {
+            libc::killpg(self.pid as i32, libc::SIGKILL);
+        }
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(anyhow::Error::new(WorkerClosed)));
+        }
+    }
+
+    fn call(mut payload: Value) -> Result<Value> {
+        for attempt in 0..2 {
+            let worker = Self::get_or_spawn()?;
+            let req_id = crate::model::id();
+            payload["id"] = json!(req_id);
+            let (tx, rx) = mpsc::channel();
+            worker
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req_id.clone(), tx);
+            let write_res = worker.write_line(&payload.to_string());
+            let outcome = match write_res {
+                Ok(()) => match rx.recv_timeout(WORKER_TIMEOUT) {
+                    Ok(res) => res,
+                    Err(RecvTimeoutError::Timeout) => {
+                        worker
+                            .pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&req_id);
+                        worker.kill();
+                        let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.as_ref().is_some_and(|w| Arc::ptr_eq(w, &worker)) {
+                            *guard = None;
+                        }
+                        Err(anyhow::anyhow!("Impact analysis timed out"))
+                    }
+                    Err(RecvTimeoutError::Disconnected) => Err(anyhow::Error::new(WorkerClosed)),
+                },
+                Err(e) => {
+                    worker
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
+                    Err(e)
+                }
+            };
+            match outcome {
+                Ok(v) => return Ok(v),
+                Err(e) if e.is::<WorkerClosed>() && attempt == 0 => {
+                    let mut guard = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_ref().is_some_and(|w| Arc::ptr_eq(w, &worker)) {
+                        *guard = None;
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        bail!("Impact analysis worker unavailable")
+    }
+}
+
+fn warmup_worker() {
+    let needs_spawn = WORKER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_none_or(|w| w.closed.load(Ordering::SeqCst));
+    if needs_spawn {
+        let _ = thread::Builder::new()
+            .name("impact-warmup".into())
+            .spawn(|| {
+                let _ = ImpactWorker::get_or_spawn();
+            });
+    }
+}
+
+fn analyze(base: &Path, result: Option<&Path>, input: Value) -> Result<Value> {
+    let started = Instant::now();
+    let base_str = base.to_str().context("Snapshot path must use UTF-8")?;
+    let result_str = result
+        .map(|p| p.to_str().context("Snapshot path must use UTF-8"))
+        .transpose()?;
+    let payload = json!({
+        "base": base_str,
+        "result": result_str,
+        "input": input,
+    });
+    let outcome = ImpactWorker::call(payload);
+    crate::logs::record(
+        "shell.exit",
+        json!({
+            "source": "core",
+            "command": "node",
+            "action": "discover",
+            "execution": "native",
+            "durationMs": crate::logs::millis(started),
+            "outcome": if outcome.is_ok() { "ok" } else { "error" },
+            "exitCode": if outcome.is_ok() { 0 } else { 1 },
+        }),
     );
-    Ok(serde_json::from_slice(&output.stdout)?)
+    outcome
 }
 
 pub fn discover(root: &Path, scope: &Value) -> Result<Value> {
@@ -392,40 +627,349 @@ pub fn discover(root: &Path, scope: &Value) -> Result<Value> {
     Ok(facts)
 }
 
-fn delta(base: &Path, result: &Path, scope: &Value, validate_only: bool) -> Result<Value> {
-    let grant = Scope::parse(scope)?;
-    let before = crate::checkout::tree(base)?;
-    let after = crate::checkout::tree(result)?;
-    let mut changes = BTreeSet::new();
-    let mut violations = vec![];
-    for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-        let a = before.get(path);
-        let b = after.get(path);
-        if a == b {
-            continue;
-        }
-        changes.insert(path);
-        let package = owner(base, path);
-        if let Err(error) = grant.permits(path, &package) {
-            violations.push(format!("{path} (owner {package}): {error}"));
-        }
-        if a.iter()
-            .chain(b.iter())
-            .any(|stamp| stamp.starts_with("link:"))
-        {
-            violations.push(format!("{path} (owner {package}): symbolic link change"));
-        } else if let (Some(a), Some(b)) = (a, b)
-            && a.split_once(':').map(|s| s.0) != b.split_once(':').map(|s| s.0)
-        {
-            violations.push(format!("{path} (owner {package}): unapproved mode change"));
-        } else if a.is_none()
-            && b.and_then(|s| s.split_once(':'))
-                .and_then(|(mode, _)| u32::from_str_radix(mode, 8).ok())
-                .is_some_and(|m| m & 0o111 != 0)
-        {
-            violations.push(format!("{path} (owner {package}): unapproved executable"));
+fn collect_subtree(
+    root: &Path,
+    rel: &str,
+    is_before: bool,
+    changed: &mut BTreeMap<String, (Option<String>, Option<String>)>,
+) -> Result<()> {
+    let dir = if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    };
+    for item in fs::read_dir(&dir)? {
+        let item = item?;
+        let name = item.file_name();
+        let name = name.to_str().context("Non-UTF8 path in patch")?;
+        let child_rel = if rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel}/{name}")
+        };
+        crate::checkout::validate_path(&child_rel)?;
+        let full = item.path();
+        if item.file_type()?.is_dir() {
+            collect_subtree(root, &child_rel, is_before, changed)?;
+        } else {
+            let stamp = crate::checkout::entry(&full)?.context("Missing file in snapshot")?;
+            let slot = changed.entry(child_rel).or_insert((None, None));
+            if is_before {
+                slot.0 = Some(stamp);
+            } else {
+                slot.1 = Some(stamp);
+            }
         }
     }
+    Ok(())
+}
+
+type TreeDelta = BTreeMap<String, (Option<String>, Option<String>)>;
+
+// Fast dual-tree walk for validate_only mode. Skips hashing any regular file
+// pair sharing the exact same (dev, ino) hard-linked immutable inode.
+fn diff_trees(base: &Path, result: &Path) -> Result<TreeDelta> {
+    fn visit(base: &Path, result: &Path, rel: &str, changed: &mut TreeDelta) -> Result<()> {
+        let mut names = BTreeSet::new();
+        let dir_a = if rel.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(rel)
+        };
+        let dir_b = if rel.is_empty() {
+            result.to_path_buf()
+        } else {
+            result.join(rel)
+        };
+        for dir in [&dir_a, &dir_b] {
+            for item in fs::read_dir(dir)? {
+                names.insert(item?.file_name());
+            }
+        }
+        for name in names {
+            let name = name.to_str().context("Non-UTF8 path in patch")?;
+            let child_rel = if rel.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{rel}/{name}")
+            };
+            crate::checkout::validate_path(&child_rel)?;
+            let a_path = base.join(&child_rel);
+            let b_path = result.join(&child_rel);
+            let a_meta = match fs::symlink_metadata(&a_path) {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let b_meta = match fs::symlink_metadata(&b_path) {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            match (a_meta, b_meta) {
+                (Some(ma), Some(mb)) => {
+                    if ma.is_dir() && mb.is_dir() {
+                        visit(base, result, &child_rel, changed)?;
+                    } else if ma.is_dir() {
+                        collect_subtree(base, &child_rel, true, changed)?;
+                        let b = crate::checkout::entry(&b_path)?;
+                        changed.entry(child_rel).or_insert((None, None)).1 = b;
+                    } else if mb.is_dir() {
+                        let a = crate::checkout::entry(&a_path)?;
+                        changed.entry(child_rel.clone()).or_insert((None, None)).0 = a;
+                        collect_subtree(result, &child_rel, false, changed)?;
+                    } else if ma.is_file() && mb.is_file() {
+                        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                            continue;
+                        }
+                        let mode_a = ma.permissions().mode() & 0o777;
+                        let mode_b = mb.permissions().mode() & 0o777;
+                        if mode_a == mode_b
+                            && ma.len() == mb.len()
+                            && crate::source::same_bytes(&a_path, &b_path)?
+                        {
+                            continue;
+                        }
+                        let a = crate::checkout::entry(&a_path)?;
+                        let b = crate::checkout::entry(&b_path)?;
+                        if a != b {
+                            changed.insert(child_rel, (a, b));
+                        }
+                    } else {
+                        let a = crate::checkout::entry(&a_path)?;
+                        let b = crate::checkout::entry(&b_path)?;
+                        if a != b {
+                            changed.insert(child_rel, (a, b));
+                        }
+                    }
+                }
+                (Some(ma), None) => {
+                    if ma.is_dir() {
+                        collect_subtree(base, &child_rel, true, changed)?;
+                    } else {
+                        let a = crate::checkout::entry(&a_path)?;
+                        changed.insert(child_rel, (a, None));
+                    }
+                }
+                (None, Some(mb)) => {
+                    if mb.is_dir() {
+                        collect_subtree(result, &child_rel, false, changed)?;
+                    } else {
+                        let b = crate::checkout::entry(&b_path)?;
+                        changed.insert(child_rel, (None, b));
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        Ok(())
+    }
+    let mut changed = BTreeMap::new();
+    visit(base, result, "", &mut changed)?;
+    Ok(changed)
+}
+
+enum RawEntry {
+    Link(String),
+    File {
+        path: PathBuf,
+        inode: (u64, u64),
+        mode: u32,
+    },
+}
+
+fn walk_raw(root: &Path) -> Result<Vec<(String, RawEntry)>> {
+    fn visit(root: &Path, dir: &Path, out: &mut Vec<(String, RawEntry)>) -> Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let path = item.path();
+            let rel = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("Non-UTF8 path in patch")?;
+            crate::checkout::validate_path(rel)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                visit(root, &path, out)?;
+            } else if meta.is_symlink() {
+                out.push((
+                    rel.into(),
+                    RawEntry::Link(format!("link:{}", fs::read_link(&path)?.display())),
+                ));
+            } else {
+                ensure!(meta.is_file(), "Expected a file at {}", path.display());
+                out.push((
+                    rel.into(),
+                    RawEntry::File {
+                        path,
+                        inode: (meta.dev(), meta.ino()),
+                        mode: meta.permissions().mode() & 0o777,
+                    },
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    visit(root, root, &mut out)?;
+    Ok(out)
+}
+
+// Compute both snapshot trees concurrently while deduplicating SHA-256 work
+// across hard-linked files sharing an immutable (dev, ino).
+fn trees_parallel(base: &Path, result: &Path) -> Result<(Tree, Tree)> {
+    let (raw_before, raw_after) = thread::scope(|s| {
+        let a = s.spawn(|| walk_raw(base));
+        let b = walk_raw(result);
+        (a.join().expect("walk_raw panicked"), b)
+    });
+    let raw_before = raw_before?;
+    let raw_after = raw_after?;
+
+    let hashed: HashMap<(u64, u64), String> = {
+        let mut seen = HashSet::new();
+        let mut to_hash: Vec<((u64, u64), u32, &Path)> = Vec::new();
+        for entries in [&raw_before, &raw_after] {
+            for (_, entry) in entries {
+                if let RawEntry::File { path, inode, mode } = entry
+                    && seen.insert(*inode)
+                {
+                    to_hash.push((*inode, *mode, path.as_path()));
+                }
+            }
+        }
+        let mut map = HashMap::with_capacity(to_hash.len());
+        if to_hash.len() < 16 {
+            for (inode, mode, path) in to_hash {
+                map.insert(inode, format!("{mode:o}:{}", crate::source::digest(path)?));
+            }
+        } else {
+            let workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2)
+                .clamp(2, 4);
+            let chunk_size = to_hash.len().div_ceil(workers);
+            type InodeDigest = ((u64, u64), String);
+            let chunks: Vec<Result<Vec<InodeDigest>>> = thread::scope(|s| {
+                let handles: Vec<_> = to_hash
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || -> Result<Vec<InodeDigest>> {
+                            let mut out = Vec::with_capacity(chunk.len());
+                            for &(inode, mode, path) in chunk {
+                                out.push((
+                                    inode,
+                                    format!("{mode:o}:{}", crate::source::digest(path)?),
+                                ));
+                            }
+                            Ok(out)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("hash worker panicked"))
+                    .collect()
+            });
+            for chunk in chunks {
+                for (inode, stamp) in chunk? {
+                    map.insert(inode, stamp);
+                }
+            }
+        }
+        map
+    };
+
+    let build = |entries: Vec<(String, RawEntry)>| -> Tree {
+        let mut tree = Tree::new();
+        for (rel, entry) in entries {
+            let stamp = match entry {
+                RawEntry::Link(link) => link,
+                RawEntry::File { inode, .. } => hashed[&inode].clone(),
+            };
+            tree.insert(rel, stamp);
+        }
+        tree
+    };
+
+    Ok((build(raw_before), build(raw_after)))
+}
+
+fn check_change(
+    base: &Path,
+    grant: &Scope,
+    path: &str,
+    a: Option<&str>,
+    b: Option<&str>,
+    violations: &mut Vec<String>,
+) {
+    let package = owner(base, path);
+    if let Err(error) = grant.permits(path, &package) {
+        violations.push(format!("{path} (owner {package}): {error}"));
+    }
+    if a.iter()
+        .chain(b.iter())
+        .any(|stamp| stamp.starts_with("link:"))
+    {
+        violations.push(format!("{path} (owner {package}): symbolic link change"));
+    } else if let (Some(a), Some(b)) = (a, b)
+        && a.split_once(':').map(|s| s.0) != b.split_once(':').map(|s| s.0)
+    {
+        violations.push(format!("{path} (owner {package}): unapproved mode change"));
+    } else if a.is_none()
+        && b.and_then(|s| s.split_once(':'))
+            .and_then(|(mode, _)| u32::from_str_radix(mode, 8).ok())
+            .is_some_and(|m| m & 0o111 != 0)
+    {
+        violations.push(format!("{path} (owner {package}): unapproved executable"));
+    }
+}
+
+fn delta(base: &Path, result: &Path, scope: &Value, validate_only: bool) -> Result<Value> {
+    let grant = Scope::parse(scope)?;
+    let mut changes: BTreeSet<String> = BTreeSet::new();
+    let mut violations = vec![];
+    let mut story_valid = true;
+    let trees = if validate_only {
+        let diff = diff_trees(base, result)?;
+        for (path, (a, b)) in &diff {
+            check_change(
+                base,
+                &grant,
+                path,
+                a.as_deref(),
+                b.as_deref(),
+                &mut violations,
+            );
+            if a.is_none() || b.is_none() || path.ends_with(".mdx") {
+                story_valid = false;
+            }
+            changes.insert(path.clone());
+        }
+        None
+    } else {
+        let (before, after) = trees_parallel(base, result)?;
+        for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            let a = before.get(path);
+            let b = after.get(path);
+            if a == b {
+                continue;
+            }
+            check_change(
+                base,
+                &grant,
+                path,
+                a.map(String::as_str),
+                b.map(String::as_str),
+                &mut violations,
+            );
+            if a.is_none() || b.is_none() || path.ends_with(".mdx") {
+                story_valid = false;
+            }
+            changes.insert(path.clone());
+        }
+        Some((before, after))
+    };
     ensure!(
         violations.is_empty(),
         "Write scope violation(s): {}",
@@ -433,10 +977,7 @@ fn delta(base: &Path, result: &Path, scope: &Value, validate_only: bool) -> Resu
     );
     if grant.story.is_some() {
         ensure!(
-            changes.len() == 1
-                && changes.iter().all(|path| before.contains_key(*path)
-                    && after.contains_key(*path)
-                    && !path.ends_with(".mdx")),
+            changes.len() == 1 && story_valid,
             "A named story grant requires editing an existing native story file"
         );
     }
@@ -468,7 +1009,7 @@ fn delta(base: &Path, result: &Path, scope: &Value, validate_only: bool) -> Resu
         Some(result),
         json!({"scope":scope,"changes":changes,"validateOnly":validate_only}),
     )?;
-    if !validate_only {
+    if let Some((before, after)) = trees {
         facts["before"] = json!(crate::checkout::tree_hash(&before)?);
         facts["after"] = json!(crate::checkout::tree_hash(&after)?);
         facts["changes"] = json!(changes);

@@ -110,6 +110,7 @@ fn start(r: &Request, task: Task) -> Result<Value> {
     let mut view = r.view(&task)?;
     view["url"] = json!(r.service.pair_url(&task.id));
     if task.baseline {
+        r.service.jobs.warmup();
         let service = r.service.clone();
         r.service.previews.spawn(move || {
             // Jobs records the result, including background failures.
@@ -139,6 +140,39 @@ fn counterpart(r: &mut Request, task: &Task) -> Result<Value> {
         "The linked project changed"
     );
     Ok(json!({"id":key,"url":r.service.pair_url(key)}))
+}
+
+pub(super) fn get_reply(r: &mut Request, key: &str, compact: bool) -> Result<super::Reply> {
+    let store = r.store();
+    let (task, version) = store.get_versioned(key)?;
+    if r.input["watch"] != false {
+        refresh::watch(r.service, &task);
+    }
+    let activity = r.service.hosts.activity(&task.id);
+    if r.input["ifCursor"].is_null() && activity.is_none() {
+        return Ok(super::Reply::Raw(view::full_cached_bytes(
+            store, &task, version, r.private, compact,
+        )?));
+    }
+    let cursor = if let Some(previous) = r.input["ifCursor"].as_str() {
+        let cursor = view::cursor(store, &task, r.private, &activity)?;
+        if previous == cursor {
+            return Ok(super::Reply::Value(
+                json!({"unchanged":true,"cursor":cursor}),
+            ));
+        }
+        Some(cursor)
+    } else {
+        None
+    };
+    let mut view = r.view(&task)?;
+    if let Some(cursor) = cursor {
+        view["cursor"] = json!(cursor);
+    }
+    if let Some(activity) = activity {
+        view["piActivity"] = activity;
+    }
+    Ok(super::Reply::Value(view))
 }
 
 fn get(r: &mut Request, task: &Task) -> Result<Value> {

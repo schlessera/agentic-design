@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { existsSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
+import http from 'node:http'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
@@ -19,6 +22,280 @@ const profile = process.env.DESIGN_CLIENT_PROFILE
 const operations = profile ? agentTools : localTools
 const server = new McpServer({name:'agentic-design', version:metadata.version})
 const toolNames = new Map([...operations.keys()].map(op => ['design_' + op.replaceAll('.', '_'), op]))
+const SERVICE_PROTOCOL = 1
+const sshSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY)
+
+type ServiceEndpoint = { port: number, token: string, releaseVersion?: string, protocol?: number }
+let cachedEndpoint: ServiceEndpoint | undefined
+let startingService: Promise<void> | undefined
+let recentInlineCliLog = false
+
+function designHome(): string | undefined {
+  return process.env.DESIGN_HOME || (process.env.HOME ? join(process.env.HOME, '.local/share/agentic-design') : undefined)
+}
+
+async function readEndpoint(): Promise<ServiceEndpoint | undefined> {
+  const home = designHome()
+  if (!home) return undefined
+  try {
+    const parsed = JSON.parse(await readFile(join(home, 'service.json'), 'utf8'))
+    if (typeof parsed?.port === 'number' && typeof parsed?.token === 'string') return parsed
+  } catch {}
+  return undefined
+}
+
+function endpointCompatible(ep: ServiceEndpoint | undefined): ep is ServiceEndpoint {
+  return !!ep && ep.releaseVersion === metadata.version && ep.protocol === SERVICE_PROTOCOL
+}
+
+function ensureService(signal?: AbortSignal): Promise<void> {
+  startingService ??= new Promise<void>((resolve, reject) => {
+    execFile(binary, ['call', 'service.status', '{}'], {
+      env: process.env,
+      timeout: 15_000,
+      maxBuffer: 1024 * 1024,
+    }, (error, _stdout, stderr) => {
+      if (error) reject(new Error(stderr.trim() || error.message))
+      else resolve()
+    })
+  }).finally(() => { startingService = undefined })
+  if (!signal) return startingService
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason ?? new Error('Aborted'))
+    const onAbort = () => reject(signal.reason ?? new Error('Aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    startingService!.then(
+      () => { signal.removeEventListener('abort', onAbort); resolve() },
+      err => { signal.removeEventListener('abort', onAbort); reject(err) },
+    )
+  })
+}
+
+function findGitRoot(start: string): string | undefined {
+  let dir = start
+  while (true) {
+    if (existsSync(join(dir, '.git'))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) return undefined
+    dir = parent
+  }
+}
+
+function scopeProject(operation: string, values: Record<string, unknown>) {
+  if (operation !== 'task.list' || values.all === true) return
+  if (typeof values.checkout === 'string') {
+    values.checkout = realpathSync(values.checkout)
+  } else {
+    const root = findGitRoot(process.cwd())
+    if (root) values.checkout = root
+  }
+}
+
+function recordCliCommand(operation: string, outcome: 'ok' | 'error', durationMs: number, request?: RequestLog) {
+  if (!sshSession && outcome === 'ok' && ['service.status', 'host.next', 'host.status'].includes(operation)) return
+  recentInlineCliLog = true
+  record('cli.command', {
+    source: 'cli',
+    command: 'call',
+    argCount: 2,
+    ssh: sshSession,
+    op: operation,
+    stdin: true,
+    outcome,
+    durationMs,
+    ...(request?.requestId ? { requestId: request.requestId } : {}),
+  })
+}
+
+const loopbackAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 16,
+})
+
+function isRetryableConnectError(err: unknown): boolean {
+  const e = err as { code?: string, cause?: { code?: string } }
+  const code = e?.cause?.code ?? e?.code
+  return code === 'ECONNREFUSED' || code === 'ECONNRESET' || code === 'EPIPE' || code === 'UND_ERR_SOCKET'
+}
+
+type LoopbackReply = {
+  status: number
+  headers: http.IncomingHttpHeaders
+  text: string
+}
+
+function postLoopback(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<LoopbackReply> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      return
+    }
+    const bodyBuf = Buffer.from(body)
+    let settled = false
+    const done = (err?: unknown, reply?: LoopbackReply) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      if (err) reject(err)
+      else resolve(reply!)
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path,
+      method: 'POST',
+      agent: loopbackAgent,
+      headers: {
+        ...headers,
+        'Content-Length': String(bodyBuf.length),
+      },
+    }, res => {
+      const chunks: Buffer[] = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => {
+        done(undefined, {
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          text: chunks.length === 1 ? chunks[0].toString('utf8') : Buffer.concat(chunks).toString('utf8'),
+        })
+      })
+      res.on('error', err => done(err))
+    })
+    req.setNoDelay(true)
+    const onAbort = () => {
+      const reason = signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' })
+      req.destroy(reason instanceof Error ? reason : new Error(String(reason)))
+      done(reason)
+    }
+    const timer = setTimeout(() => {
+      const err = Object.assign(new Error('Request timed out'), { name: 'TimeoutError' })
+      req.destroy(err)
+      done(err)
+    }, timeoutMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+    req.on('error', err => {
+      const tagged = err as Error & { reusedSocket?: boolean }
+      if (req.reusedSocket) tagged.reusedSocket = true
+      done(tagged)
+    })
+    req.end(bodyBuf)
+  })
+}
+
+async function callDirectHttp(
+  operation: string,
+  values: Record<string, unknown>,
+  signal: AbortSignal,
+  request?: RequestLog,
+): Promise<string | undefined> {
+  const started = performance.now()
+  let ep = cachedEndpoint
+  if (!endpointCompatible(ep)) {
+    ep = await readEndpoint()
+    if (!ep) {
+      await ensureService(signal)
+      ep = await readEndpoint()
+    }
+    if (!endpointCompatible(ep)) return undefined
+    cachedEndpoint = ep
+  }
+
+  const payload: Record<string, unknown> = { ...values }
+  scopeProject(operation, payload)
+  const body = JSON.stringify(payload)
+  const timeoutMs = limits.tool * 1000
+  const compactCatalogs = (operation === 'task.get' && payload.detail !== 'full')
+    || (operation === 'task.list' && payload.summary === true)
+
+  const send = (target: ServiceEndpoint) => {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${target.token}`,
+      'Content-Type': 'application/json',
+      ...(request?.requestId ? { 'x-design-request-id': request.requestId } : {}),
+      ...(compactCatalogs ? { 'x-design-catalogs': 'compact' } : {}),
+    }
+    return postLoopback(target.port, `/api/${operation}`, headers, body, timeoutMs, signal)
+  }
+
+  let res: LoopbackReply
+  try {
+    res = await send(ep)
+  } catch (err) {
+    if (signal.aborted) {
+      finish('cancelled', undefined, request)
+      throw err
+    }
+    if (isRetryableConnectError(err)) {
+      const reused = Boolean((err as { reusedSocket?: boolean })?.reusedSocket)
+      if (reused) {
+        try {
+          res = await send(ep)
+        } catch (freshErr) {
+          if (signal.aborted) {
+            finish('cancelled', undefined, request)
+            throw freshErr
+          }
+          if (!isRetryableConnectError(freshErr)) {
+            recordCliCommand(operation, 'error', performance.now() - started, request)
+            throw freshErr
+          }
+          res = undefined as unknown as LoopbackReply
+        }
+      }
+      if (!res!) {
+        cachedEndpoint = undefined
+        await ensureService(signal)
+        const next = await readEndpoint()
+        if (!endpointCompatible(next)) return undefined
+        cachedEndpoint = next
+        try {
+          res = await send(next)
+        } catch (retryErr) {
+          if (signal.aborted) finish('cancelled', undefined, request)
+          recordCliCommand(operation, 'error', performance.now() - started, request)
+          throw retryErr
+        }
+      }
+    } else {
+      recordCliCommand(operation, 'error', performance.now() - started, request)
+      throw err
+    }
+  }
+
+  const serverRelease = Array.isArray(res.headers['x-design-release'])
+    ? res.headers['x-design-release'][0]
+    : res.headers['x-design-release']
+  const serverProtocol = Array.isArray(res.headers['x-design-protocol'])
+    ? res.headers['x-design-protocol'][0]
+    : res.headers['x-design-protocol']
+  if ((serverRelease && serverRelease !== metadata.version)
+      || (serverProtocol && serverProtocol !== String(SERVICE_PROTOCOL))) {
+    cachedEndpoint = undefined
+    return undefined
+  }
+
+  const text = res.text
+  if (res.status < 200 || res.status >= 300) {
+    recordCliCommand(operation, 'error', performance.now() - started, request)
+    let message = 'Operation failed'
+    try {
+      const parsed = JSON.parse(text)
+      if (typeof parsed?.error === 'string' && parsed.error) message = parsed.error
+    } catch {}
+    throw new Error(message)
+  }
+  recordCliCommand(operation, 'ok', performance.now() - started, request)
+  return text
+}
 
 // Observe the SDK boundary so that malformed tool arguments and unknown tools
 // are visible too. Never retain client-supplied request ids, values or unknown keys.
@@ -126,21 +403,34 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
   }
   const values:Record<string,unknown> = {...input}
   if (operation === 'task.list') values.summary ??= values.detail !== 'full'
-  const args = [...(profile ? ['client', profile] : []), 'call', operation === 'task.link' ? 'workspace.url' : operation, '-']
-  const output = await new Promise<string>((resolve, reject) => {
-    const child = execFile(binary, args, {
-      env:{...process.env, DESIGN_REQUEST_ID:request?.requestId},
-      signal, timeout:limits.tool * 1000, maxBuffer:(profile ? 64 : 16) * 1024 * 1024,
-    }, (error, stdout, stderr) => {
-      if (signal.aborted) finish('cancelled', undefined, request)
-      if (error) reject(new Error(stderr.trim() || error.message))
-      else resolve(stdout)
+  let output: string | undefined
+  if (!profile && operation !== 'logs.query' && operation !== 'task.link') {
+    output = await callDirectHttp(operation, values, signal, request)
+  }
+  if (output === undefined) {
+    if (operation === 'logs.query' && recentInlineCliLog) {
+      recentInlineCliLog = false
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+    const args = [...(profile ? ['client', profile] : []), 'call', operation === 'task.link' ? 'workspace.url' : operation, '-']
+    output = await new Promise<string>((resolve, reject) => {
+      const child = execFile(binary, args, {
+        env:{...process.env, DESIGN_REQUEST_ID:request?.requestId},
+        signal, timeout:limits.tool * 1000, maxBuffer:(profile ? 64 : 16) * 1024 * 1024,
+      }, (error, stdout, stderr) => {
+        if (signal.aborted) finish('cancelled', undefined, request)
+        if (error) reject(new Error(stderr.trim() || error.message))
+        else resolve(stdout)
+      })
+      child.stdin!.on('error', reject).end(JSON.stringify(values))
     })
-    child.stdin!.on('error', reject).end(JSON.stringify(values))
-  })
+  }
   // A response from a remote server must never select a path on this device.
-  let result = JSON.parse(output, (key, value) =>
-    key === 'marker' || profile && ['imagePath','screenImagePath'].includes(key) ? undefined : value)
+  const needsReviver = Boolean(profile) || output.includes('"marker"')
+  let result = needsReviver
+    ? JSON.parse(output, (key, value) =>
+        key === 'marker' || profile && ['imagePath','screenImagePath'].includes(key) ? undefined : value)
+    : JSON.parse(output)
   if (operation === 'task.link') {
     const url = new URL(result.url)
     if (url.hash || result.link?.status === 'local') {
@@ -149,28 +439,35 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
   }
   result = summary(operation, result, values)
   const content: CallToolResult['content'] = []
-  async function image(row:any, screen = false) {
+  async function readImageData(row:any, screen = false): Promise<string | undefined> {
     const field = operation === 'reference.read' ? 'image' : screen ? 'screenPng' : 'png'
     const path = screen ? row.screenImagePath : row.imagePath
     const data = !profile && path ? await readFile(path,'base64') : row[field]
     delete row[field]
-    if (typeof data !== 'string' || !data) return
+    return typeof data === 'string' && data ? data : undefined
+  }
+  async function image(row:any, screen = false) {
+    const data = await readImageData(row, screen)
+    if (!data) return
     if (screen) content.push({type:'text', text:'Screen view'})
     content.push({type:'image', mimeType:'image/png', data})
   }
   if (operation === 'comparison.read') {
-    for (const tile of result.tiles) {
+    const datas = await Promise.all(result.tiles.map((tile:any) => readImageData(tile)))
+    for (let i = 0; i < result.tiles.length; i++) {
+      const tile = result.tiles[i]
       content.push({type:'text', text:[tile.label, tile.title, tile.intent, tile.kind ?
         tile.kind === 'unavailable' ? 'Image unavailable' : tile.reviewed ? 'Reviewed capture' : 'Capture · awaiting review' :
         tile.status].filter(Boolean).join(' · ')})
-      await image(tile)
+      if (datas[i]) content.push({type:'image', mimeType:'image/png', data:datas[i]!})
     }
   }
   if (operation === 'state.captureBatch') {
-    for (const row of result.results) {
-      if (!row.imagePath && !row.png) continue
-      content.push({type:'text', text:'Case ' + row.caseId})
-      await image(row)
+    const rows = result.results.filter((row:any) => row.imagePath || row.png)
+    const datas = await Promise.all(rows.map((row:any) => readImageData(row)))
+    for (let i = 0; i < rows.length; i++) {
+      content.push({type:'text', text:'Case ' + rows[i].caseId})
+      if (datas[i]) content.push({type:'image', mimeType:'image/png', data:datas[i]!})
     }
   }
   if (operation === 'preview.build' && result.imagePath && result.imagePath === result.screenImagePath) {

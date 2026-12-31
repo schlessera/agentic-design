@@ -14,6 +14,7 @@ const CONFIRM_LOCK: &str = "Confirm a direction using design lock";
 
 pub(super) const OPERATIONS: &[Operation] = &[
     Operation::task("round.reserve", |r, task| {
+        r.service.jobs.warmup();
         rounds::reserve(
             r.store(),
             &task.id,

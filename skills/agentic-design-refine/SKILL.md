@@ -5,7 +5,7 @@ description: Apply specific reviewer feedback to an Agentic Design alternative o
 
 # Refine a choice
 
-Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.10.0`. MCP maps `feedback.submit` to `design_feedback_submit` and similarly for other operations. In a bound task use the current notice's `claimId` on reservation, build, capture, review and decision calls that accept it. Omit it in CLI mode.
+Use `design` or, if permitted, `npx --yes @schlessera/agentic-design@0.10.0`. Prefer MCP tools (such as `design_feedback_submit`, `design_preview_build` and `design_state_capture_batch`) over repeated single CLI calls to reuse the persistent keep-alive connection. In a bound task use the current notice's `claimId` on reservation, build, capture, review and decision calls that accept it. Omit it in CLI mode.
 
 Read `task.get` with `taskId`. Check the actual request, `lockedId`, `partLocks`, `cases`, `decision`, `reserved` and remaining budget. Resolve each reference to its task, revision, observation, region and view. Inspect `evidence.read` and any `reference.read` materials. If constraints conflict, describe both outcomes and return the decision to the reviewer.
 
@@ -22,8 +22,8 @@ design call round.reserve '{"taskId":"TASK_ID","eventId":"EVENT_ID","requireScre
 
 ## Verify the replacement
 
-Edit only the reserved `dir` within the requested scope. A state correction preserves the label and creates a single replacement revision. Build with `preview.build` using `taskId` and the slot's `id` as `revisionId`. Open the returned images. Record `review.record` with these IDs, component `observationId`, `note` and the inspected `screenObservationId` with its own `screenPassed` verdict. For a hidden defect, record `passed:false` and use the returned `correction.dir` and `correction.editorId` for the retry.
+Edit only the reserved `dir` within the requested scope. A state correction preserves the label and creates a single replacement revision. Build with `preview.build` using `taskId` and the slot's `id` as `revisionId`. Avoid redundant `task.get` or `policy.get` polling; inspect the returned images and `reviewInput` directly from `preview.build`. Record `review.record` with these IDs, component `observationId`, `note` and the inspected `screenObservationId` with its own `screenPassed` verdict. For a hidden defect, record `passed:false` and use the returned `correction.dir` and `correction.editorId` for the retry.
 
-After review, read `task.get` again. Use `state.captureBatch` and `state.reviewBatch` for multiple cases. Use the new `lockedId` for each required `state.capture` and `state.review` with its `caseId`, new `observationId`, `passed` and `note`. Preserve checkout and index. Report remaining gaps, including missing views. A request to verify or recheck calls for inspection directly, without creating a variation.
+After review, read `task.get` once to obtain the new `lockedId`. Prefer `state.captureBatch` and `state.reviewBatch` over single `state.capture` / `state.review` calls when verifying multiple required cases against the new `lockedId`. Preserve checkout and index. Report remaining gaps, including missing views. A request to verify or recheck calls for inspection directly, without creating a variation. Use `design logs --summary` to inspect operation latency percentiles and error rates.
 
 For a requested implementation or repair, follow `agentic-design-deliver`. Keep implementation edits in a separate candidate. A changed design invalidates any implementation based on the earlier lock.

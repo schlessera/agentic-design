@@ -277,7 +277,13 @@ impl ProcessLog {
         let duration = millis(self.started);
         let reason = reason.or_else(|| {
             let status = status?;
-            if status.success() || self.fields["action"] == "diff-quiet" && status.code() == Some(1)
+            if status.success()
+                || (self.fields["action"] == "diff-quiet"
+                    || (self.fields["action"] == "diff"
+                        && self.fields["flags"]
+                            .as_array()
+                            .is_some_and(|flags| flags.iter().any(|f| f == "--no-index"))))
+                    && status.code() == Some(1)
             {
                 None
             } else if status.signal().is_some() {

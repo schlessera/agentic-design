@@ -191,12 +191,29 @@ pub fn request(store: &Store, task: &Task, input: &Value, private: bool) -> Resu
         "Finish review of the current design first: {}",
         task.gaps().join(", ")
     );
-    crate::freshness::ensure_current(store, task)?;
-    let pin = design(task)?;
-    let source = source_identity(store, task)?;
     let base = store.snapshot(task, &task.revisions[0]);
-    let scope = write_scope::resolve(&base, task, &input["scope"])?;
-    let mut facts = write_scope::discover(&base, &scope)?;
+    let request_log = crate::logs::request_id();
+    let (fresh_res, scope_facts_res, source_res) = std::thread::scope(|s| {
+        let fresh = s.spawn(move || {
+            crate::logs::scoped(request_log, || {
+                crate::freshness::ensure_current(store, task)
+            })
+        });
+        let scope_facts = write_scope::resolve(&base, task, &input["scope"]).and_then(|scope| {
+            let facts = write_scope::discover(&base, &scope)?;
+            Ok((scope, facts))
+        });
+        let source = source_identity(store, task);
+        (
+            fresh.join().expect("freshness check panicked"),
+            scope_facts,
+            source,
+        )
+    });
+    fresh_res?;
+    let pin = design(task)?;
+    let source = source_res?;
+    let (scope, mut facts) = scope_facts_res?;
     let scope = if task.reconciliation.status() == Some(ReconciliationStatus::Accepted) {
         crate::reconcile::can_deliver(store, task)?;
         let contributor = store.get(arg(&task.reconciliation, "contributorId")?)?;

@@ -4,23 +4,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fmt::Write,
     fs::{self, File},
     io,
     os::unix::fs::FileExt,
     path::Path,
 };
 
-const HELP: &str = r#"design logs [--summary] [--errors] [--since 15m] [--slow-ms N] [--limit N]
-            [--task ID] [--request ID] [--turn EVENT_ID] [--revision ID]
+const HELP: &str = r#"design logs [--summary] [--perf] [--json] [--errors] [--since 15m] [--slow-ms N]
+            [--limit N] [--task ID] [--request ID] [--turn EVENT_ID] [--revision ID]
             [--source SOURCE] [--event EVENT] [--op OPERATION]
 
 Read private JSON diagnostics on this machine, including rotated files.
-Last appended first, default 100 records, maximum 500. --summary reports errors
-and p50, p95 and max latency by source, event, operation and measured stage.
---since accepts s, m, h or d. Times are Unix microseconds (timeUs) and elapsed
-milliseconds (durationMs). Fast reads can take up to 60 seconds to appear.
+Last appended first, default 100 records, maximum 500. --summary reports errors,
+successRate, totalMs, avgMs, p50Ms, p95Ms and maxMs by source, event, operation
+and measured stage as JSON. --perf prints the same summary as a concise table
+(add --json for JSON output). --since accepts s, m, h or d. Times are Unix
+microseconds (timeUs) and elapsed milliseconds (durationMs). Fast reads can take
+up to 60 seconds to appear.
 
   design logs --summary --since 1h
+  design logs --perf --since 1h
   design logs --errors --since 30m
   design logs --slow-ms 1000
   design logs --request REQUEST_ID
@@ -34,6 +38,8 @@ or 0 to disable collection. Use the same setting for all writers."#;
 
 pub fn cli_query(home: &Path, args: &[String]) -> Result<()> {
     let mut input = json!({});
+    let mut perf = false;
+    let mut json_output = false;
     let mut args = args.iter().map(String::as_str);
     while let Some(flag) = args.next() {
         let mut next = || args.next().context(HELP);
@@ -43,6 +49,11 @@ pub fn cli_query(home: &Path, args: &[String]) -> Result<()> {
                 return Ok(());
             }
             "--summary" | "--errors" => input[&flag[2..]] = json!(true),
+            "--perf" => {
+                input["summary"] = json!(true);
+                perf = true;
+            }
+            "--json" => json_output = true,
             "--limit" => input["limit"] = json!(next()?.parse::<usize>()?),
             "--slow-ms" => {
                 let ms = next()?.parse::<f64>()?;
@@ -76,8 +87,84 @@ pub fn cli_query(home: &Path, args: &[String]) -> Result<()> {
             }
         }
     }
-    println!("{}", query(home, &input)?);
+    let result = query(home, &input)?;
+    if perf && !json_output {
+        print!("{}", format_perf_table(&result));
+    } else {
+        println!("{result}");
+    }
     Ok(())
+}
+
+fn format_perf_table(result: &Value) -> String {
+    let matched = result["matched"].as_u64().unwrap_or(0);
+    let bytes = result["bytes"].as_u64().unwrap_or(0);
+    let budget_bytes = result["budgetBytes"].as_u64().unwrap_or(0);
+    let mut out = String::new();
+    let Some(rows) = result["summary"].as_array().filter(|r| !r.is_empty()) else {
+        let _ = writeln!(
+            out,
+            "No matching log events ({bytes}/{budget_bytes} bytes used)."
+        );
+        return out;
+    };
+    let _ = writeln!(
+        out,
+        "{:<34} {:>6} {:>7} {:>8} {:>8} {:>8} {:>8} {:>10}",
+        "Operation", "Count", "OK%", "Avg ms", "p50 ms", "p95 ms", "Max ms", "Total ms"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(96));
+    let mut total_count: u64 = 0;
+    let mut total_errors: u64 = 0;
+    let fmt_opt = |v: &Value| {
+        v.as_f64()
+            .map(|n| format!("{n:.1}"))
+            .unwrap_or_else(|| "-".into())
+    };
+    for row in rows {
+        let source = row["source"].as_str().unwrap_or("");
+        let event = row["event"].as_str().unwrap_or("");
+        let op = row["op"].as_str().unwrap_or("");
+        let full_label = if op.is_empty() {
+            format!("{source}/{event}")
+        } else {
+            format!("{source}/{event}:{op}")
+        };
+        let label = if full_label.chars().count() > 34 {
+            let truncated: String = full_label.chars().take(31).collect();
+            format!("{truncated}...")
+        } else {
+            full_label
+        };
+        let count = row["count"].as_u64().unwrap_or(0);
+        let errors = row["errors"].as_u64().unwrap_or(0);
+        total_count = total_count.saturating_add(count);
+        total_errors = total_errors.saturating_add(errors);
+        let ok_pct = row["successRate"].as_f64().unwrap_or(100.0);
+        let _ = writeln!(
+            out,
+            "{:<34} {:>6} {:>6.1}% {:>8} {:>8} {:>8} {:>8} {:>10}",
+            label,
+            count,
+            ok_pct,
+            fmt_opt(&row["avgMs"]),
+            fmt_opt(&row["p50Ms"]),
+            fmt_opt(&row["p95Ms"]),
+            fmt_opt(&row["maxMs"]),
+            fmt_opt(&row["totalMs"]),
+        );
+    }
+    let overall_ok = if total_count == 0 {
+        100.0
+    } else {
+        (total_count.saturating_sub(total_errors) as f64 / total_count as f64) * 100.0
+    };
+    let _ = writeln!(
+        out,
+        "\nMatched {matched} events across {} groups · Overall success {overall_ok:.2}% ({total_errors} errors) · Logs {bytes}/{budget_bytes} bytes",
+        rows.len()
+    );
+    out
 }
 
 #[derive(Deserialize, Default)]
@@ -169,6 +256,10 @@ impl Stats {
             "packMs",
             "responseMs",
             "firstOutputMs",
+            "installMs",
+            "syncMs",
+            "bundleMs",
+            "captureMs",
         ] {
             if let Some(ms) = row[key].as_f64() {
                 self.durations.entry(key).or_default().push(ms);
@@ -177,17 +268,39 @@ impl Stats {
     }
 
     fn report(self, (source, event, op): (String, String, String)) -> Value {
-        let mut report = json!({"source":source,"event":event,"op":op,"count":self.count,
-            "errors":self.errors,"reasons":self.reasons,"dropped":self.dropped});
+        let success_rate = if self.count == 0 {
+            100.0
+        } else {
+            ((self.count.saturating_sub(self.errors) as f64 / self.count as f64) * 10_000.0).round()
+                / 100.0
+        };
+        let mut report = json!({
+            "source": source,
+            "event": event,
+            "op": op,
+            "count": self.count,
+            "errors": self.errors,
+            "successRate": success_rate,
+            "reasons": self.reasons,
+            "dropped": self.dropped
+        });
         for (key, mut times) in self.durations {
-            times.sort_unstable_by(f64::total_cmp);
             let n = times.len();
+            if n == 0 {
+                continue;
+            }
+            times.sort_unstable_by(f64::total_cmp);
+            let total: f64 = times.iter().sum();
+            let total_ms = (total * 1000.0).round() / 1000.0;
+            let avg_ms = ((total / n as f64) * 1000.0).round() / 1000.0;
             let target = if key == "durationMs" {
                 &mut report
             } else {
                 &mut report["stages"][key]
             };
             target["timed"] = json!(n);
+            target["totalMs"] = json!(total_ms);
+            target["avgMs"] = json!(avg_ms);
             target["p50Ms"] = json!(times[(n - 1) / 2]);
             target["p95Ms"] = json!(times[(95 * n).div_ceil(100) - 1]);
             target["maxMs"] = json!(times[n - 1]);
@@ -364,4 +477,61 @@ pub fn query(home: &Path, input: &Value) -> Result<Value> {
         result["events"] = Value::Array(rows);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_report_computes_totals_averages_success_rate_and_build_stages() {
+        let mut stats = Stats::default();
+        stats.add(&json!({
+            "outcome": "ok",
+            "durationMs": 100.0,
+            "installMs": 10.0,
+            "syncMs": 20.0,
+            "bundleMs": 50.0,
+            "captureMs": 20.0
+        }));
+        stats.add(&json!({
+            "outcome": "ok",
+            "durationMs": 200.0,
+            "installMs": 0.0,
+            "syncMs": 30.0,
+            "bundleMs": 120.0,
+            "captureMs": 50.0
+        }));
+        stats.add(&json!({
+            "outcome": "error",
+            "reason": "timeout",
+            "durationMs": 300.0
+        }));
+
+        let report = stats.report(("core".into(), "api.request".into(), "preview.build".into()));
+        assert_eq!(report["count"], 3);
+        assert_eq!(report["errors"], 1);
+        assert_eq!(report["successRate"], 66.67);
+        assert_eq!(report["timed"], 3);
+        assert_eq!(report["totalMs"], 600.0);
+        assert_eq!(report["avgMs"], 200.0);
+        assert_eq!(report["p50Ms"], 200.0);
+        assert_eq!(report["p95Ms"], 300.0);
+        assert_eq!(report["maxMs"], 300.0);
+        assert_eq!(report["stages"]["installMs"]["avgMs"], 5.0);
+        assert_eq!(report["stages"]["syncMs"]["totalMs"], 50.0);
+        assert_eq!(report["stages"]["bundleMs"]["maxMs"], 120.0);
+        assert_eq!(report["stages"]["captureMs"]["p50Ms"], 20.0);
+
+        let table = format_perf_table(&json!({
+            "matched": 3,
+            "bytes": 512,
+            "budgetBytes": 1024,
+            "summary": [report]
+        }));
+        assert!(table.contains("core/api.request:preview.build"));
+        assert!(table.contains("66.7%"));
+        assert!(table.contains("200.0"));
+        assert!(table.contains("600.0"));
+    }
 }

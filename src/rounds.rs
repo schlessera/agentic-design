@@ -176,6 +176,7 @@ pub fn reserve(
 }
 
 pub fn materialize(store: &Store, snapshot: &Task, ids: &[String]) -> Result<()> {
+    let mut tasks = Vec::new();
     for key in ids {
         let r = snapshot.revision(key)?;
         if r.status != RevisionStatus::Draft {
@@ -186,20 +187,47 @@ pub fn materialize(store: &Store, snapshot: &Task, ids: &[String]) -> Result<()>
             continue;
         }
         let base = snapshot.revision(r.parent.as_deref().context("Missing parent")?)?;
+        let base_snapshot = store.snapshot(snapshot, base);
+        let scope = r.working_copy.as_ref().and_then(|c| c.scope.as_ref());
+        tasks.push((dest, base_snapshot, scope));
+    }
+    let materialize_one = |(dest, base_snapshot, scope): &(
+        PathBuf,
+        PathBuf,
+        Option<&crate::scope::Scope>,
+    )|
+     -> Result<()> {
         let dir = dest.parent().unwrap();
         fs::create_dir_all(dir)?;
         let temp = tempfile::tempdir_in(dir)?;
         let staged = temp.path().join("source");
-        source::project(
-            &store.snapshot(snapshot, base),
-            &staged,
-            r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
-        )?;
-        if let Err(e) = fs::rename(staged, &dest)
+        source::project(base_snapshot, &staged, *scope)?;
+        if let Err(e) = fs::rename(staged, dest)
             && !dest.is_dir()
         {
             return Err(e.into());
         }
+        Ok(())
+    };
+    if tasks.len() <= 1 {
+        for item in &tasks {
+            materialize_one(item)?;
+        }
+        return Ok(());
+    }
+    let req_id = crate::logs::request_id();
+    let results: Vec<Result<()>> = std::thread::scope(|s| {
+        let handles: Vec<_> = tasks
+            .iter()
+            .map(|item| {
+                let req = req_id.clone();
+                s.spawn(move || crate::logs::scoped(req, || materialize_one(item)))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for res in results {
+        res?;
     }
     Ok(())
 }
@@ -212,14 +240,34 @@ pub fn replacements(
     ids: &[String],
     claim: Option<&str>,
 ) -> Result<Vec<Editor>> {
-    let mut ready = Vec::new();
+    let mut todo = Vec::new();
     for rid in ids {
         let r = task.revision(rid)?;
         if let Some(from) = replacement(store, task, r, claim) {
-            ready.push(copy_editor(store, task, r, claim, from)?);
+            todo.push((r, from));
         }
     }
-    Ok(ready)
+    if todo.len() <= 1 {
+        let mut ready = Vec::with_capacity(todo.len());
+        for (r, from) in todo {
+            ready.push(copy_editor(store, task, r, claim, from)?);
+        }
+        return Ok(ready);
+    }
+    let req_id = crate::logs::request_id();
+    let results: Vec<Result<Editor>> = std::thread::scope(|s| {
+        let handles: Vec<_> = todo
+            .into_iter()
+            .map(|(r, from)| {
+                let req = req_id.clone();
+                s.spawn(move || {
+                    crate::logs::scoped(req, || copy_editor(store, task, r, claim, from))
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    results.into_iter().collect()
 }
 
 /// The source for a new working copy, if this one cannot be continued.
