@@ -98,7 +98,7 @@ test('AC30 · refresh an open comparison together, retain exact feedback and iso
   await assert.rejects(sdk.call('direction.lock', { taskId, revisionId: a.id }), /checkout changed/i)
   let building = false
   let view
-  for (let i = 0; i < 300; i++) {
+  for (let i = 0; i < 6000; i++) {
     view = await sdk.call<Task & { refresh?: { status: string; stale: boolean } }>('task.get', { taskId })
     if (view.refresh?.status === 'building') {
       building = true
@@ -107,7 +107,7 @@ test('AC30 · refresh an open comparison together, retain exact feedback and iso
       assert.equal(current(view, '2a').id, a.id)
     }
     if (view.refresh?.status === 'ready') break
-    await delay(100)
+    await delay(5)
   }
   assert.ok(building)
   assert.ok(view)
