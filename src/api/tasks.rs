@@ -3,7 +3,7 @@
 use super::{Operation, Request, change, confirm};
 use crate::{
     dispatch,
-    model::{Task, arg},
+    model::{Task, arg, round_number},
     origin, portable, project, refresh,
     status::{EventStatus, OriginStatus},
     view,
@@ -219,7 +219,45 @@ fn resume(r: &mut Request, key: &str) -> Result<Value> {
     r.view(&r.store().resume(key, arg(r.input, "candidateId")?)?)
 }
 
+#[cfg_attr(test, allow(dead_code))]
+fn refresh_slot_count(task: &Task) -> usize {
+    let round = task
+        .revisions
+        .iter()
+        .filter(|rev| !rev.superseded)
+        .filter_map(|rev| round_number(&rev.label))
+        .max();
+    let locked_label = task
+        .locked_id
+        .as_deref()
+        .and_then(|key| task.revision(key).ok())
+        .map(|rev| rev.label.as_str());
+    let variations = task
+        .revisions
+        .iter()
+        .filter(|rev| {
+            rev.label != "Current"
+                && rev.role != "implementation"
+                && !rev.superseded
+                && (rev.visible() || rev.refreshed && rev.editable())
+                && (round_number(&rev.label) == round
+                    || locked_label == Some(rev.label.as_str())
+                    || task.pending_lock["revisionId"] == rev.id
+                    || task.pending_lock["replacementId"] == rev.id)
+        })
+        .count();
+    usize::from(task.baseline) + variations
+}
+
 fn refresh_task(r: &mut Request, task: &Task) -> Result<Value> {
+    #[cfg(not(test))]
+    if !task.standalone {
+        r.service.jobs.warmup_home(&r.store().home);
+        let slots = refresh_slot_count(task);
+        if slots > 1 {
+            r.service.jobs.warmup_slots(r.store(), task, slots);
+        }
+    }
     r.view(&refresh::update(
         r.store(),
         &r.service.jobs,

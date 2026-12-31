@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    ffi::OsStr,
+    collections::{HashMap, HashSet},
+    ffi::{OsStr, OsString},
     fmt, fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::{
@@ -36,6 +36,9 @@ const EVICTED: &str = ".evicted-";
 const SLOT_WAIT_BEFORE_SCALE: Duration = Duration::from_millis(2);
 const FAST_HOT_BUILD_MS: u64 = 280;
 const HOT_SLOT_WAIT_BUDGET: Duration = Duration::from_millis(750);
+const WARMING_SLOT_WAIT_BUDGET: Duration = Duration::from_millis(1500);
+const FRESH_HOT_ESTIMATE_MS: u64 = 180;
+const PRELOAD_HOT_ESTIMATE_MS: u64 = 190;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(600);
 
 #[derive(Debug)]
@@ -132,7 +135,14 @@ pub struct Ticket<'a> {
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        self.pool.inner.lock().unwrap().active.remove(&self.attempt);
+        let now_idle = {
+            let mut inner = self.pool.inner.lock().unwrap();
+            inner.active.remove(&self.attempt);
+            inner.active.is_empty()
+        };
+        if now_idle {
+            self.pool.ready.notify_all();
+        }
     }
 }
 
@@ -343,6 +353,28 @@ impl WorkerHandle {
     }
 }
 
+/// Ensures a pre-spawned worker is killed on any early exit unless transferred
+/// into `Slot::worker`.
+struct WorkerGuard(Option<Arc<WorkerHandle>>);
+
+impl WorkerGuard {
+    fn as_ref(&self) -> Option<&Arc<WorkerHandle>> {
+        self.0.as_ref()
+    }
+
+    fn take(&mut self) -> Option<Arc<WorkerHandle>> {
+        self.0.take()
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            worker.kill();
+        }
+    }
+}
+
 struct Slot {
     dir: PathBuf,
     src: PathBuf,
@@ -389,6 +421,7 @@ struct SlotEntry {
 
 struct PoolInner {
     slots: HashMap<String, Vec<SlotEntry>>,
+    hot_waiters: HashMap<String, usize>,
     active: HashMap<String, Arc<Cancel>>,
     installing_deps: HashSet<String>,
     snapshots: Vec<thread::JoinHandle<()>>,
@@ -408,6 +441,7 @@ impl Default for BuildPool {
         Self {
             inner: Mutex::new(PoolInner {
                 slots: HashMap::new(),
+                hot_waiters: HashMap::new(),
                 active: HashMap::new(),
                 installing_deps: HashSet::new(),
                 snapshots: Vec::new(),
@@ -481,6 +515,10 @@ impl BuildPool {
         for handle in handles {
             let _ = handle.join();
         }
+    }
+
+    fn is_snapshotting(&self, deps_fp: &str) -> bool {
+        self.snapshotting.0.lock().unwrap().contains(deps_fp)
     }
 
     fn wait_deps_snapshot(
@@ -560,13 +598,6 @@ impl BuildPool {
             return;
         };
 
-        if !has_cached_deps(&cache_root, &deps_fp)
-            && self
-                .wait_deps_snapshot(&deps_fp, None, Some(pool_gen))
-                .is_err()
-        {
-            return;
-        }
         if aborted() {
             return;
         }
@@ -642,10 +673,17 @@ impl BuildPool {
         }
         mark_used(&ws_dir);
 
+        // Start Node booting immediately so V8 startup overlaps with tree sync
+        // and any in-flight deps snapshot or cache symlink restoration.
+        slot.reset_worker();
+        let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
+            return;
+        };
+        let mut worker_guard = WorkerGuard(Some(worker));
+
         let previous = std::mem::take(&mut slot.synced);
         let Ok((synced, _)) = sync_tree(&snap_root, &slot.src, scope, &previous, keep_generated)
         else {
-            slot.reset_worker();
             return;
         };
         slot.synced = synced;
@@ -657,61 +695,65 @@ impl BuildPool {
         let deps_marker = slot.dir.join(".deps-ready");
         let symlink_marker = slot.dir.join(".deps-symlinked");
         let mut deps_ready = slot_deps_ready(&cache_root, &slot.dir, &slot.src, &deps_fp);
-        if !deps_ready
-            && let Some(kind) = restore_deps_from_cache_or_peer(
+        if !deps_ready {
+            if !has_cached_deps(&cache_root, &deps_fp)
+                && self
+                    .wait_deps_snapshot(&deps_fp, None, Some(pool_gen))
+                    .is_err()
+            {
+                return;
+            }
+            if aborted() {
+                return;
+            }
+            if let Some(kind) = restore_deps_from_cache_or_peer(
                 &cache_root,
                 &ws_dir,
                 &slot.dir,
                 &slot.src,
                 &deps_fp,
-            )
-        {
-            let marker_ok = match kind {
-                DepsRestore::FromCache => {
-                    fs::write(&symlink_marker, &deps_fp).is_ok()
-                        && fs::write(&deps_marker, &deps_fp).is_ok()
-                }
-                DepsRestore::FromPeer => {
-                    remove_if_exists(&symlink_marker).is_ok()
-                        && fs::write(&deps_marker, &deps_fp).is_ok()
-                }
-            };
-            deps_ready = marker_ok;
+            ) {
+                let marker_ok = match kind {
+                    DepsRestore::FromCache => {
+                        fs::write(&symlink_marker, &deps_fp).is_ok()
+                            && fs::write(&deps_marker, &deps_fp).is_ok()
+                    }
+                    DepsRestore::FromPeer => {
+                        remove_if_exists(&symlink_marker).is_ok()
+                            && fs::write(&deps_marker, &deps_fp).is_ok()
+                    }
+                };
+                deps_ready = marker_ok;
+            }
         }
         if aborted() {
             return;
         }
 
-        slot.reset_worker();
-        let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
-            return;
-        };
+        let worker_ref = worker_guard.as_ref().unwrap();
         if deps_ready {
             let Ok(warm) =
-                worker.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
+                worker_ref.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
             else {
-                worker.kill();
                 return;
             };
             if aborted() {
-                worker.kill();
                 return;
             }
-            slot.worker = Some(worker);
+            slot.worker = worker_guard.take();
             slot.worker_clean = false;
             slot.last_signature = Some(worker_sig);
             slot.unbuilt = SyncChanges::default();
-            release.hot_update = Some((warm, warm.then_some(30)));
+            release.hot_update = Some((warm, warm.then_some(PRELOAD_HOT_ESTIMATE_MS)));
         } else {
-            if worker
+            if worker_ref
                 .write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string())
                 .is_err()
                 || aborted()
             {
-                worker.kill();
                 return;
             }
-            slot.worker = Some(worker);
+            slot.worker = worker_guard.take();
             slot.worker_clean = true;
             slot.last_signature = Some(worker_sig);
             slot.unbuilt = SyncChanges::default();
@@ -756,17 +798,11 @@ impl BuildPool {
             return;
         };
 
-        if !has_cached_deps(&cache_root, &deps_fp)
-            && self
-                .wait_deps_snapshot(&deps_fp, None, Some(pool_gen))
-                .is_err()
-        {
-            return;
-        }
         if aborted() {
             return;
         }
         let has_deps_source = has_cached_deps(&cache_root, &deps_fp)
+            || self.is_snapshotting(&deps_fp)
             || find_peer_deps_slot(&cache_root, &ws_dir, Path::new(""), &deps_fp).is_some();
         if !has_deps_source {
             return;
@@ -774,6 +810,31 @@ impl BuildPool {
 
         let (to_warm, evicted) = {
             let mut inner = self.inner.lock().unwrap();
+            // When at least one hot slot already exists, debounce briefly and
+            // yield while foreground builds are active so background peer-slot
+            // preloads never contend with an immediate parallel build wave or
+            // warm edit; once foreground builds finish, peers warm immediately.
+            let has_hot = inner
+                .slots
+                .get(&ws_key)
+                .is_some_and(|list| list.iter().any(|e| e.hot));
+            #[cfg(not(test))]
+            if has_hot && !aborted() && inner.active.is_empty() {
+                let (guard, _) = self
+                    .ready
+                    .wait_timeout(inner, Duration::from_millis(25))
+                    .unwrap();
+                inner = guard;
+            }
+            if has_hot {
+                while !aborted() && !inner.active.is_empty() {
+                    let (guard, _) = self
+                        .ready
+                        .wait_timeout(inner, Duration::from_millis(25))
+                        .unwrap();
+                    inner = guard;
+                }
+            }
             if aborted() {
                 return;
             }
@@ -790,6 +851,9 @@ impl BuildPool {
                 {
                     drop(slot);
                     entry.busy = true;
+                    entry.warming = true;
+                    entry.hot = false;
+                    entry.last_build_ms = None;
                     targets.push((index, entry.slot.clone()));
                 }
             }
@@ -800,7 +864,7 @@ impl BuildPool {
                 list.push(SlotEntry {
                     busy: true,
                     hot: false,
-                    warming: false,
+                    warming: true,
                     last_build_ms: None,
                     slot: slot.clone(),
                 });
@@ -838,6 +902,7 @@ impl BuildPool {
                             entry.hot = hot;
                             entry.last_build_ms = ms;
                         }
+                        entry.warming = false;
                         entry.busy = false;
                     }
                     drop(inner);
@@ -861,11 +926,18 @@ impl BuildPool {
             }
             mark_used(&ws_dir);
 
+            // Spawn Node before syncing and waiting for deps snapshot so V8
+            // initialization runs concurrently with filesystem sync & snapshot.
+            slot.reset_worker();
+            let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
+                return;
+            };
+            let mut worker_guard = WorkerGuard(Some(worker));
+
             let previous = std::mem::take(&mut slot.synced);
             let Ok((synced, _)) =
                 sync_tree(&snap_root, &slot.src, scope, &previous, keep_generated)
             else {
-                slot.reset_worker();
                 return;
             };
             slot.synced = synced;
@@ -877,50 +949,55 @@ impl BuildPool {
             let deps_marker = slot.dir.join(".deps-ready");
             let symlink_marker = slot.dir.join(".deps-symlinked");
             let mut deps_ready = slot_deps_ready(&cache_root, &slot.dir, &slot.src, &deps_fp);
-            if !deps_ready
-                && let Some(kind) = restore_deps_from_cache_or_peer(
+            if !deps_ready {
+                if !has_cached_deps(&cache_root, &deps_fp)
+                    && self
+                        .wait_deps_snapshot(&deps_fp, None, Some(pool_gen))
+                        .is_err()
+                {
+                    return;
+                }
+                if aborted() {
+                    return;
+                }
+                if let Some(kind) = restore_deps_from_cache_or_peer(
                     &cache_root,
                     &ws_dir,
                     &slot.dir,
                     &slot.src,
                     &deps_fp,
-                )
-            {
-                let marker_ok = match kind {
-                    DepsRestore::FromCache => {
-                        fs::write(&symlink_marker, &deps_fp).is_ok()
-                            && fs::write(&deps_marker, &deps_fp).is_ok()
-                    }
-                    DepsRestore::FromPeer => {
-                        remove_if_exists(&symlink_marker).is_ok()
-                            && fs::write(&deps_marker, &deps_fp).is_ok()
-                    }
-                };
-                deps_ready = marker_ok;
+                ) {
+                    let marker_ok = match kind {
+                        DepsRestore::FromCache => {
+                            fs::write(&symlink_marker, &deps_fp).is_ok()
+                                && fs::write(&deps_marker, &deps_fp).is_ok()
+                        }
+                        DepsRestore::FromPeer => {
+                            remove_if_exists(&symlink_marker).is_ok()
+                                && fs::write(&deps_marker, &deps_fp).is_ok()
+                        }
+                    };
+                    deps_ready = marker_ok;
+                }
             }
             if !deps_ready || aborted() {
                 return;
             }
 
-            slot.reset_worker();
-            let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
-                return;
-            };
+            let worker_ref = worker_guard.as_ref().unwrap();
             let Ok(warm) =
-                worker.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
+                worker_ref.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
             else {
-                worker.kill();
                 return;
             };
             if aborted() {
-                worker.kill();
                 return;
             }
-            slot.worker = Some(worker);
+            slot.worker = worker_guard.take();
             slot.worker_clean = false;
             slot.last_signature = Some(worker_sig.clone());
             slot.unbuilt = SyncChanges::default();
-            release.hot_update = Some((warm, warm.then_some(30)));
+            release.hot_update = Some((warm, warm.then_some(PRELOAD_HOT_ESTIMATE_MS)));
             if aborted() {
                 slot.reset_worker();
                 release.hot_update = Some((false, None));
@@ -988,6 +1065,7 @@ impl BuildPool {
     /// can go. No build may be running.
     pub fn clear(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.ready.notify_all();
         self.snapshotting.1.notify_all();
         let warmups = std::mem::take(&mut self.inner.lock().unwrap().warmups);
         for handle in warmups {
@@ -996,6 +1074,7 @@ impl BuildPool {
         let (slots, snapshots, extra_warmups) = {
             let mut inner = self.inner.lock().unwrap();
             inner.installing_deps.clear();
+            inner.hot_waiters.clear();
             (
                 std::mem::take(&mut inner.slots),
                 std::mem::take(&mut inner.snapshots),
@@ -1062,35 +1141,72 @@ impl BuildPool {
                 "Service is shutting down"
             );
             cancel.check()?;
-            let list = inner.slots.entry(key.to_owned()).or_default();
-            // Priority 1: grab an idle hot slot immediately, preferring the fastest one.
-            if let Some((idx, _)) = list
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !e.busy && e.hot)
-                .min_by_key(|(_, e)| e.last_build_ms.unwrap_or(u64::MAX))
-            {
-                list[idx].busy = true;
-                let slot = list[idx].slot.clone();
-                drop(inner);
-                mark_used(&ws_dir);
-                return Ok((idx, slot));
-            }
-            // Priority 2: if a fast hot slot (e.g. warm 35ms Storybook / 100ms Histoire)
-            // is busy, or the sole slot is finishing its cold-task warmup, briefly wait
-            // for it rather than cold-booting a 1s+ peer worker.
-            let fast_hot_busy = list.iter().any(|e| {
-                e.busy && e.hot && e.last_build_ms.is_some_and(|ms| ms <= FAST_HOT_BUILD_MS)
-            });
-            let sole_slot_warming = list.len() == 1 && list[0].busy && list[0].warming;
-            if fast_hot_busy || sole_slot_warming {
-                let remaining = HOT_SLOT_WAIT_BUDGET.saturating_sub(wait_started.elapsed());
+            let (any_warming, fast_hot_count, min_hot_ms) = {
+                let list = inner.slots.entry(key.to_owned()).or_default();
+                // Priority 1: grab an idle hot slot immediately, preferring the fastest one.
+                if let Some((idx, _)) = list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| !e.busy && e.hot)
+                    .min_by_key(|(_, e)| e.last_build_ms.unwrap_or(u64::MAX))
+                {
+                    list[idx].busy = true;
+                    let slot = list[idx].slot.clone();
+                    drop(inner);
+                    mark_used(&ws_dir);
+                    return Ok((idx, slot));
+                }
+                let any_warming = list.iter().any(|e| e.busy && e.warming);
+                let mut fast_hot_count = 0usize;
+                let mut min_hot_ms = u64::MAX;
+                for e in list.iter() {
+                    if e.busy
+                        && e.hot
+                        && let Some(ms) = e.last_build_ms
+                        && ms <= FAST_HOT_BUILD_MS
+                    {
+                        fast_hot_count += 1;
+                        min_hot_ms = min_hot_ms.min(ms);
+                    }
+                }
+                (any_warming, fast_hot_count, min_hot_ms)
+            };
+            // Priority 2a: if any peer slot is actively warming (cold-task warmup or
+            // `warmup_slots` preloading peer workers), wait on `self.ready` so builds
+            // grab either a finishing hot slot or a newly-hot peer as soon as it lands.
+            if any_warming {
+                let remaining = WARMING_SLOT_WAIT_BUDGET.saturating_sub(wait_started.elapsed());
                 if !remaining.is_zero() {
                     let (guard, _) = self.ready.wait_timeout(inner, remaining).unwrap();
                     inner = guard;
                     continue;
                 }
             }
+            // Priority 2b: when fast hot slots are busy and no peer slots are warming,
+            // wait if our queued wave stays within HOT_SLOT_WAIT_BUDGET (750 ms) — still
+            // far faster than cold-booting a 1.5-2s Storybook/Histoire worker — while
+            // larger bursts on slower ~260ms slots scale out instead of serializing forever.
+            if fast_hot_count > 0 {
+                let existing_waiters = *inner.hot_waiters.get(key).unwrap_or(&0);
+                let waves = (existing_waiters + 1).div_ceil(fast_hot_count);
+                let projected_wait_ms = (waves as u64).saturating_mul(min_hot_ms);
+                let remaining = HOT_SLOT_WAIT_BUDGET.saturating_sub(wait_started.elapsed());
+                if projected_wait_ms <= HOT_SLOT_WAIT_BUDGET.as_millis() as u64
+                    && !remaining.is_zero()
+                {
+                    *inner.hot_waiters.entry(key.to_owned()).or_insert(0) += 1;
+                    let (guard, _) = self.ready.wait_timeout(inner, remaining).unwrap();
+                    inner = guard;
+                    if let Some(count) = inner.hot_waiters.get_mut(key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            inner.hot_waiters.remove(key);
+                        }
+                    }
+                    continue;
+                }
+            }
+            let list = inner.slots.entry(key.to_owned()).or_default();
             // Priority 3: grab any idle slot.
             for (idx, entry) in list.iter_mut().enumerate() {
                 if !entry.busy {
@@ -1430,7 +1546,7 @@ impl BuildPool {
             record_preview_exit(started, req.task_id, req.revision_id, true, None);
             let worker_ms = worker_started.elapsed().as_millis() as u64;
             let est_warm_ms = if fresh_worker {
-                worker_ms.min(180)
+                worker_ms.min(FRESH_HOT_ESTIMATE_MS)
             } else {
                 worker_ms
             };
@@ -1465,11 +1581,19 @@ impl BuildPool {
                                     self.state.1.notify_all();
                                 }
                             }
-                            let _done = SnapDone {
+                            let done = SnapDone {
                                 state: snap_state,
                                 fp: bg_fp.clone(),
                             };
-                            let _ = snapshot_deps_to_cache(&bg_cache, &bg_src, &bg_fp);
+                            let published =
+                                snapshot_deps_to_cache_without_evict(&bg_cache, &bg_src, &bg_fp)
+                                    .is_ok();
+                            // Wake waiting peer warmups/builds immediately once `.ready`
+                            // is published, before running LRU cache eviction.
+                            drop(done);
+                            if published {
+                                evict_deps_cache(&bg_cache.join("deps"), &bg_fp);
+                            }
                         }) {
                         Ok(handle) => {
                             let mut inner = self.inner.lock().unwrap();
@@ -1587,30 +1711,34 @@ fn is_config_path(rel: &Path) -> bool {
 }
 
 fn deps_fingerprint(snapshot: &Path, scope: Option<&Scope>, options: &Value) -> Result<String> {
-    fn walk(root: &Path, rel: &Path, scope: Option<&Scope>, sha: &mut Sha256) -> Result<()> {
-        let mut names = BTreeSet::new();
-        for entry in fs::read_dir(root.join(rel))? {
-            names.insert(entry?.file_name());
+    fn walk(cur_dir: &Path, rel: &Path, scope: Option<&Scope>, sha: &mut Sha256) -> Result<()> {
+        let mut entries: Vec<(OsString, fs::FileType)> = Vec::new();
+        for entry in fs::read_dir(cur_dir)? {
+            let entry = entry?;
+            entries.push((entry.file_name(), entry.file_type()?));
         }
-        for name in names {
-            let path = rel.join(&name);
-            if scope.is_some_and(|s| !s.includes(&path)) {
-                continue;
-            }
-            let full = root.join(&path);
-            let meta = fs::symlink_metadata(&full)?;
-            if meta.is_dir() {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (name, ft) in entries {
+            if ft.is_dir() {
                 if name == "node_modules" || name == ".git" {
                     continue;
                 }
-                walk(root, &path, scope, sha)?;
-            } else if meta.is_file()
+                let path = rel.join(&name);
+                if scope.is_some_and(|s| !s.includes(&path)) {
+                    continue;
+                }
+                walk(&cur_dir.join(&name), &path, scope, sha)?;
+            } else if ft.is_file()
                 && let Some(s) = name.to_str()
                 && is_deps_file(s)
             {
+                let path = rel.join(&name);
+                if scope.is_some_and(|s| !s.includes(&path)) {
+                    continue;
+                }
                 sha.update(path.as_os_str().as_encoded_bytes());
                 sha.update(b"\0");
-                let bytes = fs::read(&full)?;
+                let bytes = fs::read(cur_dir.join(&name))?;
                 sha.update((bytes.len() as u64).to_le_bytes());
                 sha.update(&bytes);
             }
@@ -1689,43 +1817,52 @@ fn remove_node_modules_dirs(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn clone_entry_rec(src: &Path, dst: &Path, intra_root_check: Option<&Path>) -> Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_symlink() {
-        let target = fs::read_link(src)?;
-        if target.is_absolute() && intra_root_check.is_some_and(|root| target.starts_with(root)) {
-            bail!(
-                "Absolute intra-slot symlink in node_modules: {}",
-                src.display()
-            );
-        }
-        symlink(&target, dst)?;
-        return Ok(());
+fn clone_symlink(src: &Path, dst: &Path, intra_root_check: Option<&Path>) -> Result<()> {
+    let target = fs::read_link(src)?;
+    if target.is_absolute() && intra_root_check.is_some_and(|root| target.starts_with(root)) {
+        bail!(
+            "Absolute intra-slot symlink in node_modules: {}",
+            src.display()
+        );
     }
-    if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            clone_entry_rec(&src.join(&name), &dst.join(&name), intra_root_check)?;
-        }
-        return Ok(());
+    symlink(&target, dst)?;
+    Ok(())
+}
+
+fn clone_file(src: &Path, dst: &Path) -> Result<()> {
+    if fs::hard_link(src, dst).is_err() {
+        fs::copy(src, dst)?;
     }
-    if meta.is_file() {
-        if fs::hard_link(src, dst).is_err() {
-            fs::copy(src, dst)?;
+    Ok(())
+}
+
+fn clone_dir_rec(src: &Path, dst: &Path, intra_root_check: Option<&Path>) -> Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let child_src = src.join(&name);
+        let child_dst = dst.join(&name);
+        let ft = entry.file_type()?;
+        if ft.is_file() {
+            clone_file(&child_src, &child_dst)?;
+        } else if ft.is_dir() {
+            fs::create_dir(&child_dst)?;
+            clone_dir_rec(&child_src, &child_dst, intra_root_check)?;
+        } else if ft.is_symlink() {
+            clone_symlink(&child_src, &child_dst, intra_root_check)?;
         }
-        return Ok(());
     }
     Ok(())
 }
 
 /// Fast parallel hardlink/symlink-preserving clone of a `node_modules` tree.
-/// Regular files are hardlinked (falling back to copy across filesystems);
-/// symlinks (such as `.bin/*` and workspace links) are recreated as symlinks.
+/// Uses `DirEntry::file_type()` (avoiding per-entry `lstat`), `fs::create_dir`,
+/// and dynamic directory work-stealing across top-level packages, `@scope/*`,
+/// `.pnpm/*`, and immediate package subdirectories so large packages never leave
+/// a single-threaded straggler tail.
 fn clone_node_modules_tree(src: &Path, dst: &Path, intra_root_check: Option<&Path>) -> Result<()> {
     fs::create_dir_all(dst)?;
-    let mut items: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut initial_dirs: Vec<(PathBuf, PathBuf, u8)> = Vec::new();
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -1735,53 +1872,107 @@ fn clone_node_modules_tree(src: &Path, dst: &Path, intra_root_check: Option<&Pat
         let child_src = src.join(&name);
         let child_dst = dst.join(&name);
         let ft = entry.file_type()?;
-        if ft.is_dir() && name.to_str().is_some_and(|s| s.starts_with('@')) {
-            fs::create_dir_all(&child_dst)?;
-            for sub in fs::read_dir(&child_src)? {
-                let sub = sub?;
-                let sub_name = sub.file_name();
-                items.push((child_src.join(&sub_name), child_dst.join(&sub_name)));
-            }
-        } else {
-            items.push((child_src, child_dst));
+        if ft.is_dir() {
+            fs::create_dir(&child_dst)?;
+            let expand_depth = if name == OsStr::new(".pnpm")
+                || name.to_str().is_some_and(|s| s.starts_with('@'))
+            {
+                2
+            } else {
+                1
+            };
+            initial_dirs.push((child_src, child_dst, expand_depth));
+        } else if ft.is_file() {
+            clone_file(&child_src, &child_dst)?;
+        } else if ft.is_symlink() {
+            clone_symlink(&child_src, &child_dst, intra_root_check)?;
         }
     }
-    if items.is_empty() {
+    if initial_dirs.is_empty() {
         return Ok(());
     }
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 8)
-        .min(items.len());
-    if workers <= 1 || items.len() < 8 {
-        for (s, d) in &items {
-            clone_entry_rec(s, d, intra_root_check)?;
+        .clamp(1, 8);
+    if workers <= 1 {
+        for (s, d, _) in &initial_dirs {
+            clone_dir_rec(s, d, intra_root_check)?;
         }
         return Ok(());
     }
-    let next = AtomicUsize::new(0);
+
+    let state = (Mutex::new((initial_dirs, 0usize)), Condvar::new());
     let aborted = AtomicBool::new(false);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
     thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {
+                let (lock, cvar) = &state;
                 loop {
-                    if aborted.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= items.len() {
-                        break;
-                    }
-                    let (s, d) = &items[idx];
-                    if let Err(err) = clone_entry_rec(s, d, intra_root_check) {
-                        aborted.store(true, Ordering::Relaxed);
-                        let mut guard = first_err.lock().unwrap();
-                        if guard.is_none() {
-                            *guard = Some(err);
+                    let work = {
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            if aborted.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Some(item) = guard.0.pop() {
+                                guard.1 += 1;
+                                break item;
+                            }
+                            if guard.1 == 0 {
+                                cvar.notify_all();
+                                return;
+                            }
+                            guard = cvar.wait(guard).unwrap();
                         }
-                        break;
+                    };
+                    let (cur_src, cur_dst, expand_depth) = work;
+                    let mut sub_dirs: Vec<(PathBuf, PathBuf, u8)> = Vec::new();
+                    let res = if expand_depth == 0 {
+                        clone_dir_rec(&cur_src, &cur_dst, intra_root_check)
+                    } else {
+                        (|| -> Result<()> {
+                            for entry in fs::read_dir(&cur_src)? {
+                                if aborted.load(Ordering::Relaxed) {
+                                    return Ok(());
+                                }
+                                let entry = entry?;
+                                let name = entry.file_name();
+                                let child_src = cur_src.join(&name);
+                                let child_dst = cur_dst.join(&name);
+                                let ft = entry.file_type()?;
+                                if ft.is_file() {
+                                    clone_file(&child_src, &child_dst)?;
+                                } else if ft.is_dir() {
+                                    fs::create_dir(&child_dst)?;
+                                    sub_dirs.push((child_src, child_dst, expand_depth - 1));
+                                } else if ft.is_symlink() {
+                                    clone_symlink(&child_src, &child_dst, intra_root_check)?;
+                                }
+                            }
+                            Ok(())
+                        })()
+                    };
+                    if let Err(err) = res {
+                        aborted.store(true, Ordering::Relaxed);
+                        let mut err_guard = first_err.lock().unwrap();
+                        if err_guard.is_none() {
+                            *err_guard = Some(err);
+                        }
+                        let mut guard = lock.lock().unwrap();
+                        guard.1 -= 1;
+                        cvar.notify_all();
+                        return;
+                    }
+                    let mut guard = lock.lock().unwrap();
+                    let pushed = !sub_dirs.is_empty();
+                    if pushed {
+                        guard.0.extend(sub_dirs);
+                    }
+                    guard.1 -= 1;
+                    if pushed || (guard.1 == 0 && guard.0.is_empty()) {
+                        cvar.notify_all();
                     }
                 }
             });
@@ -1843,7 +2034,7 @@ fn symlink_node_modules_tree(
         if ft.is_symlink() {
             preserve_nm_symlink(&child_src, &child_dst, cache_tree_root, dst_slot_src)?;
         } else if ft.is_dir() && name == OsStr::new(".bin") {
-            fs::create_dir_all(&child_dst)?;
+            fs::create_dir(&child_dst)?;
             for sub in fs::read_dir(&child_src)? {
                 let sub = sub?;
                 let sub_name = sub.file_name();
@@ -1861,7 +2052,7 @@ fn symlink_node_modules_tree(
                 }
             }
         } else if ft.is_dir() && name.to_str().is_some_and(|s| s.starts_with('@')) {
-            fs::create_dir_all(&child_dst)?;
+            fs::create_dir(&child_dst)?;
             for sub in fs::read_dir(&child_src)? {
                 let sub = sub?;
                 let sub_name = sub.file_name();
@@ -1897,59 +2088,71 @@ enum CacheSymlinkState {
 }
 
 fn inspect_nm_cache_symlinks(nm_dir: &Path, cache_root: &Path, deps_fp: &str) -> CacheSymlinkState {
+    let Ok(entries) = fs::read_dir(nm_dir) else {
+        return CacheSymlinkState::None;
+    };
     let deps_root = cache_root.join("deps");
-    let deps_root_abs = if deps_root.is_absolute() {
-        deps_root.clone()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&deps_root))
-            .unwrap_or_else(|_| deps_root.clone())
-    };
-    let deps_root_canon = deps_root.canonicalize().ok();
     let expected_tree = deps_cache_dir(cache_root, deps_fp).join("tree");
-    let expected_tree_abs = if expected_tree.is_absolute() {
-        expected_tree.clone()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&expected_tree))
-            .unwrap_or_else(|_| expected_tree.clone())
-    };
-    let expected_tree_canon = expected_tree.canonicalize().ok();
-
-    let is_under_deps = |target: &Path| {
-        target.starts_with(&deps_root_abs)
-            || deps_root_canon
-                .as_deref()
-                .is_some_and(|c| target.starts_with(c))
-    };
-    let is_under_expected = |target: &Path| {
-        target.starts_with(&expected_tree_abs)
-            || expected_tree_canon
-                .as_deref()
-                .is_some_and(|c| target.starts_with(c))
-    };
-    let check_link = |path: &Path| -> Option<CacheSymlinkState> {
+    // Resolve absolute/canonical paths lazily only if an absolute symlink is seen,
+    // avoiding `canonicalize()` syscalls on every warm build of real node_modules.
+    let mut resolved: Option<(PathBuf, Option<PathBuf>, PathBuf, Option<PathBuf>)> = None;
+    let mut check_link = |path: &Path| -> Option<CacheSymlinkState> {
         let target = fs::read_link(path).ok()?;
-        if !target.is_absolute() || !is_under_deps(&target) {
+        if !target.is_absolute() {
             return None;
         }
-        if is_under_expected(&target) && target.exists() {
+        let (deps_root_abs, deps_root_canon, expected_tree_abs, expected_tree_canon) = resolved
+            .get_or_insert_with(|| {
+                let cwd = if deps_root.is_absolute() && expected_tree.is_absolute() {
+                    None
+                } else {
+                    std::env::current_dir().ok()
+                };
+                let deps_abs = if deps_root.is_absolute() {
+                    deps_root.clone()
+                } else {
+                    cwd.as_ref()
+                        .map(|c| c.join(&deps_root))
+                        .unwrap_or_else(|| deps_root.clone())
+                };
+                let exp_abs = if expected_tree.is_absolute() {
+                    expected_tree.clone()
+                } else {
+                    cwd.as_ref()
+                        .map(|c| c.join(&expected_tree))
+                        .unwrap_or_else(|| expected_tree.clone())
+                };
+                (
+                    deps_abs,
+                    deps_root.canonicalize().ok(),
+                    exp_abs,
+                    expected_tree.canonicalize().ok(),
+                )
+            });
+        let under_deps = target.starts_with(deps_root_abs)
+            || deps_root_canon
+                .as_deref()
+                .is_some_and(|c| target.starts_with(c));
+        if !under_deps {
+            return None;
+        }
+        let under_expected = target.starts_with(expected_tree_abs)
+            || expected_tree_canon
+                .as_deref()
+                .is_some_and(|c| target.starts_with(c));
+        if under_expected && target.exists() {
             Some(CacheSymlinkState::Intact)
         } else {
             Some(CacheSymlinkState::Broken)
         }
     };
 
-    let Ok(entries) = fs::read_dir(nm_dir) else {
-        return CacheSymlinkState::None;
-    };
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        let path = entry.path();
         if ft.is_symlink() {
-            if let Some(state) = check_link(&path) {
+            if let Some(state) = check_link(&entry.path()) {
                 return state;
             }
         } else if ft.is_dir()
@@ -1958,7 +2161,7 @@ fn inspect_nm_cache_symlinks(nm_dir: &Path, cache_root: &Path, deps_fp: &str) ->
                 .to_str()
                 .is_some_and(|s| s.starts_with('@'))
         {
-            let Ok(subs) = fs::read_dir(&path) else {
+            let Ok(subs) = fs::read_dir(entry.path()) else {
                 continue;
             };
             for sub in subs.flatten() {
@@ -2160,7 +2363,11 @@ fn restore_deps_from_cache_or_peer(
     None
 }
 
-fn snapshot_deps_to_cache(cache_root: &Path, slot_src: &Path, deps_fp: &str) -> Result<()> {
+fn snapshot_deps_to_cache_without_evict(
+    cache_root: &Path,
+    slot_src: &Path,
+    deps_fp: &str,
+) -> Result<()> {
     let nm_dirs = find_node_modules_dirs(slot_src)?;
     if nm_dirs.is_empty() {
         return Ok(());
@@ -2203,7 +2410,13 @@ fn snapshot_deps_to_cache(cache_root: &Path, slot_src: &Path, deps_fp: &str) -> 
     } else {
         mark_used(&final_dir);
     }
-    evict_deps_cache(&deps_root, deps_fp);
+    Ok(())
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn snapshot_deps_to_cache(cache_root: &Path, slot_src: &Path, deps_fp: &str) -> Result<()> {
+    snapshot_deps_to_cache_without_evict(cache_root, slot_src, deps_fp)?;
+    evict_deps_cache(&cache_root.join("deps"), deps_fp);
     Ok(())
 }
 
@@ -2267,20 +2480,34 @@ struct FileSyncTask {
     dst_path: PathBuf,
     src_len: u64,
     src_mode: u32,
+    dst_exists: bool,
 }
 
 fn sync_one_file(task: &FileSyncTask) -> Result<bool> {
+    if !task.dst_exists {
+        crate::source::independent_copy(&task.src_path, &task.dst_path)?;
+        return Ok(true);
+    }
     // Compare content. Every attempt seals its own copy, so file
     // identity and times never prove that two snapshots match.
-    let same = fs::symlink_metadata(&task.dst_path).is_ok_and(|dst| {
-        dst.is_file()
-            && dst.len() == task.src_len
-            && (dst.permissions().mode() & 0o777) == task.src_mode
-    }) && crate::source::same_bytes(&task.src_path, &task.dst_path)?;
-    if same {
-        return Ok(false);
+    match fs::symlink_metadata(&task.dst_path) {
+        Ok(dst) => {
+            if dst.is_file()
+                && dst.len() == task.src_len
+                && (dst.permissions().mode() & 0o777) == task.src_mode
+                && crate::source::same_bytes(&task.src_path, &task.dst_path)?
+            {
+                return Ok(false);
+            }
+            if dst.is_dir() {
+                fs::remove_dir_all(&task.dst_path)?;
+            } else {
+                fs::remove_file(&task.dst_path)?;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
-    remove_if_exists(&task.dst_path)?;
     crate::source::independent_copy(&task.src_path, &task.dst_path)?;
     Ok(true)
 }
@@ -2315,61 +2542,76 @@ fn sync_tree(
     ) -> Result<()> {
         let src_dir = src_root.join(rel);
         let dst_dir = dst_root.join(rel);
-        fs::create_dir_all(&dst_dir)?;
 
-        let mut src_names = BTreeSet::new();
+        let mut src_entries: Vec<(OsString, fs::FileType)> = Vec::new();
         for entry in fs::read_dir(&src_dir)? {
             let entry = entry?;
-            let path = rel.join(entry.file_name());
+            let fname = entry.file_name();
+            let path = rel.join(&fname);
             if scope.is_some_and(|s| !s.includes(&path)) {
                 continue;
             }
             crate::source::check_path(&path)?;
-            src_names.insert(entry.file_name());
+            src_entries.push((fname, entry.file_type()?));
         }
+        src_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-        // Remove any files or dirs in dst_dir that are not in the projected snapshot
-        // (preserving installed node_modules and bundler caches).
-        for entry in fs::read_dir(&dst_dir)? {
-            let entry = entry?;
-            let fname = entry.file_name();
-            if src_names.contains(&fname) {
-                continue;
-            }
-            let rel_path = rel.join(&fname);
-            if fname.to_str().is_some_and(is_preserved_name)
-                || keep_generated
-                    && !is_config_path(&rel_path)
-                    && !prev.iter().any(|path| path.starts_with(&rel_path))
-            {
-                continue;
-            }
-            let target = dst_dir.join(&fname);
-            if entry.file_type()?.is_dir() {
-                collect_deleted(&target, &rel_path, prev, deleted, config_changed);
-                fs::remove_dir_all(&target)?;
-            } else {
-                if prev.contains(&rel_path) {
-                    if is_config_path(&rel_path) {
-                        *config_changed = true;
+        // Read dst_dir directly; only create it when missing (skipping both
+        // `create_dir_all` on warm builds and `read_dir` on fresh directories).
+        let mut dst_existing: HashMap<OsString, bool> = HashMap::new();
+        match fs::read_dir(&dst_dir) {
+            Ok(entries) => {
+                // Remove any files or dirs in dst_dir that are not in the projected snapshot
+                // (preserving installed node_modules and bundler caches).
+                for entry in entries {
+                    let entry = entry?;
+                    let fname = entry.file_name();
+                    let is_dir = entry.file_type()?.is_dir();
+                    if src_entries
+                        .binary_search_by(|(name, _)| name.cmp(&fname))
+                        .is_ok()
+                    {
+                        dst_existing.insert(fname, is_dir);
+                        continue;
                     }
-                    if let Some(s) = rel_path.to_str() {
-                        deleted.push(s.to_owned());
+                    let rel_path = rel.join(&fname);
+                    if fname.to_str().is_some_and(is_preserved_name)
+                        || keep_generated
+                            && !is_config_path(&rel_path)
+                            && !prev.iter().any(|path| path.starts_with(&rel_path))
+                    {
+                        continue;
+                    }
+                    let target = dst_dir.join(&fname);
+                    if is_dir {
+                        collect_deleted(&target, &rel_path, prev, deleted, config_changed);
+                        fs::remove_dir_all(&target)?;
+                    } else {
+                        if prev.contains(&rel_path) {
+                            if is_config_path(&rel_path) {
+                                *config_changed = true;
+                            }
+                            if let Some(s) = rel_path.to_str() {
+                                deleted.push(s.to_owned());
+                            }
+                        }
+                        fs::remove_file(&target)?;
                     }
                 }
-                fs::remove_file(&target)?;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&dst_dir)?;
+            }
+            Err(e) => return Err(e.into()),
         }
 
-        for fname in src_names {
+        for (fname, src_ft) in src_entries {
             let rel_path = rel.join(&fname);
-            let src_path = src_root.join(&rel_path);
-            let dst_path = dst_root.join(&rel_path);
-            let src_meta = fs::symlink_metadata(&src_path)?;
-            if src_meta.is_dir() {
-                if let Ok(dm) = fs::symlink_metadata(&dst_path)
-                    && !dm.is_dir()
-                {
+            let src_path = src_dir.join(&fname);
+            let dst_path = dst_dir.join(&fname);
+            let dst_state = dst_existing.get(&fname).copied();
+            if src_ft.is_dir() {
+                if dst_state == Some(false) {
                     fs::remove_file(&dst_path)?;
                 }
                 visit(
@@ -2388,16 +2630,33 @@ fn sync_tree(
                 continue;
             }
 
-            if src_meta.is_symlink() {
+            if src_ft.is_symlink() {
                 let link = fs::read_link(&src_path)?;
                 ensure!(
                     link.is_relative() && src_path.canonicalize()?.starts_with(src_root),
                     "Link escapes the checkout: {}",
                     rel_path.display()
                 );
-                if fs::read_link(&dst_path).ok().as_ref() != Some(&link) {
-                    remove_if_exists(&dst_path)?;
-                    symlink(&link, &dst_path)?;
+                let link_changed = match dst_state {
+                    None => {
+                        symlink(&link, &dst_path)?;
+                        true
+                    }
+                    Some(is_dir) => {
+                        if fs::read_link(&dst_path).ok().as_ref() != Some(&link) {
+                            if is_dir {
+                                fs::remove_dir_all(&dst_path)?;
+                            } else {
+                                fs::remove_file(&dst_path)?;
+                            }
+                            symlink(&link, &dst_path)?;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if link_changed {
                     if is_config_path(&rel_path) {
                         *config_changed = true;
                     }
@@ -2410,10 +2669,11 @@ fn sync_tree(
             }
 
             ensure!(
-                src_meta.is_file(),
+                src_ft.is_file(),
                 "Expected a regular file: {}",
                 src_path.display()
             );
+            let src_meta = fs::symlink_metadata(&src_path)?;
             let src_mode = src_meta.permissions().mode() & 0o777;
             new_synced.insert(rel_path.clone());
             file_tasks.push(FileSyncTask {
@@ -2422,6 +2682,7 @@ fn sync_tree(
                 dst_path,
                 src_len: src_meta.len(),
                 src_mode,
+                dst_exists: dst_state.is_some(),
             });
         }
         Ok(())
@@ -3176,5 +3437,307 @@ mod tests {
         }
         pool.clear();
         assert!(pool.inner.lock().unwrap().slots.is_empty());
+    }
+
+    #[test]
+    fn snapshot_deps_parallel_clones_pnpm_scoped_deep_trees_and_rejects_intra_slot_links() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let slot_src = tmp.path().join("ws/slot-0/src");
+        let nm = slot_src.join("node_modules");
+
+        // Build a large synthetic node_modules tree exercising @scope/*, .pnpm/*,
+        // deep nested subdirs, hardlinks, relative symlinks, and skipped bundler caches.
+        for i in 0..24 {
+            let pkg = nm.join(format!("pkg-{i:02}/dist/chunks"));
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(pkg.join("index.js"), format!("export const p = {i}\n")).unwrap();
+        }
+        for i in 0..12 {
+            let scoped = nm.join(format!("@ui/comp-{i:02}/esm"));
+            fs::create_dir_all(&scoped).unwrap();
+            fs::write(scoped.join("mod.js"), format!("export const s = {i}\n")).unwrap();
+        }
+        for i in 0..8 {
+            let pnpm_pkg = nm.join(format!(".pnpm/dep-{i}@1.0.0/node_modules/dep-{i}/lib"));
+            fs::create_dir_all(&pnpm_pkg).unwrap();
+            fs::write(pnpm_pkg.join("entry.js"), format!("export const d = {i}\n")).unwrap();
+        }
+        fs::create_dir_all(nm.join(".vite")).unwrap();
+        fs::write(nm.join(".vite/skip.js"), "ignored").unwrap();
+        fs::create_dir_all(nm.join(".bin")).unwrap();
+        symlink("../pkg-00/dist/chunks/index.js", nm.join(".bin/pkg0")).unwrap();
+
+        snapshot_deps_to_cache(&cache, &slot_src, "fp-parallel").unwrap();
+        assert!(has_cached_deps(&cache, "fp-parallel"));
+
+        let tree_nm = deps_cache_dir(&cache, "fp-parallel").join("tree/node_modules");
+        assert!(!tree_nm.join(".vite").exists());
+        assert_eq!(
+            fs::read_link(tree_nm.join(".bin/pkg0")).unwrap(),
+            PathBuf::from("../pkg-00/dist/chunks/index.js")
+        );
+        // Hardlink preservation across top-level, @scope, and .pnpm trees.
+        assert_eq!(
+            fs::metadata(nm.join("pkg-23/dist/chunks/index.js"))
+                .unwrap()
+                .ino(),
+            fs::metadata(tree_nm.join("pkg-23/dist/chunks/index.js"))
+                .unwrap()
+                .ino(),
+        );
+        assert_eq!(
+            fs::metadata(nm.join("@ui/comp-11/esm/mod.js"))
+                .unwrap()
+                .ino(),
+            fs::metadata(tree_nm.join("@ui/comp-11/esm/mod.js"))
+                .unwrap()
+                .ino(),
+        );
+        assert_eq!(
+            fs::metadata(nm.join(".pnpm/dep-7@1.0.0/node_modules/dep-7/lib/entry.js"))
+                .unwrap()
+                .ino(),
+            fs::metadata(tree_nm.join(".pnpm/dep-7@1.0.0/node_modules/dep-7/lib/entry.js"))
+                .unwrap()
+                .ino(),
+        );
+
+        // Absolute intra-slot symlink must still be rejected cleanly under parallel workers.
+        let bad_slot = tmp.path().join("ws/slot-bad/src");
+        fs::create_dir_all(bad_slot.join("node_modules/bad-pkg")).unwrap();
+        fs::write(bad_slot.join("local.js"), "local").unwrap();
+        let bad_abs = bad_slot.canonicalize().unwrap().join("local.js");
+        symlink(&bad_abs, bad_slot.join("node_modules/bad-pkg/link.js")).unwrap();
+        let err = snapshot_deps_to_cache(&cache, &bad_slot, "fp-bad").unwrap_err();
+        assert!(err.to_string().contains("Absolute intra-slot symlink"));
+        assert!(!has_cached_deps(&cache, "fp-bad"));
+    }
+
+    #[test]
+    fn acquire_slot_distributes_hot_peers_waits_for_warming_and_scales_slow_bursts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let pool = BuildPool::default();
+        let ws_dir = cache.join("workspaces/hot-key");
+        fs::create_dir_all(&ws_dir).unwrap();
+
+        // Case 1: 4 idle hot slots -> 4 concurrent acquisitions distribute across slots 0..3.
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            let list = inner.slots.entry("hot-key".to_owned()).or_default();
+            for i in 0..4 {
+                let dir = ws_dir.join(format!("slot-{i}"));
+                fs::create_dir_all(dir.join("src")).unwrap();
+                list.push(SlotEntry {
+                    busy: false,
+                    hot: true,
+                    warming: false,
+                    last_build_ms: Some(40 + i as u64 * 10),
+                    slot: Arc::new(Mutex::new(Slot::new(dir))),
+                });
+            }
+        }
+        let ticket = pool.ticket("par-4");
+        let mut acquired = Vec::new();
+        for _ in 0..4 {
+            let (idx, _) = pool
+                .acquire_slot(&cache, "hot-key", &ticket.cancel)
+                .unwrap();
+            acquired.push(idx);
+        }
+        assert_eq!(acquired, vec![0, 1, 2, 3]);
+        drop(ticket);
+
+        // Case 2: slot-0 hot & busy, slot-1..2 actively warming -> waiter grabs newly-hot
+        // peer slot-1 as soon as warming completes instead of creating a cold slot.
+        let warm_key = "warm-key";
+        let warm_ws = cache.join("workspaces").join(warm_key);
+        fs::create_dir_all(&warm_ws).unwrap();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            let list = inner.slots.entry(warm_key.to_owned()).or_default();
+            for i in 0..3 {
+                let dir = warm_ws.join(format!("slot-{i}"));
+                fs::create_dir_all(dir.join("src")).unwrap();
+                list.push(SlotEntry {
+                    busy: true,
+                    hot: i == 0,
+                    warming: i > 0,
+                    last_build_ms: (i == 0).then_some(150),
+                    slot: Arc::new(Mutex::new(Slot::new(dir))),
+                });
+            }
+        }
+        let t_warm = pool.ticket("wait-warm");
+        let got_idx = thread::scope(|s| {
+            let handle = s.spawn(|| {
+                pool.acquire_slot(&cache, warm_key, &t_warm.cancel)
+                    .unwrap()
+                    .0
+            });
+            thread::sleep(Duration::from_millis(25));
+            {
+                let mut inner = pool.inner.lock().unwrap();
+                let list = inner.slots.get_mut(warm_key).unwrap();
+                // Still only 3 slots: waiter did not scale a 4th cold slot while peers warmed.
+                assert_eq!(list.len(), 3);
+                list[1].warming = false;
+                list[1].hot = true;
+                list[1].last_build_ms = Some(PRELOAD_HOT_ESTIMATE_MS);
+                list[1].busy = false;
+            }
+            pool.ready.notify_all();
+            handle.join().unwrap()
+        });
+        assert_eq!(got_idx, 1);
+        drop(t_warm);
+
+        // Case 3: sole hot slot with 260ms build time and NO warming peers ->
+        // first two waiters stay within HOT_SLOT_WAIT_BUDGET (260ms, 520ms <= 750ms)
+        // while the third waiter (780ms > 750ms) scales out to slot-1.
+        let scale_key = "scale-key";
+        let scale_ws = cache.join("workspaces").join(scale_key);
+        fs::create_dir_all(scale_ws.join("slot-0/src")).unwrap();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner
+                .slots
+                .entry(scale_key.to_owned())
+                .or_default()
+                .push(SlotEntry {
+                    busy: true,
+                    hot: true,
+                    warming: false,
+                    last_build_ms: Some(260),
+                    slot: Arc::new(Mutex::new(Slot::new(scale_ws.join("slot-0")))),
+                });
+        }
+        let t1 = pool.ticket("w1");
+        let t2 = pool.ticket("w2");
+        let t3 = pool.ticket("w3");
+        let (idx1, idx2, idx3) = thread::scope(|s| {
+            let h1 = s.spawn(|| pool.acquire_slot(&cache, scale_key, &t1.cancel).unwrap().0);
+            let h2 = s.spawn(|| pool.acquire_slot(&cache, scale_key, &t2.cancel).unwrap().0);
+            // Wait until w1 and w2 both enter hot_waiters.
+            for _ in 0..100 {
+                if *pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .hot_waiters
+                    .get(scale_key)
+                    .unwrap_or(&0)
+                    >= 2
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            let h3 = s.spawn(|| pool.acquire_slot(&cache, scale_key, &t3.cancel).unwrap().0);
+            // w3 (3 * 260 = 780ms > 750ms) must scale out quickly to slot-1.
+            let idx3 = h3.join().unwrap();
+            assert_eq!(idx3, 1);
+            // Release slot-0 twice so w1 and w2 acquire hot slot-0.
+            {
+                let mut inner = pool.inner.lock().unwrap();
+                inner.slots.get_mut(scale_key).unwrap()[0].busy = false;
+            }
+            pool.ready.notify_all();
+            let mut acquired_one = false;
+            for _ in 0..100 {
+                let busy = pool.inner.lock().unwrap().slots.get(scale_key).unwrap()[0].busy;
+                if busy {
+                    acquired_one = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(acquired_one);
+            {
+                let mut inner = pool.inner.lock().unwrap();
+                inner.slots.get_mut(scale_key).unwrap()[0].busy = false;
+            }
+            pool.ready.notify_all();
+            let idx1 = h1.join().unwrap();
+            let idx2 = h2.join().unwrap();
+            (idx1, idx2, idx3)
+        });
+        assert_eq!((idx1, idx2, idx3), (0, 0, 1));
+        assert!(pool.inner.lock().unwrap().hot_waiters.is_empty());
+        drop(t1);
+        drop(t2);
+        drop(t3);
+    }
+
+    #[test]
+    fn warmup_slots_waits_for_in_flight_deps_snapshot_and_clears_warming_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cache = home.join("cache");
+        let checkout = tmp.path().join("repo");
+        let snapshot = tmp.path().join("snap");
+        fs::create_dir_all(snapshot.join("src")).unwrap();
+        fs::write(snapshot.join("package.json"), r#"{"name":"snap-demo"}"#).unwrap();
+        fs::write(snapshot.join("src/App.jsx"), "export default 1\n").unwrap();
+
+        let donor = tmp.path().join("donor");
+        fs::create_dir_all(donor.join("node_modules/react")).unwrap();
+        fs::write(donor.join("node_modules/react/index.js"), "export {}\n").unwrap();
+
+        let options = json!({"explorer": "app"});
+        let ws_key = workspace_key(&checkout, None, &options);
+        let deps_fp = deps_fingerprint(&snapshot, None, &options).unwrap();
+
+        let pool = BuildPool::default();
+        // Simulate an in-flight deps-snapshot from cold build #1.
+        pool.snapshotting.0.lock().unwrap().insert(deps_fp.clone());
+
+        thread::scope(|s| {
+            let warm_handle = s.spawn(|| {
+                pool.warmup_slots(&home, &checkout, &snapshot, None, "auto", &options, 2);
+            });
+            // Wait briefly so warmup_slots registers the warming slots before snapshot finishes.
+            let mut saw_warming = false;
+            for _ in 0..100 {
+                if pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .slots
+                    .get(&ws_key)
+                    .is_some_and(|list| list.len() == 2 && list.iter().all(|e| e.warming && e.busy))
+                {
+                    saw_warming = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                saw_warming,
+                "warmup_slots should mark created slots warming=true while awaiting snapshot"
+            );
+
+            // Publish the deps cache and wake wait_deps_snapshot.
+            snapshot_deps_to_cache(&cache, &donor, &deps_fp).unwrap();
+            pool.snapshotting.0.lock().unwrap().remove(&deps_fp);
+            pool.snapshotting.1.notify_all();
+            warm_handle.join().unwrap();
+        });
+
+        {
+            let inner = pool.inner.lock().unwrap();
+            let list = inner.slots.get(&ws_key).unwrap();
+            assert_eq!(list.len(), 2);
+            for entry in list {
+                assert!(!entry.busy);
+                assert!(!entry.warming);
+                let slot = entry.slot.lock().unwrap();
+                assert!(slot_deps_ready(&cache, &slot.dir, &slot.src, &deps_fp));
+                assert!(slot.worker.is_some());
+            }
+        }
+        pool.clear();
     }
 }

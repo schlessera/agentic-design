@@ -335,7 +335,12 @@ impl Jobs {
                 break (child.wait()?, Some("timeout"));
             }
             std::thread::sleep(Duration::from_millis(poll_ms));
-            poll_ms = (poll_ms * 2).min(50);
+            let max_poll = if start.elapsed() < Duration::from_millis(500) {
+                10
+            } else {
+                50
+            };
+            poll_ms = (poll_ms * 2).min(max_poll);
         };
         self.running.lock().unwrap().remove(&process_key);
         drop(output);
@@ -572,6 +577,10 @@ impl Jobs {
         folder: &Path,
         target: Option<&crate::offload::Target>,
     ) -> Result<(Revision, Value)> {
+        // Warm up Chromium immediately so browser startup overlaps with sealing,
+        // diffing, validation, and preview bundling.
+        self.renders.set_home(&store.home);
+        self.renders.warmup();
         fs::create_dir(folder)?;
         let attempt = r.attempt.as_ref().unwrap();
         let archive = store.root(t).join(attempt);
@@ -583,55 +592,94 @@ impl Jobs {
             .join(r.base_id.as_ref().unwrap_or(&current.id))
             .join("source");
         store.seal(t, r, &snapshot)?;
-        let mut diff = None;
-        if r.id != current.id {
-            if !t.standalone {
-                source::check_submodules(&store.manifest(t), &base, &snapshot)?;
-            }
-            let writable = if r.role == "implementation" {
-                Some(t.implementation["scope"].clone())
-            } else {
-                crate::write_scope::exploration(&base, t)?
-            };
-            if let Some(scope) = writable {
-                crate::write_scope::validate(&base, &snapshot, &scope)?;
-            }
-            let path = archive.join("changes.patch");
-            source::diff(&base, &snapshot, &path)?;
-            if let Some(rejected) = &r.rejected_digest {
-                ensure!(
-                    &source::digest(&path)? != rejected,
-                    "The rejected draft is unchanged. Edit the new correction directory {} before building again.",
-                    store.working_copy(t, r).display()
-                );
-            }
-            diff = Some(path);
-        }
-        let scope = crate::packages::plan(t, &snapshot);
-        if target.is_some() {
-            for previous in [
-                t.input_scope.as_ref(),
-                r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                ensure!(
-                    scope.as_ref() == Some(previous),
-                    "Server preview scope changed. Review dependencies and reopen with options.fullProject to send a broader project."
-                );
-            }
-        }
-        let options = build_options(t, &snapshot, scope.as_ref())?;
-        let site = folder.join("site");
         let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
             .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
-        // Warm up Chromium in parallel while the preview bundle builds.
-        self.renders.set_home(&store.home);
-        self.renders.warmup();
-        let use_warm_pool = target.is_none()
-            && adapter == "adapters/explorers/build.ts"
-            && crate::policy::execution_for_source(store, &t.id, &snapshot)? == "native";
+        let check_warm_pool = target.is_none() && adapter == "adapters/explorers/build.ts";
+        let plan_and_options = || -> Result<(Option<crate::scope::Scope>, Value, bool)> {
+            let scope = crate::packages::plan(t, &snapshot);
+            if target.is_some() {
+                for previous in [
+                    t.input_scope.as_ref(),
+                    r.working_copy.as_ref().and_then(|c| c.scope.as_ref()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    ensure!(
+                        scope.as_ref() == Some(previous),
+                        "Server preview scope changed. Review dependencies and reopen with options.fullProject to send a broader project."
+                    );
+                }
+            }
+            let options = build_options(t, &snapshot, scope.as_ref())?;
+            let use_warm_pool = check_warm_pool
+                && crate::policy::execution_for_source(store, &t.id, &snapshot)? == "native";
+            Ok((scope, options, use_warm_pool))
+        };
+        let (diff, scope, options, use_warm_pool) = if r.id != current.id {
+            let diff_path = archive.join("changes.patch");
+            let req_id = crate::logs::request_id();
+            let (submodules_res, scope_val_res, diff_res, plan_res) = std::thread::scope(|s| {
+                let diff_req_id = req_id.clone();
+                let diff_path_ref = &diff_path;
+                let base_ref = &base;
+                let snapshot_ref = &snapshot;
+                let diff_handle = s.spawn(move || -> Result<()> {
+                    crate::logs::scoped(diff_req_id, || {
+                        source::diff(base_ref, snapshot_ref, diff_path_ref)?;
+                        if let Some(rejected) = &r.rejected_digest {
+                            ensure!(
+                                &source::digest(diff_path_ref)? != rejected,
+                                "The rejected draft is unchanged. Edit the new correction directory {} before building again.",
+                                store.working_copy(t, r).display()
+                            );
+                        }
+                        Ok(())
+                    })
+                });
+                let submodules_res = if !t.standalone {
+                    source::check_submodules(&store.manifest(t), &base, &snapshot)
+                } else {
+                    Ok(())
+                };
+                let writable_res = if r.role == "implementation" {
+                    Ok(Some(t.implementation["scope"].clone()))
+                } else {
+                    crate::write_scope::exploration(&base, t)
+                };
+                let (scope_val_res, plan_res) = match writable_res {
+                    Ok(Some(write_scope)) => {
+                        let val_req_id = req_id.clone();
+                        let val_handle = s.spawn(move || -> Result<()> {
+                            crate::logs::scoped(val_req_id, || {
+                                crate::write_scope::validate(base_ref, snapshot_ref, &write_scope)
+                            })
+                        });
+                        let plan_res = plan_and_options();
+                        (val_handle.join().unwrap(), plan_res)
+                    }
+                    Ok(None) => (Ok(()), plan_and_options()),
+                    Err(err) => (Err(err), plan_and_options()),
+                };
+                let diff_res = diff_handle.join().unwrap();
+                (submodules_res, scope_val_res, diff_res, plan_res)
+            });
+            if let Err(err) = submodules_res {
+                let _ = fs::remove_file(&diff_path);
+                return Err(err);
+            }
+            if let Err(err) = scope_val_res {
+                let _ = fs::remove_file(&diff_path);
+                return Err(err);
+            }
+            diff_res?;
+            let (scope, options, use_warm_pool) = plan_res?;
+            (Some(diff_path), scope, options, use_warm_pool)
+        } else {
+            let (scope, options, use_warm_pool) = plan_and_options()?;
+            (None, scope, options, use_warm_pool)
+        };
+        let site = folder.join("site");
         let (result, execution) = if use_warm_pool {
             let ticket = self.builds.ticket(attempt);
             self.verify_active(store, t, r, false)?;
@@ -822,27 +870,50 @@ impl Jobs {
         if let Some(server) = &rev.build_server {
             reply["buildServer"] = json!(server);
         }
-        let mut shared_capture: Option<(String, PathBuf)> = None;
-        for (index, ((name, mut context), row)) in contexts.into_iter().zip(rows).enumerate() {
-            let url = arg(&row, "url")?;
+        let mut prepared = Vec::with_capacity(contexts.len());
+        let expected_prefix = store.preview_url(attempt, "");
+        for ((name, mut context), row) in contexts.into_iter().zip(rows) {
+            let url = arg(&row, "url")?.to_owned();
             let actual = url
-                .strip_prefix(&store.preview_url(attempt, ""))
+                .strip_prefix(&expected_prefix)
                 .context("Unexpected render origin")?;
             context["path"] = json!(route(actual)?);
             if let Some(features) = row["features"].as_array() {
                 context["features"] = json!(features);
             }
-            let (hash, image_path) = if same_view_capture {
-                if let Some(cached) = &shared_capture {
-                    cached.clone()
-                } else {
-                    let stored = store.put_image_path(t, &fs::read(tmp.path().join("0.png"))?)?;
-                    shared_capture = Some(stored.clone());
-                    stored
+            prepared.push((name, context, url));
+        }
+        let stored_images: Vec<(String, PathBuf)> = if same_view_capture {
+            let stored = store.put_image_path(t, &fs::read(tmp.path().join("0.png"))?)?;
+            vec![stored; prepared.len()]
+        } else if prepared.len() > 1 {
+            let tmp_dir = tmp.path();
+            std::thread::scope(|s| -> Result<Vec<(String, PathBuf)>> {
+                let handles: Vec<_> = (1..prepared.len())
+                    .map(|index| {
+                        s.spawn(move || {
+                            store
+                                .put_image_path(t, &fs::read(tmp_dir.join(format!("{index}.png")))?)
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(prepared.len());
+                out.push(store.put_image_path(t, &fs::read(tmp_dir.join("0.png"))?)?);
+                for h in handles {
+                    out.push(h.join().unwrap()?);
                 }
-            } else {
-                store.put_image_path(t, &fs::read(tmp.path().join(format!("{index}.png")))?)?
-            };
+                Ok(out)
+            })?
+        } else {
+            let mut out = Vec::with_capacity(prepared.len());
+            for index in 0..prepared.len() {
+                out.push(
+                    store.put_image_path(t, &fs::read(tmp.path().join(format!("{index}.png")))?)?,
+                );
+            }
+            out
+        };
+        for ((name, context, url), (hash, image_path)) in prepared.into_iter().zip(stored_images) {
             rev.observe("render", Some(hash))?;
             let obs = rev.observations.last_mut().unwrap();
             obs.context = context.as_object().cloned().unwrap_or_default();
@@ -927,18 +998,21 @@ impl Jobs {
             let (hash, path) = store.put_image_path(t, &bytes)?;
             Ok((hash, path, size))
         };
-        let unique_captures: Vec<(String, PathBuf, usize)> = if rendered.len() >= 4 {
+        let unique_captures: Vec<(String, PathBuf, usize)> = if rendered.len() >= 2 {
             let store_one = &store_one;
-            std::thread::scope(|s| {
+            std::thread::scope(|s| -> Result<Vec<(String, PathBuf, usize)>> {
                 let handles: Vec<_> = rendered
                     .iter()
                     .enumerate()
+                    .skip(1)
                     .map(|(index, row)| s.spawn(move || store_one(index, row)))
                     .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap())
-                    .collect::<Result<Vec<_>>>()
+                let mut out = Vec::with_capacity(rendered.len());
+                out.push(store_one(0, &rendered[0])?);
+                for h in handles {
+                    out.push(h.join().unwrap()?);
+                }
+                Ok(out)
             })?
         } else {
             rendered

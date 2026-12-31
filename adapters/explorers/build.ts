@@ -3,14 +3,16 @@ import { execFileSync } from 'node:child_process'
 import { printBuild, recordBuildTiming, runBuildCommand } from './commands.ts'
 import * as fast from './fast.ts'
 import {
-  buildHistoireFast,
+  AppBuildWorker,
   buildStorybookFast,
   buildTemporaryStorybookFast,
   buildViteAppFast,
   cleanEnv,
+  findInModules,
   type FileChanges,
   type WarmState,
 } from './fast.ts'
+import { buildHistoireFast, preloadHistoire } from './histoire-fast.ts'
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
 import { basename, delimiter, dirname, join, posix, relative, resolve, sep } from 'node:path'
@@ -279,9 +281,28 @@ async function buildRequestedStories(root: string, base: string, output: string,
   })
 }
 
+function histoireCatalogFromData(
+  index: { stories?: Array<{ id: string; title: string; relativePath: string; variants: Array<{ id: string; title: string }> }> },
+  options: Options,
+): Example[] {
+  return (index.stories ?? []).flatMap(story => story.variants.map(variant => {
+    const params = new URLSearchParams({ storyId: story.id, variantId: variant.id, nativeScroll: 'true' })
+    if (options.theme) params.set('designTheme', options.theme)
+    if (options.args && Object.keys(options.args).length) params.set('designArgs', JSON.stringify(options.args))
+    return {
+      id: story.id + '--' + variant.id,
+      storyId: story.id,
+      variantId: variant.id,
+      title: story.title + ' / ' + variant.title,
+      source: story.relativePath,
+      path: '/__sandbox.html?' + params,
+    }
+  }))
+}
+
 async function nativeHistoire(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
-  await buildHistoireFast(root, base, pkg, output, options, runtime.state, scopeChanges(runtime.changes, pkg.path), runtime.cacheDir)
-  return await histoireCatalog(output, options)
+  const serialized = await buildHistoireFast(root, base, pkg, output, options, runtime.state, scopeChanges(runtime.changes, pkg.path), runtime.cacheDir)
+  return serialized ? histoireCatalogFromData(serialized, options) : await histoireCatalog(output, options)
 }
 
 async function application(
@@ -294,8 +315,10 @@ async function application(
   isolateThread = false,
 ) {
   const prefix = nested ? '/__app/' : '/'
-  const files = await readdir(base)
-  if (files.includes('package.json') && [root, base].some(cwd => existsSync(join(cwd, 'node_modules/.bin/vite')))) {
+  if (
+    existsSync(join(base, 'package.json')) &&
+    (existsSync(join(root, 'node_modules/.bin/vite')) || (base !== root && existsSync(join(base, 'node_modules/.bin/vite'))))
+  ) {
     await buildViteAppFast(root, base, destination, prefix, {
       state: runtime.state,
       isolateThread,
@@ -303,6 +326,7 @@ async function application(
       cacheDir: runtime.cacheDir,
     })
   } else {
+    const files = await readdir(base)
     // A plain HTML project needs no package manager. Exclude project metadata
     // and dependencies instead of recursively publishing the checkout.
     await mkdir(destination, { recursive: true })
@@ -317,12 +341,20 @@ async function application(
   return prefix + 'index.html?view=screen' + (options.theme ? '&designTheme=' + encodeURIComponent(options.theme) : '')
 }
 
+const packageScreensCache = new WeakMap<Package, Record<string, unknown>>()
+
 // Only an explicit native route can claim that a component state has a
 // corresponding app screen. Keep route resolution inside its built app.
-async function appExamples(base: string, path: string): Promise<Example[]> {
-  if (!existsSync(join(base, 'package.json'))) return []
-  const manifest = JSON.parse(await readFile(join(base, 'package.json'), 'utf8'))
-  const entries = Object.entries(manifest.agenticDesign?.screens ?? {})
+async function appExamples(base: string, path: string, pkg?: Package): Promise<Example[]> {
+  let screens = pkg ? packageScreensCache.get(pkg) : undefined
+  if (!screens) {
+    if (!existsSync(join(base, 'package.json'))) return []
+    const manifest = JSON.parse(await readFile(join(base, 'package.json'), 'utf8'))
+    screens = (manifest.agenticDesign?.screens ?? {}) as Record<string, unknown>
+    if (pkg) packageScreensCache.set(pkg, screens)
+  }
+  const entries = Object.entries(screens)
+  if (!entries.length) return []
   return entries.map(([id, route]) => {
     if (typeof route !== 'string' || !/^[?#]/.test(route)) throw new Error('Use app query or hash routes for named screens')
     const url = new URL(path, 'http://preview.localhost')
@@ -393,13 +425,32 @@ export async function preload(
   }
   const { pkg, explorer } = resolveSelection(packages, options)
   const base = join(root, pkg.path)
+  const cacheDir = runtime.cacheDir ?? envCacheDir
+  if (explorer === 'histoire' && runtime.state) {
+    const state = runtime.state
+    const hstPromise = preloadHistoire(root, base, pkg, { ...options, explorer }, state, cacheDir)
+    let appPromise: Promise<void> | undefined
+    if (pkg.application && options.useApp !== false && !options.screen) {
+      const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
+      if (viteEntry) {
+        appPromise = (async () => {
+          if (!state.appWorker || !state.appWorker.isAlive()) {
+            state.appWorker = new AppBuildWorker()
+          }
+          await state.appWorker.preload(viteEntry, root, base, cacheDir)
+        })().catch(() => {})
+      }
+    }
+    const [warm] = await Promise.all([hstPromise, appPromise])
+    return Boolean(warm)
+  }
   return Boolean(await (fast as any).preloadExplorer?.(
     root,
     base,
     pkg,
     { ...options, explorer },
     runtime.state,
-    runtime.cacheDir ?? envCacheDir,
+    cacheDir,
   ))
 }
 
@@ -438,7 +489,7 @@ export async function build(
   prepare(root, settings?.prepare, effectiveRuntime)
   if (explorer === 'app') {
     const path = await application(root, base, output, false, options, effectiveRuntime, false)
-    const catalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path)]
+    const catalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path, pkg)]
     return { path: selectExample(catalog, story).path, explorer, framework: pkg.framework, catalog }
   }
 
@@ -500,7 +551,7 @@ export async function build(
     for (const row of catalog) row.screenPath = nativeScreen(row) ? row.path : row.path + '&designSimulation=settings'
     screenPath = selected.screenPath
   } else if (appPath) {
-    const steps = await appExamples(base, appPath)
+    const steps = await appExamples(base, appPath, pkg)
     for (const row of catalog) row.screenPath = steps.find(step => step.id === row.id)?.screenPath
     screenPath = selected.screenPath ?? appPath
   }

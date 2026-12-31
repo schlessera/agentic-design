@@ -13,12 +13,12 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
-    os::unix::fs::MetadataExt,
-    path::Path,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -183,10 +183,7 @@ pub fn inspect(store: &Store, task: &Task) -> Result<Value> {
 }
 
 fn checkout_branch(root: &Path) -> Result<String> {
-    match source::branch_fast(root) {
-        Some(branch) => Ok(branch),
-        None => crate::checkout::branch(root),
-    }
+    crate::checkout::branch(root)
 }
 
 enum RefreshInput<'a> {
@@ -362,6 +359,222 @@ fn active(task: &Task) -> Vec<&Revision> {
         .collect()
 }
 
+fn parse_hunk_range(token: &[u8], prefix: u8) -> Option<(usize, usize)> {
+    let rest = token.strip_prefix(&[prefix])?;
+    let text = std::str::from_utf8(rest).ok()?;
+    match text.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((text.parse().ok()?, 1)),
+    }
+}
+
+fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.strip_prefix(b"@@ ")?;
+    let end = rest.windows(3).position(|w| w == b" @@")?;
+    let header = &rest[..end];
+    let mut parts = header.split(|&b| b == b' ');
+    let old = parts.next()?;
+    let new = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (old_start, old_count) = parse_hunk_range(old, b'-')?;
+    let (new_start, new_count) = parse_hunk_range(new, b'+')?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn matches_diff_line(actual: &[u8], content: &[u8], has_nl: bool) -> bool {
+    if has_nl {
+        actual.len() == content.len() + 1
+            && actual.ends_with(b"\n")
+            && &actual[..content.len()] == content
+    } else {
+        actual == content
+    }
+}
+
+// Fast-path exact unified-diff replay for standard text edits to existing
+// regular files. Returns Ok(false) without mutating `dest` on any binary
+// patch, mode/file lifecycle change, symlink, offset, or conflict so callers
+// fall back cleanly to `git apply`.
+fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
+    if patch.is_empty() {
+        return Ok(false);
+    }
+    let trimmed = patch.strip_suffix(b"\n").unwrap_or(patch);
+    let lines: Vec<&[u8]> = trimmed.split(|&b| b == b'\n').collect();
+    if lines.is_empty() {
+        return Ok(false);
+    }
+    let canon_dest = dest.canonicalize()?;
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    let mut updates: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let Some(rest) = lines[i].strip_prefix(b"diff --git a/") else {
+            return Ok(false);
+        };
+        if rest.len() < 5 || !(rest.len() - 3).is_multiple_of(2) {
+            return Ok(false);
+        }
+        let half = (rest.len() - 3) / 2;
+        if &rest[half..half + 3] != b" b/" || rest[..half] != rest[half + 3..] {
+            return Ok(false);
+        }
+        let Ok(rel) = std::str::from_utf8(&rest[..half]) else {
+            return Ok(false);
+        };
+        if rel.is_empty()
+            || rel.contains(['\r', '\0', '\t', '"', '\\'])
+            || crate::checkout::validate_path(rel).is_err()
+            || !seen_paths.insert(rel.to_owned())
+        {
+            return Ok(false);
+        }
+        i += 1;
+
+        if let Some(index_line) = lines.get(i).and_then(|l| l.strip_prefix(b"index ")) {
+            if index_line.ends_with(b"\r") {
+                return Ok(false);
+            }
+            let parts: Vec<&[u8]> = index_line.split(|&b| b == b' ').collect();
+            match parts.as_slice() {
+                [_hashes] => {}
+                [_hashes, mode] if *mode == b"100644" || *mode == b"100755" => {}
+                _ => return Ok(false),
+            }
+            i += 1;
+        }
+
+        let expected_old = format!("--- a/{rel}");
+        let expected_new = format!("+++ b/{rel}");
+        if lines.get(i).copied() != Some(expected_old.as_bytes())
+            || lines.get(i + 1).copied() != Some(expected_new.as_bytes())
+        {
+            return Ok(false);
+        }
+        i += 2;
+
+        let target = dest.join(rel);
+        let meta = match fs::symlink_metadata(&target) {
+            Ok(m) if m.is_file() => m,
+            _ => return Ok(false),
+        };
+        if meta.permissions().mode() & 0o200 == 0 {
+            return Ok(false);
+        }
+        if target.canonicalize().ok().as_deref() != Some(canon_dest.join(rel).as_path()) {
+            return Ok(false);
+        }
+
+        let orig = fs::read(&target)?;
+        let orig_lines: Vec<&[u8]> = orig.split_inclusive(|&b| b == b'\n').collect();
+        let mut out = Vec::with_capacity(orig.len() + 64);
+        let mut orig_pos = 0usize;
+        let mut hunk_count = 0usize;
+
+        while i < lines.len() && !lines[i].starts_with(b"diff --git ") {
+            let Some((old_start, old_count, _new_start, new_count)) = parse_hunk_header(lines[i])
+            else {
+                return Ok(false);
+            };
+            let target_idx = if old_count == 0 {
+                old_start
+            } else {
+                match old_start.checked_sub(1) {
+                    Some(v) => v,
+                    None => return Ok(false),
+                }
+            };
+            if target_idx < orig_pos || target_idx > orig_lines.len() {
+                return Ok(false);
+            }
+            for line in &orig_lines[orig_pos..target_idx] {
+                out.extend_from_slice(line);
+            }
+            orig_pos = target_idx;
+            i += 1;
+
+            let mut seen_old = 0usize;
+            let mut seen_new = 0usize;
+            while seen_old < old_count || seen_new < new_count {
+                let Some(&raw_line) = lines.get(i) else {
+                    return Ok(false);
+                };
+                let Some(&tag) = raw_line.first() else {
+                    return Ok(false);
+                };
+                let content = &raw_line[1..];
+                i += 1;
+                let has_nl =
+                    if lines.get(i).copied() == Some(b"\\ No newline at end of file".as_slice()) {
+                        i += 1;
+                        false
+                    } else {
+                        true
+                    };
+                match tag {
+                    b' ' => {
+                        if orig_pos >= orig_lines.len()
+                            || !matches_diff_line(orig_lines[orig_pos], content, has_nl)
+                        {
+                            return Ok(false);
+                        }
+                        out.extend_from_slice(orig_lines[orig_pos]);
+                        orig_pos += 1;
+                        seen_old += 1;
+                        seen_new += 1;
+                    }
+                    b'-' => {
+                        if orig_pos >= orig_lines.len()
+                            || !matches_diff_line(orig_lines[orig_pos], content, has_nl)
+                        {
+                            return Ok(false);
+                        }
+                        orig_pos += 1;
+                        seen_old += 1;
+                    }
+                    b'+' => {
+                        out.extend_from_slice(content);
+                        if has_nl {
+                            out.push(b'\n');
+                        }
+                        seen_new += 1;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+            if seen_old != old_count || seen_new != new_count {
+                return Ok(false);
+            }
+            if let Some(&next_line) = lines.get(i)
+                && !next_line.starts_with(b"@@ ")
+                && !next_line.starts_with(b"diff --git ")
+            {
+                return Ok(false);
+            }
+            hunk_count += 1;
+        }
+
+        if hunk_count == 0 {
+            return Ok(false);
+        }
+        for line in &orig_lines[orig_pos..] {
+            out.extend_from_slice(line);
+        }
+        updates.push((target, out));
+    }
+
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    for (target, bytes) in updates {
+        fs::write(&target, &bytes)?;
+    }
+    Ok(true)
+}
+
 fn replay(
     store: &Store,
     task: &Task,
@@ -394,6 +607,11 @@ fn replay(
     let dest = store.working_copy(task, new);
     fs::create_dir(dest.parent().unwrap())?;
     source::copy_tree(&store.snapshot(task, &task.revisions[0]), &dest)?;
+    if let Ok(patch_bytes) = fs::read(&patch)
+        && try_apply_simple_patch(&dest, &patch_bytes)?
+    {
+        return Ok(());
+    }
     let out = Command::new("git")
         .current_dir(&dest)
         .env_remove("GIT_DIR")
@@ -594,6 +812,36 @@ fn rebuild(
         let mut built = results.into_inner().unwrap();
         built.sort_by_key(|(idx, _)| *idx);
         *next = built.into_iter().map(|(_, r)| r).collect();
+    } else if target.is_none() {
+        let manifest_write = std::thread::scope(|s| {
+            let manifest_ref = &manifest;
+            let manifest_tmp_ref = &manifest_tmp;
+            let writer = s.spawn(move || -> Result<()> {
+                let mut file = fs::File::create(manifest_tmp_ref)?;
+                file.write_all(&serde_json::to_vec(manifest_ref)?)?;
+                file.sync_all()?;
+                Ok(())
+            });
+            for r in next.iter_mut() {
+                let result = if r.refreshed {
+                    match task.revision(r.previous_id.as_ref().unwrap()) {
+                        Ok(old) => replay(store, &staged, old, r, &manifest)
+                            .and_then(|_| jobs.build_refresh(store, &staged, r, None)),
+                        Err(e) => return Err(e),
+                    }
+                } else if task.baseline {
+                    jobs.build_refresh(store, &staged, r, None)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = result {
+                    Jobs::record_failure(r, task.execution == "container", &e);
+                }
+            }
+            writer.join().unwrap()
+        });
+        manifest_write?;
+        manifest_synced = true;
     } else {
         for r in next.iter_mut() {
             let result = if r.refreshed {
@@ -700,4 +948,88 @@ fn publish_comparison(t: &mut Task, next: &[Revision]) -> Result<()> {
         "changedFiles":t.refresh["changedFiles"], "replacements":replacements}),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn make_patch(base: &Path, cand: &Path) -> Result<Vec<u8>> {
+        let tmp = tempfile::tempdir()?;
+        let patch = tmp.path().join("changes.patch");
+        source::diff(base, cand, &patch)?;
+        Ok(fs::read(patch)?)
+    }
+
+    #[test]
+    fn simple_patch_applies_text_multihunk_and_no_newline_preserving_mode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().join("base");
+        let cand = tmp.path().join("cand");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(base.join("src"))?;
+        fs::create_dir_all(cand.join("src"))?;
+        let original = (1..=12).map(|i| format!("line {i}\n")).collect::<String>();
+        let edited = original
+            .replace("line 2\n", "line 2 edited\nadded line\n")
+            .replace("line 11\n", "line 11 edited\n");
+        fs::write(base.join("src/Picker.jsx"), &original)?;
+        fs::write(cand.join("src/Picker.jsx"), &edited)?;
+        fs::write(base.join("picker.txt"), "current")?;
+        fs::write(cand.join("picker.txt"), "compact")?;
+        fs::set_permissions(base.join("picker.txt"), fs::Permissions::from_mode(0o644))?;
+        fs::set_permissions(cand.join("picker.txt"), fs::Permissions::from_mode(0o644))?;
+        let patch = make_patch(&base, &cand)?;
+        source::copy_tree(&base, &dest)?;
+        fs::set_permissions(dest.join("picker.txt"), fs::Permissions::from_mode(0o644))?;
+        assert!(try_apply_simple_patch(&dest, &patch)?);
+        assert_eq!(fs::read_to_string(dest.join("src/Picker.jsx"))?, edited);
+        assert_eq!(fs::read_to_string(dest.join("picker.txt"))?, "compact");
+        assert_eq!(
+            fs::metadata(dest.join("picker.txt"))?.permissions().mode() & 0o777,
+            0o644
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simple_patch_falls_back_cleanly_without_partial_writes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().join("base");
+        let cand = tmp.path().join("cand");
+        fs::create_dir(&base)?;
+        fs::create_dir(&cand)?;
+        fs::write(base.join("a.txt"), "one\ntwo\n")?;
+        fs::write(cand.join("a.txt"), "one\nTWO\n")?;
+        fs::write(base.join("b.txt"), "alpha\nbeta\n")?;
+        fs::write(cand.join("b.txt"), "alpha\nBETA\n")?;
+        let patch = make_patch(&base, &cand)?;
+
+        // Conflict on second file leaves first file untouched.
+        let dest = tmp.path().join("conflict");
+        source::copy_tree(&base, &dest)?;
+        fs::write(dest.join("b.txt"), "alpha\nOTHER\n")?;
+        assert!(!try_apply_simple_patch(&dest, &patch)?);
+        assert_eq!(fs::read_to_string(dest.join("a.txt"))?, "one\ntwo\n");
+
+        // Symlink target rejected cleanly.
+        let sym_dest = tmp.path().join("sym");
+        fs::create_dir(&sym_dest)?;
+        fs::write(sym_dest.join("real.txt"), "one\ntwo\n")?;
+        symlink("real.txt", sym_dest.join("a.txt"))?;
+        fs::write(sym_dest.join("b.txt"), "alpha\nbeta\n")?;
+        assert!(!try_apply_simple_patch(&sym_dest, &patch)?);
+        assert_eq!(fs::read_to_string(sym_dest.join("real.txt"))?, "one\ntwo\n");
+
+        // New file patch falls back to git apply.
+        let add_cand = tmp.path().join("add_cand");
+        source::copy_tree(&base, &add_cand)?;
+        fs::write(add_cand.join("new.txt"), "brand new\n")?;
+        let add_patch = make_patch(&base, &add_cand)?;
+        let add_dest = tmp.path().join("add_dest");
+        source::copy_tree(&base, &add_dest)?;
+        assert!(!try_apply_simple_patch(&add_dest, &add_patch)?);
+        Ok(())
+    }
 }

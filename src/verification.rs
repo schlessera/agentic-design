@@ -157,14 +157,19 @@ fn hash(value: impl Serialize) -> Result<String> {
 
 // A repair retires the prior evidence, but remains subject to the same
 // requirements. Changing the policy or scope permits a different check set.
-fn authority(store: &Store, task: &Task, design: &str, request: &Value) -> Result<String> {
+fn authority_with(
+    task: &Task,
+    design: &str,
+    request: &Value,
+    personal: &Value,
+    project: &Value,
+) -> Result<String> {
     let cases: Vec<_> = task
         .cases
         .iter()
         .filter(|c| c.required)
         .map(|c| json!([c.id, c.story, c.view, c.width, c.height, c.theme, c.steps]))
         .collect();
-    let personal = policy::settings(&store.home, "settings.json")?;
     hash(json!({
         "version":1,"task":task.id,"base":task.revisions[0].id,"head":task.head,
         "branch":task.branch,"index":task.index,"design":design,
@@ -172,14 +177,28 @@ fn authority(store: &Store, task: &Task, design: &str, request: &Value) -> Resul
         "request":request,"scope":task.implementation["scope"],
         "scopeDigest":task.implementation["scopeDigest"],"constraints":task.part_locks,
         "cases":cases,"policy":task.policy,"autoDesign":personal["autoDesign"],
-        "project":policy::settings(&task.checkout, ".agentic-design/project.json")?,
+        "project":project,
     }))
 }
 
-fn binding(store: &Store, task: &Task, target: &str, authority: &str) -> Result<String> {
+fn binding_with(
+    store: &Store,
+    task: &Task,
+    target: &str,
+    authority: &str,
+    project: &Value,
+) -> Result<String> {
     let revision = task.revision(target)?;
     let source = store.snapshot(task, revision);
-    let mode = policy::execution(&source, policy::execution(&task.checkout, &task.execution)?)?;
+    let checkout_mode = match (task.execution.as_str(), project.get("execution")) {
+        ("container", None) => "container",
+        ("container", Some(v)) if v == "native" || v == "container" => "container",
+        ("native", None) => "native",
+        ("native", Some(v)) if v == "native" => "native",
+        ("native", Some(v)) if v == "container" => "container",
+        _ => policy::execution(&task.checkout, &task.execution)?,
+    };
+    let mode = policy::execution(&source, checkout_mode)?;
     hash((
         authority,
         target,
@@ -238,9 +257,12 @@ impl Registry {
         if plan.target != target {
             return Ok(None);
         }
-        let current = authority(store, task, design, request)?;
+        let personal = policy::settings(&store.home, "settings.json")?;
+        let project = policy::settings(&task.checkout, ".agentic-design/project.json")?;
+        let current = authority_with(task, design, request, &personal, &project)?;
         ensure!(
-            plan.authority == current && plan.binding == binding(store, task, target, &current)?,
+            plan.authority == current
+                && plan.binding == binding_with(store, task, target, &current, &project)?,
             "Verification inputs changed. Register a new plan."
         );
         Ok(Some(plan))
@@ -286,15 +308,17 @@ impl Registry {
         }
         let request = &task.implementation["requestId"];
         let path = location(store, task, request.as_str().unwrap_or(target));
+        let personal = policy::settings(&store.home, "settings.json")?;
+        let project = policy::settings(&task.checkout, ".agentic-design/project.json")?;
         let mut plan = Self {
-            authority: authority(store, task, design, request)?,
+            authority: authority_with(task, design, request, &personal, &project)?,
             binding: String::new(),
             target: target.to_string(),
             plan_id: String::new(),
             generation: id(),
             checks,
         };
-        plan.binding = binding(store, task, target, &plan.authority)?;
+        plan.binding = binding_with(store, task, target, &plan.authority, &project)?;
         // A fresh request retires evidence, not the obligations under the
         // same approved scope. Find the last plan with those inputs.
         for info in
@@ -305,7 +329,12 @@ impl Registry {
             let Some(previous) = Self::read(&file)? else {
                 continue;
             };
-            if previous.authority != authority(store, task, design, prior)? {
+            let expected_authority = if prior == request {
+                plan.authority.clone()
+            } else {
+                authority_with(task, design, prior, &personal, &project)?
+            };
+            if previous.authority != expected_authority {
                 continue;
             }
             if previous.binding == plan.binding && previous.checks == plan.checks {

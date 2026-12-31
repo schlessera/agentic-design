@@ -69,6 +69,126 @@ fn hex_digest(bytes: &[u8]) -> String {
     out
 }
 
+/// Pure-Rust FIPS 180-4 SHA-1 used for Git blob hashes (`try_fast_diff`) and
+/// `.git/index` trailer checksum verification (`submodules_fast`).
+struct Sha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn git_blob_abbrev7(data: &[u8]) -> String {
+    let mut sha = Sha1::new();
+    let header = format!("blob {}\0", data.len());
+    sha.update(header.as_bytes());
+    sha.update(data);
+    let digest = sha.finalize();
+    hex_digest(&digest[..4])[..7].to_owned()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FileMetaKey {
     dev: u64,
@@ -554,7 +674,82 @@ fn stamp(root: &Path) -> Result<(String, String, BTreeSet<PathBuf>)> {
     Ok((head.trim().into(), index, submodules))
 }
 
+fn parse_index_submodules(raw: &[u8]) -> Option<BTreeSet<PathBuf>> {
+    if raw.len() < 32 || &raw[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes(raw[4..8].try_into().ok()?);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let num_entries = u32::from_be_bytes(raw[8..12].try_into().ok()?) as usize;
+    let body_end = raw.len() - 20;
+    let mut sha = Sha1::new();
+    sha.update(&raw[..body_end]);
+    if sha.finalize() != raw[body_end..] {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut subs = BTreeSet::new();
+    for _ in 0..num_entries {
+        if pos + 62 > body_end {
+            return None;
+        }
+        let mode = u32::from_be_bytes(raw[pos + 24..pos + 28].try_into().ok()?);
+        let flags = u16::from_be_bytes(raw[pos + 60..pos + 62].try_into().ok()?);
+        if (flags & 0x4000) != 0 || (mode & 0o170000) == 0o040000 {
+            return None;
+        }
+        let name_len_hint = (flags & 0x0FFF) as usize;
+        let name_start = pos + 62;
+        let name_len = if name_len_hint < 0x0FFF {
+            if name_start + name_len_hint >= body_end || raw[name_start + name_len_hint] != 0 {
+                return None;
+            }
+            name_len_hint
+        } else {
+            raw[name_start..body_end].iter().position(|&b| b == 0)?
+        };
+        if (mode & 0o170000) == 0o160000 {
+            let path_str = std::str::from_utf8(&raw[name_start..name_start + name_len]).ok()?;
+            subs.insert(PathBuf::from(path_str));
+        }
+        let entry_unpadded = 62 + name_len;
+        let pad = 8 - (entry_unpadded % 8);
+        pos = pos.checked_add(entry_unpadded)?.checked_add(pad)?;
+        if pos > body_end {
+            return None;
+        }
+    }
+    while pos < body_end {
+        if pos + 8 > body_end {
+            return None;
+        }
+        let sig = &raw[pos..pos + 4];
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_len = u32::from_be_bytes(raw[pos + 4..pos + 8].try_into().ok()?) as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_len)?;
+        if pos > body_end {
+            return None;
+        }
+    }
+    Some(subs)
+}
+
+fn submodules_fast(root: &Path) -> Option<BTreeSet<PathBuf>> {
+    if !is_standard_checkout_root(root) {
+        return None;
+    }
+    let raw = read_raw_index_fast(root)?;
+    parse_index_submodules(&raw)
+}
+
 pub fn submodules(root: &Path) -> Result<BTreeSet<PathBuf>> {
+    if let Some(subs) = submodules_fast(root) {
+        return Ok(subs);
+    }
     let staged = git(root, &["ls-files", "--stage", "-z"])?;
     Ok(parse_staged(&staged)?.1)
 }
@@ -1328,14 +1523,21 @@ pub(crate) fn materialize_refresh_unverified(
 }
 
 pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
-    let req_id = crate::logs::request_id();
-    let (top_head, listed) = std::thread::scope(|s| {
-        let h = s.spawn(move || crate::logs::scoped(req_id, || rev_parse_top_and_head(root)));
-        let listed = list_with_stage(root);
-        (h.join().unwrap(), listed)
-    });
-    let (top, head) = top_head?;
-    ensure!(top == root, "Select a Git checkout root");
+    let (head, listed) = if is_standard_checkout_root(root)
+        && let Some((head, _)) = head_and_branch_fast(root)
+    {
+        (head, list_with_stage(root))
+    } else {
+        let req_id = crate::logs::request_id();
+        let (top_head, listed) = std::thread::scope(|s| {
+            let h = s.spawn(move || crate::logs::scoped(req_id, || rev_parse_top_and_head(root)));
+            let listed = list_with_stage(root);
+            (h.join().unwrap(), listed)
+        });
+        let (top, head) = top_head?;
+        ensure!(top == root, "Select a Git checkout root");
+        (head, listed)
+    };
     ensure!(
         !dest.starts_with(root),
         "Place DESIGN_HOME outside the checkout"
@@ -1550,12 +1752,35 @@ pub fn seal(
     dest: &Path,
     scope: Option<&crate::scope::Scope>,
 ) -> Result<()> {
+    fn walk_unscoped(
+        draft: &Path,
+        to: &Path,
+        rel: &Path,
+        out: &mut Vec<(PathBuf, bool, fs::Metadata)>,
+    ) -> Result<()> {
+        fs::create_dir(to.join(rel))?;
+        let dir = draft.join(rel);
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            let path = rel.join(&file);
+            check_component_name(&file, &path)?;
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                walk_unscoped(draft, to, &path, out)?;
+                continue;
+            }
+            let meta = entry.metadata()?;
+            out.push((path, false, meta));
+        }
+        Ok(())
+    }
     fn walk(
         draft: &Path,
         parent: &Path,
         to: &Path,
         rel: &Path,
-        scope: Option<&crate::scope::Scope>,
+        scope: &crate::scope::Scope,
         out: &mut Vec<(PathBuf, bool, fs::Metadata)>,
     ) -> Result<()> {
         let names = |dir: &Path| -> Result<BTreeSet<_>> {
@@ -1568,32 +1793,30 @@ pub fn seal(
         };
         fs::create_dir(to.join(rel))?;
         let mut files = names(&draft.join(rel))?;
-        if let Some(scope) = scope {
-            for name in &files {
+        for name in &files {
+            ensure!(
+                scope.includes(&rel.join(name)),
+                "File outside the selected package. Reopen with options.fullProject to expand the working copy."
+            );
+        }
+        for name in names(&parent.join(rel))? {
+            let path = rel.join(&name);
+            if !scope.includes(&path) {
+                files.insert(name);
+            } else if scope.structural(&path) {
                 ensure!(
-                    scope.includes(&rel.join(name)),
-                    "File outside the selected package. Reopen with options.fullProject to expand the working copy."
+                    draft
+                        .join(&path)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir()),
+                    "Keep shared parent directories in the scoped draft. Use options.fullProject to restructure them."
                 );
-            }
-            for name in names(&parent.join(rel))? {
-                let path = rel.join(&name);
-                if !scope.includes(&path) {
-                    files.insert(name);
-                } else if scope.structural(&path) {
-                    ensure!(
-                        draft
-                            .join(&path)
-                            .symlink_metadata()
-                            .is_ok_and(|m| m.is_dir()),
-                        "Keep shared parent directories in the scoped draft. Use options.fullProject to restructure them."
-                    );
-                }
             }
         }
         for file in files {
             let path = rel.join(&file);
             check_component_name(&file, &path)?;
-            let retained = scope.is_some_and(|s| !s.includes(&path));
+            let retained = !scope.includes(&path);
             let root = if retained { parent } else { draft };
             let source = root.join(&path);
             let meta = source.symlink_metadata()?;
@@ -1613,14 +1836,21 @@ pub fn seal(
         "Missing draft or sealed parent"
     );
     let mut entries = Vec::new();
-    walk(draft, parent, dest, Path::new(""), scope, &mut entries)?;
+    match scope {
+        Some(scope) => walk(draft, parent, dest, Path::new(""), scope, &mut entries)?,
+        None => walk_unscoped(draft, dest, Path::new(""), &mut entries)?,
+    }
+    #[cfg(target_os = "linux")]
+    let dst_dev = fs::metadata(dest).ok().map(|m| m.dev());
+    #[cfg(not(target_os = "linux"))]
+    let dst_dev: Option<u64> = None;
     parallel_try_each(&entries, |(path, retained, meta)| {
         let root = if *retained { parent } else { draft };
         let source = root.join(path);
         let original = parent.join(path);
         let target = dest.join(path);
-        if meta.is_file()
-            && (*retained
+        if meta.is_file() {
+            if (*retained
                 || parent == draft
                 || original.symlink_metadata().is_ok_and(|m| {
                     m.is_file()
@@ -1629,9 +1859,11 @@ pub fn seal(
                                 && m.permissions() == meta.permissions()
                                 && same_bytes(&source, &original).unwrap_or(false)))
                 }))
-            && fs::hard_link(&original, &target).is_ok()
-        {
-            return Ok(());
+                && fs::hard_link(&original, &target).is_ok()
+            {
+                return Ok(());
+            }
+            return independent_copy_with_dev(&source, &target, Some(meta), dst_dev);
         }
         copy_entry_opts(root, path, Some(dest), false, None, true, true)?;
         Ok(())
@@ -1758,21 +1990,29 @@ fn collect_tree_files(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result
 }
 
 fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    struct WalkCtx<'a> {
+        base: &'a Path,
+        candidate: &'a Path,
+        out: &'a mut Vec<PathBuf>,
+        compare_bytes: &'a mut Vec<PathBuf>,
+    }
     fn walk(
-        base: &Path,
-        candidate: &Path,
+        ctx: &mut WalkCtx<'_>,
         base_dir: &Path,
         cand_dir: &Path,
+        base_is_dir: bool,
+        cand_is_dir: bool,
         rel: &Path,
-        out: &mut Vec<PathBuf>,
-        compare_bytes: &mut Vec<PathBuf>,
     ) -> Result<()> {
         let mut names: HashSet<OsString> = HashSet::new();
-        for dir in [base_dir, cand_dir] {
-            if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                for entry in fs::read_dir(dir)? {
-                    names.insert(entry?.file_name());
-                }
+        if base_is_dir {
+            for entry in fs::read_dir(base_dir)? {
+                names.insert(entry?.file_name());
+            }
+        }
+        if cand_is_dir {
+            for entry in fs::read_dir(cand_dir)? {
+                names.insert(entry?.file_name());
             }
         }
         for name in names {
@@ -1784,16 +2024,16 @@ fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>)
             match (a, b) {
                 (Some(ma), Some(mb)) => {
                     if ma.is_dir() && mb.is_dir() {
-                        walk(base, candidate, &a_path, &b_path, &path, out, compare_bytes)?;
+                        walk(ctx, &a_path, &b_path, true, true, &path)?;
                     } else if ma.is_dir() {
-                        collect_tree_files(base, &path, out)?;
-                        out.push(path);
+                        collect_tree_files(ctx.base, &path, ctx.out)?;
+                        ctx.out.push(path);
                     } else if mb.is_dir() {
-                        out.push(path.clone());
-                        collect_tree_files(candidate, &path, out)?;
+                        ctx.out.push(path.clone());
+                        collect_tree_files(ctx.candidate, &path, ctx.out)?;
                     } else if ma.is_symlink() && mb.is_symlink() {
                         if fs::read_link(&a_path)? != fs::read_link(&b_path)? {
-                            out.push(path);
+                            ctx.out.push(path);
                         }
                     } else if ma.is_file() && mb.is_file() {
                         if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
@@ -1803,26 +2043,26 @@ fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>)
                             || (ma.permissions().mode() & 0o100)
                                 != (mb.permissions().mode() & 0o100)
                         {
-                            out.push(path);
+                            ctx.out.push(path);
                         } else {
-                            compare_bytes.push(path);
+                            ctx.compare_bytes.push(path);
                         }
                     } else {
-                        out.push(path);
+                        ctx.out.push(path);
                     }
                 }
                 (Some(ma), None) => {
                     if ma.is_dir() {
-                        collect_tree_files(base, &path, out)?;
+                        collect_tree_files(ctx.base, &path, ctx.out)?;
                     } else {
-                        out.push(path);
+                        ctx.out.push(path);
                     }
                 }
                 (None, Some(mb)) => {
                     if mb.is_dir() {
-                        collect_tree_files(candidate, &path, out)?;
+                        collect_tree_files(ctx.candidate, &path, ctx.out)?;
                     } else {
-                        out.push(path);
+                        ctx.out.push(path);
                     }
                 }
                 (None, None) => {}
@@ -1834,14 +2074,21 @@ fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>)
     let mut compare_bytes = Vec::new();
     let base_dir = base.join(rel);
     let cand_dir = candidate.join(rel);
-    walk(
+    let base_is_dir = base_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let cand_is_dir = cand_dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+    let mut ctx = WalkCtx {
         base,
         candidate,
+        out,
+        compare_bytes: &mut compare_bytes,
+    };
+    walk(
+        &mut ctx,
         &base_dir,
         &cand_dir,
+        base_is_dir,
+        cand_is_dir,
         rel,
-        out,
-        &mut compare_bytes,
     )?;
     let changed = parallel_try_map(&compare_bytes, |path| {
         Ok((!same_bytes(&base.join(path), &candidate.join(path))?).then(|| path.clone()))
@@ -1850,6 +2097,485 @@ fn diff_paths(base: &Path, candidate: &Path, rel: &Path, out: &mut Vec<PathBuf>)
     out.sort_unstable();
     out.dedup();
     Ok(())
+}
+
+const FAST_DIFF_MAX_FILES: usize = 16;
+const FAST_DIFF_MAX_BYTES: u64 = 256 * 1024;
+const FAST_DIFF_CONTEXT: usize = 3;
+const MYERS_MAX_D: usize = 512;
+
+fn is_plain_diff_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b > 0x20 && b < 0x7f && b != b'"' && b != b'\\')
+}
+
+fn is_binary_or_non_utf8(bytes: &[u8]) -> bool {
+    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+}
+
+#[derive(Clone, Copy)]
+enum DiffOp {
+    Equal(usize, usize),
+    Delete(usize),
+    Insert(usize),
+}
+
+fn myers_diff_ids(a: &[u32], b: &[u32], max_d: usize) -> Option<Vec<DiffOp>> {
+    let n = a.len();
+    let m = b.len();
+    let max_d = max_d.min(n + m);
+    let mut trace: Vec<Vec<i32>> = Vec::new();
+    let mut found_d: Option<usize> = None;
+
+    for d in 0..=max_d {
+        let mut cur = vec![-1i32; d + 1];
+        for idx in 0..=d {
+            let k = (idx as isize) * 2 - (d as isize);
+            let x = if d == 0 {
+                0i32
+            } else {
+                let prev = &trace[d - 1];
+                let down_x = if idx < d {
+                    let px = prev[idx];
+                    if px >= 0 && (px as isize - k) <= m as isize {
+                        px
+                    } else {
+                        -1
+                    }
+                } else {
+                    -1
+                };
+                let right_x = if idx > 0 {
+                    let px = prev[idx - 1];
+                    if px >= 0 && (px as usize) < n {
+                        px + 1
+                    } else {
+                        -1
+                    }
+                } else {
+                    -1
+                };
+                if down_x >= 0 && (right_x < 0 || right_x <= down_x) {
+                    down_x
+                } else {
+                    right_x
+                }
+            };
+            if x < 0 {
+                continue;
+            }
+            let mut xu = x as usize;
+            let mut yu = (x as isize - k) as usize;
+            while xu < n && yu < m && a[xu] == b[yu] {
+                xu += 1;
+                yu += 1;
+            }
+            cur[idx] = xu as i32;
+            if xu == n && yu == m {
+                found_d = Some(d);
+                break;
+            }
+        }
+        trace.push(cur);
+        if found_d.is_some() {
+            break;
+        }
+    }
+
+    let mut d = found_d?;
+    let mut x = n as isize;
+    let mut y = m as isize;
+    let mut rev_ops: Vec<DiffOp> = Vec::with_capacity(n.max(m) + d);
+
+    while d > 0 {
+        let k = x - y;
+        let idx = ((k + d as isize) / 2) as usize;
+        let prev = &trace[d - 1];
+        let down_x = if idx < d {
+            let px = prev[idx];
+            if px >= 0 && (px as isize - k) <= m as isize {
+                px
+            } else {
+                -1
+            }
+        } else {
+            -1
+        };
+        let right_x = if idx > 0 {
+            let px = prev[idx - 1];
+            if px >= 0 && (px as usize) < n {
+                px + 1
+            } else {
+                -1
+            }
+        } else {
+            -1
+        };
+        let go_down = down_x >= 0 && (right_x < 0 || right_x <= down_x);
+        let (prev_x, prev_y, mid_x, step) = if go_down {
+            let px = down_x as isize;
+            let py = px - (k + 1);
+            (px, py, px, DiffOp::Insert(py as usize))
+        } else {
+            let px = (right_x - 1) as isize;
+            let py = px - (k - 1);
+            (px, py, px + 1, DiffOp::Delete(px as usize))
+        };
+        while x > mid_x {
+            x -= 1;
+            y -= 1;
+            rev_ops.push(DiffOp::Equal(x as usize, y as usize));
+        }
+        rev_ops.push(step);
+        x = prev_x;
+        y = prev_y;
+        d -= 1;
+    }
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        rev_ops.push(DiffOp::Equal(x as usize, y as usize));
+    }
+    rev_ops.reverse();
+    Some(rev_ops)
+}
+
+fn normalize_delete_before_insert(ops: &mut [DiffOp]) {
+    let mut i = 0;
+    while i < ops.len() {
+        if matches!(ops[i], DiffOp::Equal(..)) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < ops.len() && !matches!(ops[i], DiffOp::Equal(..)) {
+            i += 1;
+        }
+        let block = &mut ops[start..i];
+        let mut dels = Vec::with_capacity(block.len());
+        let mut ins = Vec::new();
+        for &op in block.iter() {
+            match op {
+                DiffOp::Delete(_) => dels.push(op),
+                DiffOp::Insert(_) => ins.push(op),
+                DiffOp::Equal(..) => unreachable!(),
+            }
+        }
+        block[..dels.len()].copy_from_slice(&dels);
+        block[dels.len()..].copy_from_slice(&ins);
+    }
+}
+
+fn write_hunk_range(out: &mut Vec<u8>, sign: u8, start: usize, count: usize) {
+    out.push(sign);
+    if count == 1 {
+        let _ = write!(out, "{start}");
+    } else {
+        let _ = write!(out, "{start},{count}");
+    }
+}
+
+fn write_diff_line(out: &mut Vec<u8>, tag: u8, line: &[u8]) {
+    out.push(tag);
+    out.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        out.extend_from_slice(b"\n\\ No newline at end of file\n");
+    }
+}
+
+fn emit_unified_hunks(out: &mut Vec<u8>, old_lines: &[&[u8]], new_lines: &[&[u8]]) -> Option<()> {
+    let prefix = old_lines
+        .iter()
+        .zip(new_lines)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem = &old_lines[prefix..];
+    let new_rem = &new_lines[prefix..];
+    let suffix = old_rem
+        .iter()
+        .rev()
+        .zip(new_rem.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mid_old = &old_lines[prefix..old_lines.len() - suffix];
+    let mid_new = &new_lines[prefix..new_lines.len() - suffix];
+    if mid_old.is_empty() && mid_new.is_empty() {
+        return Some(());
+    }
+
+    let lead_ctx = prefix.min(FAST_DIFF_CONTEXT);
+    let trail_ctx = suffix.min(FAST_DIFF_CONTEXT);
+    let base_old_pos = prefix - lead_ctx;
+    let base_new_pos = prefix - lead_ctx;
+
+    let mut ops: Vec<DiffOp> =
+        Vec::with_capacity(lead_ctx + trail_ctx + mid_old.len() + mid_new.len());
+    for i in 0..lead_ctx {
+        ops.push(DiffOp::Equal(base_old_pos + i, base_new_pos + i));
+    }
+    if mid_old.is_empty() {
+        for j in 0..mid_new.len() {
+            ops.push(DiffOp::Insert(prefix + j));
+        }
+    } else if mid_new.is_empty() {
+        for i in 0..mid_old.len() {
+            ops.push(DiffOp::Delete(prefix + i));
+        }
+    } else if mid_old.len() == 1 && mid_new.len() == 1 {
+        ops.push(DiffOp::Delete(prefix));
+        ops.push(DiffOp::Insert(prefix));
+    } else {
+        let mut table: HashMap<&[u8], u32> = HashMap::with_capacity(mid_old.len() + mid_new.len());
+        let mut next_id = 0u32;
+        let mut a_ids = Vec::with_capacity(mid_old.len());
+        for &line in mid_old {
+            let id = *table.entry(line).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            a_ids.push(id);
+        }
+        let mut b_ids = Vec::with_capacity(mid_new.len());
+        for &line in mid_new {
+            let id = *table.entry(line).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            b_ids.push(id);
+        }
+        let mid_ops = myers_diff_ids(&a_ids, &b_ids, MYERS_MAX_D)?;
+        for op in mid_ops {
+            ops.push(match op {
+                DiffOp::Equal(i, j) => DiffOp::Equal(prefix + i, prefix + j),
+                DiffOp::Delete(i) => DiffOp::Delete(prefix + i),
+                DiffOp::Insert(j) => DiffOp::Insert(prefix + j),
+            });
+        }
+    }
+    let old_tail = old_lines.len() - suffix;
+    let new_tail = new_lines.len() - suffix;
+    for i in 0..trail_ctx {
+        ops.push(DiffOp::Equal(old_tail + i, new_tail + i));
+    }
+    normalize_delete_before_insert(&mut ops);
+
+    // Group non-Equal ops into hunks coalescing gaps <= 2 * FAST_DIFF_CONTEXT.
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        if matches!(op, DiffOp::Equal(..)) {
+            continue;
+        }
+        if let Some(last) = hunks.last_mut()
+            && idx - last.1 - 1 <= 2 * FAST_DIFF_CONTEXT
+        {
+            last.1 = idx;
+        } else {
+            hunks.push((idx, idx));
+        }
+    }
+
+    let mut cur_idx = 0usize;
+    let mut cur_old = base_old_pos;
+    let mut cur_new = base_new_pos;
+    for (chg_start, chg_end) in hunks {
+        let hunk_start = chg_start.saturating_sub(FAST_DIFF_CONTEXT);
+        let hunk_end = (chg_end + FAST_DIFF_CONTEXT).min(ops.len() - 1);
+        while cur_idx < hunk_start {
+            match ops[cur_idx] {
+                DiffOp::Equal(..) => {
+                    cur_old += 1;
+                    cur_new += 1;
+                }
+                DiffOp::Delete(_) => cur_old += 1,
+                DiffOp::Insert(_) => cur_new += 1,
+            }
+            cur_idx += 1;
+        }
+        let hunk_old_pos = cur_old;
+        let hunk_new_pos = cur_new;
+        let mut old_count = 0usize;
+        let mut new_count = 0usize;
+        for op in &ops[hunk_start..=hunk_end] {
+            match op {
+                DiffOp::Equal(..) => {
+                    old_count += 1;
+                    new_count += 1;
+                }
+                DiffOp::Delete(_) => old_count += 1,
+                DiffOp::Insert(_) => new_count += 1,
+            }
+        }
+        let old_start = if old_count == 0 {
+            hunk_old_pos
+        } else {
+            hunk_old_pos + 1
+        };
+        let new_start = if new_count == 0 {
+            hunk_new_pos
+        } else {
+            hunk_new_pos + 1
+        };
+        out.extend_from_slice(b"@@ ");
+        write_hunk_range(out, b'-', old_start, old_count);
+        out.push(b' ');
+        write_hunk_range(out, b'+', new_start, new_count);
+        out.extend_from_slice(b" @@\n");
+        for op in &ops[hunk_start..=hunk_end] {
+            match *op {
+                DiffOp::Equal(i, _) => write_diff_line(out, b' ', old_lines[i]),
+                DiffOp::Delete(i) => write_diff_line(out, b'-', old_lines[i]),
+                DiffOp::Insert(j) => write_diff_line(out, b'+', new_lines[j]),
+            }
+        }
+        cur_old += old_count;
+        cur_new += new_count;
+        cur_idx = hunk_end + 1;
+    }
+    Some(())
+}
+
+/// Pure-Rust unified diff fast path for small plain UTF-8 text diffs (up to 16
+/// changed files, 256 KiB each). Emits standard `git diff` format with exact
+/// 7-char Git blob SHA-1 `index` lines so both `git apply` and
+/// `portable::try_apply_simple_patch` accept it directly without spawning `git`.
+/// Returns `Ok(false)` to fall back to `git diff --no-index --binary` on any
+/// binary, symlink, mode-change, special path, empty add/delete, or large diff.
+fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path) -> Result<bool> {
+    if changed.is_empty() || changed.len() > FAST_DIFF_MAX_FILES {
+        return Ok(false);
+    }
+    let mut sorted: Vec<(&Path, &str)> = Vec::with_capacity(changed.len());
+    for rel in changed {
+        let Some(rel_str) = rel.to_str() else {
+            return Ok(false);
+        };
+        if !is_plain_diff_path(rel_str) {
+            return Ok(false);
+        }
+        sorted.push((rel.as_path(), rel_str));
+    }
+    sorted.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    for w in sorted.windows(2) {
+        if w[0].1 == w[1].1 {
+            return Ok(false);
+        }
+    }
+
+    let mut patch = Vec::new();
+    for (rel, rel_str) in sorted {
+        let a_path = base.join(rel);
+        let b_path = candidate.join(rel);
+        let a_meta = match fs::symlink_metadata(&a_path) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let b_meta = match fs::symlink_metadata(&b_path) {
+            Ok(m) => Some(m),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        match (a_meta, b_meta) {
+            (Some(ma), Some(mb)) => {
+                if !ma.is_file() || !mb.is_file() {
+                    return Ok(false);
+                }
+                let exec_a = (ma.permissions().mode() & 0o100) != 0;
+                let exec_b = (mb.permissions().mode() & 0o100) != 0;
+                if exec_a != exec_b
+                    || ma.len() > FAST_DIFF_MAX_BYTES
+                    || mb.len() > FAST_DIFF_MAX_BYTES
+                {
+                    return Ok(false);
+                }
+                let old_bytes = fs::read(&a_path)?;
+                let new_bytes = fs::read(&b_path)?;
+                if old_bytes == new_bytes {
+                    continue;
+                }
+                if is_binary_or_non_utf8(&old_bytes) || is_binary_or_non_utf8(&new_bytes) {
+                    return Ok(false);
+                }
+                let old_lines: Vec<&[u8]> = old_bytes.split_inclusive(|&b| b == b'\n').collect();
+                let new_lines: Vec<&[u8]> = new_bytes.split_inclusive(|&b| b == b'\n').collect();
+                let mode = if exec_a { "100755" } else { "100644" };
+                let old_hash = git_blob_abbrev7(&old_bytes);
+                let new_hash = git_blob_abbrev7(&new_bytes);
+                let _ = writeln!(patch, "diff --git a/{rel_str} b/{rel_str}");
+                let _ = writeln!(patch, "index {old_hash}..{new_hash} {mode}");
+                let _ = writeln!(patch, "--- a/{rel_str}");
+                let _ = writeln!(patch, "+++ b/{rel_str}");
+                if emit_unified_hunks(&mut patch, &old_lines, &new_lines).is_none() {
+                    return Ok(false);
+                }
+            }
+            (None, Some(mb)) => {
+                if !mb.is_file() || mb.len() == 0 || mb.len() > FAST_DIFF_MAX_BYTES {
+                    return Ok(false);
+                }
+                let new_bytes = fs::read(&b_path)?;
+                if new_bytes.is_empty() || is_binary_or_non_utf8(&new_bytes) {
+                    return Ok(false);
+                }
+                let new_lines: Vec<&[u8]> = new_bytes.split_inclusive(|&b| b == b'\n').collect();
+                let mode = if (mb.permissions().mode() & 0o100) != 0 {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                let new_hash = git_blob_abbrev7(&new_bytes);
+                let _ = writeln!(patch, "diff --git a/{rel_str} b/{rel_str}");
+                let _ = writeln!(patch, "new file mode {mode}");
+                let _ = writeln!(patch, "index 0000000..{new_hash}");
+                let _ = writeln!(patch, "--- /dev/null");
+                let _ = writeln!(patch, "+++ b/{rel_str}");
+                patch.extend_from_slice(b"@@ -0,0 ");
+                write_hunk_range(&mut patch, b'+', 1, new_lines.len());
+                patch.extend_from_slice(b" @@\n");
+                for line in &new_lines {
+                    write_diff_line(&mut patch, b'+', line);
+                }
+            }
+            (Some(ma), None) => {
+                if !ma.is_file() || ma.len() == 0 || ma.len() > FAST_DIFF_MAX_BYTES {
+                    return Ok(false);
+                }
+                let old_bytes = fs::read(&a_path)?;
+                if old_bytes.is_empty() || is_binary_or_non_utf8(&old_bytes) {
+                    return Ok(false);
+                }
+                let old_lines: Vec<&[u8]> = old_bytes.split_inclusive(|&b| b == b'\n').collect();
+                let mode = if (ma.permissions().mode() & 0o100) != 0 {
+                    "100755"
+                } else {
+                    "100644"
+                };
+                let old_hash = git_blob_abbrev7(&old_bytes);
+                let _ = writeln!(patch, "diff --git a/{rel_str} b/{rel_str}");
+                let _ = writeln!(patch, "deleted file mode {mode}");
+                let _ = writeln!(patch, "index {old_hash}..0000000");
+                let _ = writeln!(patch, "--- a/{rel_str}");
+                let _ = writeln!(patch, "+++ /dev/null");
+                patch.extend_from_slice(b"@@ ");
+                write_hunk_range(&mut patch, b'-', 1, old_lines.len());
+                patch.extend_from_slice(b" +0,0 @@\n");
+                for line in &old_lines {
+                    write_diff_line(&mut patch, b'-', line);
+                }
+            }
+            (None, None) => return Ok(false),
+        }
+    }
+
+    if patch.is_empty() {
+        return Ok(false);
+    }
+    fs::write(file, patch)?;
+    Ok(true)
 }
 
 fn stage_diff_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<()> {
@@ -1944,6 +2670,9 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
         !changed.is_empty(),
         "Edit the source in the reserved directory before building a variation"
     );
+    if try_fast_diff(base, candidate, &changed, file)? {
+        return Ok(());
+    }
     let scratch = file
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2320,6 +3049,243 @@ printf 'snapshot\0/\0'
         fs::write(root.join("old"), "concurrent edit\n")?;
         let err = verify_observed(&root, &next_manifest, Some(&observed)).unwrap_err();
         assert!(err.to_string().contains("Retry."), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn sha1_and_git_blob_hash_match_known_vectors() {
+        let mut s = Sha1::new();
+        s.update(b"abc");
+        assert_eq!(
+            hex_digest(&s.finalize()),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        // Empty blob and "hello\n" match canonical git hash-object outputs.
+        assert_eq!(git_blob_abbrev7(b""), "e69de29");
+        assert_eq!(git_blob_abbrev7(b"hello\n"), "ce01362");
+        assert_eq!(git_blob_abbrev7(b"bye\n"), "b023018");
+    }
+
+    #[test]
+    fn submodules_fast_matches_git_for_plain_and_submodule_repos() -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path().canonicalize()?;
+        // Plain repo: zero submodules via pure-Rust index parser.
+        let fast = submodules_fast(&root).expect("fast index parse");
+        assert!(fast.is_empty());
+        assert_eq!(submodules(&root)?, fast);
+
+        // Add a gitlink (mode 160000) directly into the index like a submodule.
+        let head = String::from_utf8(git(&root, &["rev-parse", "--verify", "HEAD"])?)?;
+        let head = head.trim();
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},vendor/sub"),
+            ],
+        )?;
+        let expected = parse_staged(&git(&root, &["ls-files", "--stage", "-z"])?)?.1;
+        let fast_with_sub = submodules_fast(&root).expect("fast index parse with submodule");
+        assert_eq!(fast_with_sub, expected);
+        assert!(fast_with_sub.contains(Path::new("vendor/sub")));
+        assert_eq!(submodules(&root)?, expected);
+        Ok(())
+    }
+
+    fn assert_trees_byte_identical(a: &Path, b: &Path) -> Result<()> {
+        let mut diffs = Vec::new();
+        diff_paths(a, b, Path::new(""), &mut diffs)?;
+        assert!(
+            diffs.is_empty(),
+            "expected identical trees, found differences: {diffs:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fast_diff_handles_edits_adds_deletes_multihunk_and_no_eof_newline() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().join("base");
+        let result = tmp.path().join("result");
+        fs::create_dir_all(base.join("src"))?;
+        fs::create_dir_all(result.join("src"))?;
+
+        // 1. Multi-hunk edit (two edits separated by > 6 unchanged lines) + unchanged hardlinked file.
+        let mut orig_multi = String::new();
+        let mut edit_multi = String::new();
+        for i in 1..=25 {
+            orig_multi.push_str(&format!("line {i}\n"));
+            if i == 2 {
+                edit_multi.push_str("line 2 edited\nextra inserted line\n");
+            } else if i == 22 {
+                edit_multi.push_str("line 22 updated\n");
+            } else {
+                edit_multi.push_str(&format!("line {i}\n"));
+            }
+        }
+        fs::write(base.join("src/multi.ts"), &orig_multi)?;
+        fs::write(result.join("src/multi.ts"), &edit_multi)?;
+
+        fs::write(base.join("src/unchanged.ts"), "export const x = 1;\n")?;
+        fs::hard_link(
+            base.join("src/unchanged.ts"),
+            result.join("src/unchanged.ts"),
+        )?;
+
+        // 2. Single-line edit with no trailing newline on either side.
+        fs::write(base.join("single.txt"), "old")?;
+        fs::write(result.join("single.txt"), "new")?;
+
+        // 3. No-newline context line + adding/removing trailing newlines.
+        fs::write(base.join("ctx_nonl.txt"), "a\nb")?;
+        fs::write(result.join("ctx_nonl.txt"), "x\nb")?;
+        fs::write(base.join("add_nl.txt"), "a\nb")?;
+        fs::write(result.join("add_nl.txt"), "a\nb\n")?;
+        fs::write(base.join("rm_nl.txt"), "a\nb\n")?;
+        fs::write(result.join("rm_nl.txt"), "a\nb")?;
+
+        // 4. Empty <-> non-empty modification.
+        fs::write(base.join("empty_to_text.txt"), "")?;
+        fs::write(result.join("empty_to_text.txt"), "hello\n")?;
+        fs::write(base.join("text_to_empty.txt"), "hello\n")?;
+        fs::write(result.join("text_to_empty.txt"), "")?;
+
+        // 5. Executable modified file (preserves 100755 in index header).
+        fs::write(base.join("run.sh"), "#!/bin/sh\necho a\n")?;
+        fs::write(result.join("run.sh"), "#!/bin/sh\necho b\n")?;
+        fs::set_permissions(base.join("run.sh"), fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(result.join("run.sh"), fs::Permissions::from_mode(0o755))?;
+
+        // 6. Added file (without trailing newline) & deleted file (with trailing newline).
+        fs::write(result.join("src/added.txt"), "brand new")?;
+        fs::set_permissions(
+            result.join("src/added.txt"),
+            fs::Permissions::from_mode(0o755),
+        )?;
+        fs::write(base.join("src/deleted.txt"), "gone 1\ngone 2\n")?;
+
+        let mut changed = Vec::new();
+        diff_paths(&base, &result, Path::new(""), &mut changed)?;
+        let patch_path = tmp.path().join("fast.patch");
+        assert!(
+            try_fast_diff(&base, &result, &changed, &patch_path)?,
+            "expected pure-Rust fast diff path"
+        );
+        let patch_text = fs::read_to_string(&patch_path)?;
+        assert!(patch_text.contains("index e69de29..ce01362 100644\n"));
+        assert!(patch_text.contains("new file mode 100755\n"));
+        assert!(patch_text.contains("deleted file mode 100644\n"));
+        assert!(patch_text.contains("\\ No newline at end of file\n"));
+        // Verify two distinct hunks were emitted for src/multi.ts.
+        assert_eq!(patch_text.matches("@@ -").count(), 11);
+
+        // Apply the generated patch to a copy of base using real `git apply` and verify byte-identical tree!
+        let applied = tmp.path().join("applied");
+        copy_tree(&base, &applied)?;
+        let out = Command::new("git")
+            .current_dir(&applied)
+            .env("GIT_CEILING_DIRECTORIES", tmp.path())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args([
+                "apply",
+                "--no-index",
+                "--binary",
+                "--whitespace=nowarn",
+                "--numstat",
+                "-z",
+                "--apply",
+                "--",
+            ])
+            .arg(&patch_path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "git apply failed: {}\npatch:\n{patch_text}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_trees_byte_identical(&applied, &result)?;
+        // Also verify public source::diff produces byte-identical output.
+        let pub_patch = tmp.path().join("pub.patch");
+        diff(&base, &result, &pub_patch)?;
+        assert_eq!(fs::read(&pub_patch)?, fs::read(&patch_path)?);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_diff_falls_back_cleanly_for_binary_mode_change_symlink_and_special_paths() -> Result<()>
+    {
+        type SetupFn = fn(&Path, &Path) -> Result<()>;
+        let cases: &[(&str, SetupFn)] = &[
+            ("binary", |a, b| {
+                fs::write(a.join("bin.dat"), [0u8, 1, 2])?;
+                fs::write(b.join("bin.dat"), [0u8, 1, 3])?;
+                Ok(())
+            }),
+            ("mode_change", |a, b| {
+                fs::write(a.join("script.sh"), "echo hi\n")?;
+                fs::write(b.join("script.sh"), "echo hi\n")?;
+                fs::set_permissions(a.join("script.sh"), fs::Permissions::from_mode(0o644))?;
+                fs::set_permissions(b.join("script.sh"), fs::Permissions::from_mode(0o755))?;
+                Ok(())
+            }),
+            ("symlink", |a, b| {
+                fs::write(a.join("target.txt"), "ok\n")?;
+                fs::write(b.join("target.txt"), "ok\n")?;
+                symlink("target.txt", b.join("link.txt"))?;
+                Ok(())
+            }),
+            ("space_path", |a, b| {
+                fs::write(a.join("picker button"), "old\n")?;
+                fs::write(b.join("picker button"), "new\n")?;
+                Ok(())
+            }),
+            ("empty_add", |_a, b| {
+                fs::write(b.join("empty.txt"), "")?;
+                Ok(())
+            }),
+        ];
+        for (name, setup) in cases {
+            let tmp = tempfile::tempdir()?;
+            let a = tmp.path().join("a");
+            let b = tmp.path().join("b");
+            fs::create_dir(&a)?;
+            fs::create_dir(&b)?;
+            setup(&a, &b)?;
+            let mut changed = Vec::new();
+            diff_paths(&a, &b, Path::new(""), &mut changed)?;
+            let fast_out = tmp.path().join("fast.patch");
+            assert!(
+                !try_fast_diff(&a, &b, &changed, &fast_out)?,
+                "case {name} should fall back to git diff"
+            );
+            assert!(!fast_out.exists());
+            let patch = tmp.path().join("fallback.patch");
+            diff(&a, &b, &patch)?;
+            let applied = tmp.path().join("applied");
+            copy_tree(&a, &applied)?;
+            let status = Command::new("git")
+                .current_dir(&applied)
+                .env("GIT_CEILING_DIRECTORIES", tmp.path())
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args([
+                    "apply",
+                    "--no-index",
+                    "--binary",
+                    "--whitespace=nowarn",
+                    "--",
+                ])
+                .arg(&patch)
+                .status()?;
+            assert!(status.success(), "case {name}: git apply failed");
+            assert_trees_byte_identical(&applied, &b)?;
+        }
         Ok(())
     }
 }
