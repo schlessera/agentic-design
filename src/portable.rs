@@ -1390,7 +1390,11 @@ fn export_artifact_inner(
         );
         let copy = tempfile::tempdir_in(&store.home)?;
         let root = copy.path().join("site");
-        source::copy_tree(Path::new(arg(&selected[0], "site")?), &root)?;
+        let src_site = Path::new(arg(&selected[0], "site")?);
+        if stage_html_site(src_site, &root).is_err() {
+            let _ = fs::remove_dir_all(&root);
+            source::copy_tree(src_site, &root)?;
+        }
         selected[0]["site"] = json!(root);
         let warnings = render_with_pool(pool, &json!({"format":format,"tiles":selected}))?;
         zip("pack", &root, &output)?;
@@ -1637,6 +1641,47 @@ fn link_checked_tree(from: &Path, to: &Path) -> Result<()> {
             } else {
                 ensure!(ft.is_file(), "Expected a regular file: {}", src.display());
                 fs::hard_link(&src, &dst)?;
+            }
+        }
+        Ok(())
+    }
+    ensure!(
+        fs::symlink_metadata(from)?.is_dir(),
+        "Expected a source directory: {}",
+        from.display()
+    );
+    walk(from, to, Path::new(""))
+}
+
+/// Stage a built preview site for `artifact.export(format="html")`.
+/// Copies `.html`/`.htm`/`.json` files independently (since `portable.ts` may
+/// strip the preview bridge, inject theme/redirect scripts, or prune story
+/// catalogs in place) and hardlinks immutable assets (`.js`, `.css`, fonts,
+/// images) so zero asset bytes are duplicated and `portable.ts`'s inode-keyed
+/// asset cache hits immediately.
+fn stage_html_site(from: &Path, to: &Path) -> Result<()> {
+    fn walk(from: &Path, to: &Path, rel: &Path) -> Result<()> {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let next_rel = rel.join(&name);
+            source::check_path(&next_rel)?;
+            let src = entry.path();
+            let dst = to.join(&name);
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                walk(&src, &dst, &next_rel)?;
+            } else {
+                ensure!(ft.is_file(), "Expected a regular file: {}", src.display());
+                let editable = src.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("html")
+                        || ext.eq_ignore_ascii_case("htm")
+                        || ext.eq_ignore_ascii_case("json")
+                });
+                if editable || fs::hard_link(&src, &dst).is_err() {
+                    source::independent_copy(&src, &dst)?;
+                }
             }
         }
         Ok(())
@@ -3387,6 +3432,49 @@ with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_DEFLATED) as z:
         assert_eq!(fs::read(restored_dir.join("a.txt"))?, b"hello\nrust\n");
         assert!(!restored_dir.join("remove.txt").exists());
         assert_eq!(fs::read(restored_dir.join("added.txt"))?, b"new file");
+        Ok(())
+    }
+
+    #[test]
+    fn stage_html_site_hardlinks_immutable_assets_and_isolates_html_json() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("site");
+        fs::create_dir_all(src.join("assets"))?;
+        fs::write(src.join("index.html"), b"<html>orig</html>")?;
+        fs::write(src.join("index.json"), b"{\"entries\":{}}")?;
+        fs::write(src.join("assets/app.js"), b"console.log('hi')")?;
+        fs::write(src.join("assets/style.css"), b"body{margin:0}")?;
+
+        let dst = tmp.path().join("staged");
+        stage_html_site(&src, &dst)?;
+
+        // Immutable assets share inode with source (zero-copy).
+        assert_eq!(
+            fs::metadata(src.join("assets/app.js"))?.ino(),
+            fs::metadata(dst.join("assets/app.js"))?.ino()
+        );
+        assert_eq!(
+            fs::metadata(src.join("assets/style.css"))?.ino(),
+            fs::metadata(dst.join("assets/style.css"))?.ino()
+        );
+        // Editable HTML/JSON are independent copies so in-place edits never touch source.
+        assert_ne!(
+            fs::metadata(src.join("index.html"))?.ino(),
+            fs::metadata(dst.join("index.html"))?.ino()
+        );
+        assert_ne!(
+            fs::metadata(src.join("index.json"))?.ino(),
+            fs::metadata(dst.join("index.json"))?.ino()
+        );
+        fs::write(dst.join("index.html"), b"<html>edited</html>")?;
+        fs::write(dst.join("index.json"), b"{\"entries\":{\"a\":1}}")?;
+        assert_eq!(fs::read(src.join("index.html"))?, b"<html>orig</html>");
+        assert_eq!(fs::read(src.join("index.json"))?, b"{\"entries\":{}}");
+
+        // Symlinks are rejected.
+        symlink(src.join("assets/app.js"), src.join("bad.js"))?;
+        let bad_dst = tmp.path().join("staged_bad");
+        assert!(stage_html_site(&src, &bad_dst).is_err());
         Ok(())
     }
 }

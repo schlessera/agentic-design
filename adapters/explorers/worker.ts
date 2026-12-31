@@ -2,10 +2,12 @@
 // Keeps Vite, Storybook, and Histoire modules warm in V8 across revisions of
 // the same workspace while writing each build into an isolated site directory.
 import { createInterface } from 'node:readline'
-import { build, preload } from './build.ts'
 import { drainTimings, startTimings } from './commands.ts'
-import { cleanupWarmState, installStdoutGuard, type FileChanges, type WarmState } from './fast.ts'
+import { cleanupWarmState, installStdoutGuard, type FileChanges, type WarmState } from './vite-app-fast.ts'
 import type { Options } from './catalog.ts'
+
+let buildModPromise: Promise<typeof import('./build.ts')> | undefined
+const loadBuild = () => (buildModPromise ??= import('./build.ts'))
 
 // Reserve stdout exclusively for NDJSON responses; route everything else to stderr.
 const sendRaw = installStdoutGuard()
@@ -66,6 +68,9 @@ for await (const line of rl) {
   if (req.op === 'ping') {
     if (idleTimer) clearTimeout(idleTimer)
     send({ id: req.id, ok: true, result: { pong: true } })
+    // Preload build.ts asynchronously after responding so cold warmup slots
+    // have discover/catalog/settings ready before the first build arrives.
+    if (!buildModPromise) setImmediate(() => { void loadBuild().catch(() => {}) })
     if (!closing && !process.stdin.readableEnded) armIdle()
     continue
   }
@@ -76,6 +81,7 @@ for await (const line of rl) {
     let warm = false
     try {
       if (req.source) {
+        const { preload } = await loadBuild()
         warm = await preload(req.source, req.options ?? {}, { state, cacheDir: req.cacheDir })
       }
     } catch (error) {
@@ -94,6 +100,7 @@ for await (const line of rl) {
   startTimings(Boolean(req.timings))
   try {
     if (state.vendorPending) await state.vendorPending
+    const { build } = await loadBuild()
     const result = await build(req.source!, req.destination!, req.story!, req.options ?? {}, {
       skipInstall: req.skipInstall,
       cacheDir: req.cacheDir,

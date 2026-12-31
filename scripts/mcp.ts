@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync, realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import http from 'node:http'
+import net from 'node:net'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -22,8 +22,23 @@ const profile = process.env.DESIGN_CLIENT_PROFILE
 const operations = profile ? agentTools : localTools
 const server = new McpServer({name:'agentic-design', version:metadata.version})
 const toolNames = new Map([...operations.keys()].map(op => ['design_' + op.replaceAll('.', '_'), op]))
+const shapeKeys = new Map([...operations.entries()].map(([op, schema]) => [op, Object.keys(schema.inputSchema.shape)]))
 const SERVICE_PROTOCOL = 1
+const SERVICE_PROTOCOL_STR = String(SERVICE_PROTOCOL)
 const sshSession = Boolean(process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY)
+
+const RAND_POOL_SIZE = 4096
+let randPool = randomBytes(RAND_POOL_SIZE)
+let randOffset = 0
+function nextRequestId(): string {
+  if (randOffset + 16 > randPool.length) {
+    randPool = randomBytes(RAND_POOL_SIZE)
+    randOffset = 0
+  }
+  const id = randPool.toString('hex', randOffset, randOffset + 16)
+  randOffset += 16
+  return id
+}
 
 type ServiceEndpoint = { port: number, token: string, releaseVersion?: string, protocol?: number }
 let cachedEndpoint: ServiceEndpoint | undefined
@@ -91,8 +106,10 @@ function scopeProject(operation: string, values: Record<string, unknown>) {
   }
 }
 
-function recordCliCommand(operation: string, outcome: 'ok' | 'error', durationMs: number, request?: RequestLog) {
-  if (!sshSession && outcome === 'ok' && ['service.status', 'host.next', 'host.status'].includes(operation)) return
+type CliLog = { operation: string, outcome: 'ok' | 'error', durationMs: number }
+
+function emitCliCommand(operation: string, outcome: 'ok' | 'error', durationMs: number, request?: RequestLog) {
+  if (!sshSession && outcome === 'ok' && (operation === 'service.status' || operation === 'host.next' || operation === 'host.status')) return
   recentInlineCliLog = true
   record('cli.command', {
     source: 'cli',
@@ -107,11 +124,98 @@ function recordCliCommand(operation: string, outcome: 'ok' | 'error', durationMs
   })
 }
 
-const loopbackAgent = new http.Agent({
-  keepAlive: true,
-  keepAliveMsecs: 30_000,
-  maxSockets: 16,
-})
+function deferCliCommand(operation: string, outcome: 'ok' | 'error', durationMs: number, request?: RequestLog) {
+  if (!sshSession && outcome === 'ok' && (operation === 'service.status' || operation === 'host.next' || operation === 'host.status')) return
+  recentInlineCliLog = true
+  if (request && !request.done) {
+    request.cliLog = { operation, outcome, durationMs }
+    return
+  }
+  emitCliCommand(operation, outcome, durationMs, request)
+}
+
+const MAX_IDLE_SOCKETS = 16
+const HEADER_END = Buffer.from('\r\n\r\n')
+const CRLF = Buffer.from('\r\n')
+
+type IdleSocket = {
+  port: number
+  sock: net.Socket
+  onIdleError: () => void
+  onIdleClose: () => void
+}
+const idleSockets: IdleSocket[] = []
+
+function dropIdleSocket(entry: IdleSocket) {
+  const idx = idleSockets.indexOf(entry)
+  if (idx !== -1) idleSockets.splice(idx, 1)
+  entry.sock.off('error', entry.onIdleError)
+  entry.sock.off('close', entry.onIdleClose)
+}
+
+function acquireSocket(port: number): { sock: net.Socket, reused: boolean } {
+  while (idleSockets.length > 0) {
+    const entry = idleSockets.pop()!
+    entry.sock.off('error', entry.onIdleError)
+    entry.sock.off('close', entry.onIdleClose)
+    if (entry.port === port && !entry.sock.destroyed && entry.sock.readable && entry.sock.writable) {
+      entry.sock.ref()
+      return { sock: entry.sock, reused: true }
+    }
+    entry.sock.destroy()
+  }
+  const sock = net.connect({ host: '127.0.0.1', port })
+  sock.setNoDelay(true)
+  return { sock, reused: false }
+}
+
+function releaseSocket(port: number, sock: net.Socket) {
+  if (sock.destroyed || !sock.readable || !sock.writable || idleSockets.length >= MAX_IDLE_SOCKETS) {
+    sock.destroy()
+    return
+  }
+  const entry: IdleSocket = {
+    port,
+    sock,
+    onIdleError: () => { dropIdleSocket(entry); sock.destroy() },
+    onIdleClose: () => { dropIdleSocket(entry) },
+  }
+  sock.on('error', entry.onIdleError)
+  sock.on('close', entry.onIdleClose)
+  sock.unref()
+  idleSockets.push(entry)
+}
+
+let warmupPromise: Promise<void> | undefined
+
+async function warmupLoopback() {
+  const ep = await readEndpoint()
+  if (!endpointCompatible(ep)) return
+  cachedEndpoint = ep
+  if (idleSockets.length > 0) return
+  await new Promise<void>(resolve => {
+    const sock = net.connect({ host: '127.0.0.1', port: ep.port })
+    sock.setNoDelay(true)
+    sock.unref()
+    let done = false
+    const finishWarm = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const onError = () => { sock.destroy(); finishWarm() }
+    const timer = setTimeout(() => { sock.destroy(); finishWarm() }, 200)
+    timer.unref()
+    sock.once('error', onError)
+    sock.once('connect', () => {
+      sock.off('error', onError)
+      if (cachedEndpoint?.port === ep.port) releaseSocket(ep.port, sock)
+      else sock.destroy()
+      finishWarm()
+    })
+  })
+}
 
 function isRetryableConnectError(err: unknown): boolean {
   const e = err as { code?: string, cause?: { code?: string } }
@@ -121,14 +225,38 @@ function isRetryableConnectError(err: unknown): boolean {
 
 type LoopbackReply = {
   status: number
-  headers: http.IncomingHttpHeaders
+  release?: string
+  protocol?: string
   text: string
+}
+
+function decodeChunkedBody(buf: Buffer, offset: number): { done: boolean, text?: string } {
+  const parts: Buffer[] = []
+  let pos = offset
+  while (true) {
+    const lineEnd = buf.indexOf(CRLF, pos)
+    if (lineEnd === -1) return { done: false }
+    const line = buf.toString('latin1', pos, lineEnd)
+    const semi = line.indexOf(';')
+    const size = parseInt((semi === -1 ? line : line.slice(0, semi)).trim(), 16)
+    if (!Number.isFinite(size) || size < 0) throw new Error('Invalid chunk size in service response')
+    pos = lineEnd + 2
+    if (size === 0) {
+      if (buf.length < pos + 2) return { done: false }
+      return { done: true, text: parts.length === 1 ? parts[0].toString('utf8') : Buffer.concat(parts).toString('utf8') }
+    }
+    if (buf.length < pos + size + 2) return { done: false }
+    parts.push(buf.subarray(pos, pos + size))
+    pos += size + 2
+  }
 }
 
 function postLoopback(
   port: number,
   path: string,
-  headers: Record<string, string>,
+  token: string,
+  requestId: string | undefined,
+  compactCatalogs: boolean,
   body: string,
   timeoutMs: number,
   signal: AbortSignal,
@@ -138,56 +266,134 @@ function postLoopback(
       reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
       return
     }
-    const bodyBuf = Buffer.from(body)
+    const { sock, reused } = acquireSocket(port)
     let settled = false
-    const done = (err?: unknown, reply?: LoopbackReply) => {
-      if (settled) return
-      settled = true
+    let buf: Buffer | undefined
+    let headerEnd = -1
+    let status = 0
+    let release: string | undefined
+    let protocol: string | undefined
+    let contentLength = -1
+    let chunked = false
+    let closeAfter = false
+
+    const cleanup = () => {
       clearTimeout(timer)
       signal.removeEventListener('abort', onAbort)
-      if (err) reject(err)
-      else resolve(reply!)
+      sock.off('data', onData)
+      sock.off('error', onError)
+      sock.off('end', onEnd)
+      sock.off('close', onClose)
     }
-    const req = http.request({
-      host: '127.0.0.1',
-      port,
-      path,
-      method: 'POST',
-      agent: loopbackAgent,
-      headers: {
-        ...headers,
-        'Content-Length': String(bodyBuf.length),
-      },
-    }, res => {
-      const chunks: Buffer[] = []
-      res.on('data', chunk => chunks.push(chunk))
-      res.on('end', () => {
-        done(undefined, {
-          status: res.statusCode ?? 0,
-          headers: res.headers,
-          text: chunks.length === 1 ? chunks[0].toString('utf8') : Buffer.concat(chunks).toString('utf8'),
-        })
-      })
-      res.on('error', err => done(err))
-    })
-    req.setNoDelay(true)
+
+    const fail = (err: unknown, destroy = true) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (destroy) sock.destroy()
+      if (reused && err instanceof Error) {
+        (err as Error & { reusedSocket?: boolean }).reusedSocket = true
+      }
+      reject(err)
+    }
+
+    const succeed = (text: string, reusable: boolean) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (reusable && !closeAfter) releaseSocket(port, sock)
+      else sock.destroy()
+      resolve({ status, release, protocol, text })
+    }
+
+    const parseHeaders = (raw: Buffer, end: number) => {
+      const head = raw.toString('latin1', 0, end)
+      const firstEnd = head.indexOf('\r\n')
+      const statusLine = firstEnd === -1 ? head : head.slice(0, firstEnd)
+      const sp1 = statusLine.indexOf(' ')
+      const sp2 = sp1 === -1 ? -1 : statusLine.indexOf(' ', sp1 + 1)
+      status = sp1 === -1 ? 0 : parseInt(statusLine.slice(sp1 + 1, sp2 === -1 ? undefined : sp2), 10)
+      if (!Number.isInteger(status) || status <= 0) throw new Error('Invalid HTTP status line')
+      let pos = firstEnd === -1 ? head.length : firstEnd + 2
+      while (pos < head.length) {
+        let next = head.indexOf('\r\n', pos)
+        if (next === -1) next = head.length
+        const colon = head.indexOf(':', pos)
+        if (colon !== -1 && colon < next) {
+          const name = head.slice(pos, colon).toLowerCase()
+          const val = head.slice(colon + 1, next).trim()
+          if (name === 'content-length') contentLength = parseInt(val, 10)
+          else if (name === 'x-design-release') release = val
+          else if (name === 'x-design-protocol') protocol = val
+          else if (name === 'transfer-encoding' && val.toLowerCase().includes('chunked')) chunked = true
+          else if (name === 'connection' && val.toLowerCase().includes('close')) closeAfter = true
+        }
+        pos = next + 2
+      }
+    }
+
+    const onData = (chunk: Buffer) => {
+      try {
+        buf = buf === undefined ? chunk : Buffer.concat([buf, chunk])
+        if (headerEnd === -1) {
+          headerEnd = buf.indexOf(HEADER_END)
+          if (headerEnd === -1) return
+          parseHeaders(buf, headerEnd)
+        }
+        const bodyStart = headerEnd + 4
+        if (contentLength >= 0) {
+          const bodyEnd = bodyStart + contentLength
+          if (buf.length >= bodyEnd) {
+            succeed(buf.toString('utf8', bodyStart, bodyEnd), buf.length === bodyEnd)
+          }
+        } else if (chunked) {
+          const decoded = decodeChunkedBody(buf, bodyStart)
+          if (decoded.done) succeed(decoded.text!, true)
+        }
+      } catch (err) {
+        fail(err)
+      }
+    }
+
+    const onEnd = () => {
+      if (settled) return
+      if (headerEnd !== -1 && contentLength === -1 && !chunked && buf !== undefined) {
+        succeed(buf.toString('utf8', headerEnd + 4), false)
+        return
+      }
+      const err = Object.assign(new Error('Service connection closed early'), { code: 'ECONNRESET' })
+      fail(err)
+    }
+
+    const onClose = () => {
+      if (settled) return
+      const err = Object.assign(new Error('Service connection closed'), { code: 'ECONNRESET' })
+      fail(err)
+    }
+
+    const onError = (err: Error) => fail(err)
+
     const onAbort = () => {
       const reason = signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' })
-      req.destroy(reason instanceof Error ? reason : new Error(String(reason)))
-      done(reason)
+      fail(reason instanceof Error ? reason : new Error(String(reason)))
     }
+
     const timer = setTimeout(() => {
-      const err = Object.assign(new Error('Request timed out'), { name: 'TimeoutError' })
-      req.destroy(err)
-      done(err)
+      fail(Object.assign(new Error('Request timed out'), { name: 'TimeoutError' }))
     }, timeoutMs)
+
     signal.addEventListener('abort', onAbort, { once: true })
-    req.on('error', err => {
-      const tagged = err as Error & { reusedSocket?: boolean }
-      if (req.reusedSocket) tagged.reusedSocket = true
-      done(tagged)
-    })
-    req.end(bodyBuf)
+    sock.on('data', onData)
+    sock.on('error', onError)
+    sock.on('end', onEnd)
+    sock.on('close', onClose)
+
+    const bodyLen = Buffer.byteLength(body)
+    let rawReq = `POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\n`
+    if (requestId) rawReq += `x-design-request-id: ${requestId}\r\n`
+    if (compactCatalogs) rawReq += 'x-design-catalogs: compact\r\n'
+    rawReq += `Content-Length: ${bodyLen}\r\nConnection: keep-alive\r\n\r\n${body}`
+    sock.write(rawReq)
   })
 }
 
@@ -209,22 +415,19 @@ async function callDirectHttp(
     cachedEndpoint = ep
   }
 
-  const payload: Record<string, unknown> = { ...values }
-  scopeProject(operation, payload)
+  let payload = values
+  if (operation === 'task.list' && values.all !== true) {
+    payload = { ...values }
+    scopeProject(operation, payload)
+  }
   const body = JSON.stringify(payload)
   const timeoutMs = limits.tool * 1000
   const compactCatalogs = (operation === 'task.get' && payload.detail !== 'full')
     || (operation === 'task.list' && payload.summary === true)
+  const path = '/api/' + operation
 
-  const send = (target: ServiceEndpoint) => {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${target.token}`,
-      'Content-Type': 'application/json',
-      ...(request?.requestId ? { 'x-design-request-id': request.requestId } : {}),
-      ...(compactCatalogs ? { 'x-design-catalogs': 'compact' } : {}),
-    }
-    return postLoopback(target.port, `/api/${operation}`, headers, body, timeoutMs, signal)
-  }
+  const send = (target: ServiceEndpoint) =>
+    postLoopback(target.port, path, target.token, request?.requestId, compactCatalogs, body, timeoutMs, signal)
 
   let res: LoopbackReply
   try {
@@ -245,7 +448,7 @@ async function callDirectHttp(
             throw freshErr
           }
           if (!isRetryableConnectError(freshErr)) {
-            recordCliCommand(operation, 'error', performance.now() - started, request)
+            deferCliCommand(operation, 'error', performance.now() - started, request)
             throw freshErr
           }
           res = undefined as unknown as LoopbackReply
@@ -261,31 +464,25 @@ async function callDirectHttp(
           res = await send(next)
         } catch (retryErr) {
           if (signal.aborted) finish('cancelled', undefined, request)
-          recordCliCommand(operation, 'error', performance.now() - started, request)
+          deferCliCommand(operation, 'error', performance.now() - started, request)
           throw retryErr
         }
       }
     } else {
-      recordCliCommand(operation, 'error', performance.now() - started, request)
+      deferCliCommand(operation, 'error', performance.now() - started, request)
       throw err
     }
   }
 
-  const serverRelease = Array.isArray(res.headers['x-design-release'])
-    ? res.headers['x-design-release'][0]
-    : res.headers['x-design-release']
-  const serverProtocol = Array.isArray(res.headers['x-design-protocol'])
-    ? res.headers['x-design-protocol'][0]
-    : res.headers['x-design-protocol']
-  if ((serverRelease && serverRelease !== metadata.version)
-      || (serverProtocol && serverProtocol !== String(SERVICE_PROTOCOL))) {
+  if ((res.release && res.release !== metadata.version)
+      || (res.protocol && res.protocol !== SERVICE_PROTOCOL_STR)) {
     cachedEndpoint = undefined
     return undefined
   }
 
   const text = res.text
   if (res.status < 200 || res.status >= 300) {
-    recordCliCommand(operation, 'error', performance.now() - started, request)
+    deferCliCommand(operation, 'error', performance.now() - started, request)
     let message = 'Operation failed'
     try {
       const parsed = JSON.parse(text)
@@ -293,7 +490,7 @@ async function callDirectHttp(
     } catch {}
     throw new Error(message)
   }
-  recordCliCommand(operation, 'ok', performance.now() - started, request)
+  deferCliCommand(operation, 'ok', performance.now() - started, request)
   return text
 }
 
@@ -306,18 +503,38 @@ function describe(request:JSONRPCRequest) {
   const payload = params?.arguments as {operation?:string,input?:object}|undefined
   const op = generic ? payload?.operation : toolNames.get(params?.name as string)
   const input = generic ? payload?.input : payload
-  const schema = op && operations.get(op)
-  return schema ? {op, generic, args:Object.keys(schema.inputSchema.shape).filter(k => Object.hasOwn(input ?? {}, k))}
-    : {op:'unknown', generic}
+  const keys = op ? shapeKeys.get(op) : undefined
+  if (!keys) return {op:'unknown', generic}
+  const args: string[] = []
+  if (input && typeof input === 'object') {
+    for (let i = 0; i < keys.length; i++) {
+      if (Object.hasOwn(input, keys[i])) args.push(keys[i])
+    }
+  }
+  return {op, generic, args}
 }
 
-type RequestLog = {started:number, requestId:string, fields:Record<string,unknown>, executed?:boolean, done?:boolean}
+type RequestLog = {started:number, requestId:string, fields:Record<string,unknown>, executed?:boolean, done?:boolean, cliLog?:CliLog}
 const active = new AsyncLocalStorage<RequestLog>()
 function finish(outcome:string, reason?:string, request = active.getStore()) {
   if (!request || request.done) return
   request.done = true
+  if (request.cliLog) {
+    const cli = request.cliLog
+    request.cliLog = undefined
+    emitCliCommand(cli.operation, cli.outcome, cli.durationMs, request)
+  }
   record('mcp.request', {source:'mcp', remote:!!profile, ...request.fields, requestId:request.requestId,
     durationMs:performance.now() - request.started, outcome, reason})
+}
+
+const preSerializedResults = new WeakMap<object, string>()
+
+function writeStdoutLine(line: string): Promise<void> {
+  return new Promise(resolve => {
+    if (process.stdout.write(line)) resolve()
+    else process.stdout.once('drain', resolve)
+  })
 }
 
 class ObservedStdio extends StdioServerTransport {
@@ -330,65 +547,107 @@ class ObservedStdio extends StdioServerTransport {
         record('mcp.notification', {source:'mcp', remote:!!profile, op:known.includes(message.method) ? message.method : 'unknown'})
         return dispatch(message)
       }
-      active.run({started:performance.now(), requestId:randomBytes(16).toString('hex'), fields:describe(message)},
+      active.run({started:performance.now(), requestId:nextRequestId(), fields:describe(message)},
         () => dispatch(message))
     }
     return super.start()
   }
   override async send(message:JSONRPCMessage) {
-    await super.send(message)
-    if ('error' in message) finish('error', 'protocol')
-    if ('result' in message) {
-      if (message.result.isError) finish('error', active.getStore()?.executed ? 'operation' : 'validation')
-      else finish('ok')
+    const req = active.getStore()
+    const isInit = req?.fields.op === 'initialize'
+    if (isInit) {
+      if (warmupPromise) await warmupPromise
+      if ('error' in message) finish('error', 'protocol', req)
+      else if ('result' in message) finish(message.result.isError ? 'error' : 'ok', message.result.isError ? 'validation' : undefined, req)
+    }
+    if ('result' in message && 'id' in message && typeof message.result === 'object' && message.result !== null) {
+      const pre = preSerializedResults.get(message.result)
+      if (pre !== undefined) {
+        await writeStdoutLine(`{"result":${pre},"jsonrpc":"2.0","id":${JSON.stringify(message.id)}}\n`)
+      } else {
+        await super.send(message)
+      }
+    } else {
+      await super.send(message)
+    }
+    if (!isInit) {
+      if ('error' in message) finish('error', 'protocol', req)
+      if ('result' in message) {
+        if (message.result.isError) finish('error', req?.executed ? 'operation' : 'validation', req)
+        else finish('ok', undefined, req)
+      }
     }
   }
 }
 
 // Only send the state needed for the next action. The service and full CLI
 // responses retain the entire record, including superseded evidence.
-function select(row:any, keys:string) {
-  return Object.fromEntries(keys.split(' ').filter(k => row[k] != null).map(k => [k,row[k]]))
+const TASK_KEYS = 'id name feature checkout worker host mode connected autoDelivery nextAction offerCount transferred policy delegation decision reserved permissions standalone story view viewSettings simulated explorer framework lockedId pendingLock partLocks gaps coverage refresh previewBuild previewBuildError implementationVersion preparedPatch'.split(' ')
+const IMPL_KEYS = 'requestId revisionId candidateId status scope scopeReason repairNote attempts maxAttempts deadlineMs pausedAtMs spentCents patchId planId runId checkIds checks review gaps'.split(' ')
+const SCOPE_KEYS = ['kind', 'filters']
+const REV_KEYS = 'id role label title intent status error superseded simulated refreshed buildComplete reviewInput nextAction screenVerdictRequired'.split(' ')
+const OBS_KEYS = ['id', 'view', 'kind']
+const CASE_KEYS = 'id title status required revisionId observationId view width height theme error'.split(' ')
+const AUTO_KEYS = 'active source check checkReason stopReason mandatory remaining limits spend'.split(' ')
+const MAT_KEYS = ['id', 'title', 'source']
+const RECEIPT_KEYS = ['id', 'lockedId', 'pendingLock', 'partLocks']
+const COMPARISON_KEYS = ['view', 'viewSettings']
+const STATE_REVIEW_KEYS = ['status', 'revisionId', 'observationId']
+const RECEIPT_CASE_KEYS = ['id', 'status', 'required']
+
+function selectKeys(row:any, keys:readonly string[]) {
+  const out: Record<string, any> = {}
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]
+    const v = row[k]
+    if (v != null) out[k] = v
+  }
+  return out
 }
+
 function summary(operation:string, result:any, input:Record<string,unknown>) {
   if (input.detail === 'full') return result
   if (operation === 'task.get') {
-    const task = select(result, 'id name feature checkout worker host mode connected autoDelivery nextAction offerCount transferred policy delegation decision reserved permissions standalone story view viewSettings simulated explorer framework lockedId pendingLock partLocks gaps coverage refresh previewBuild previewBuildError implementationVersion preparedPatch')
-    if (result.implementation) task.implementation = select(result.implementation,
-      'requestId revisionId candidateId status scope scopeReason repairNote attempts maxAttempts deadlineMs pausedAtMs spentCents patchId planId runId checkIds checks review gaps')
-    if (result.inputScope) task.inputScope = select(result.inputScope,'kind filters')
+    const task = selectKeys(result, TASK_KEYS)
+    if (result.implementation) task.implementation = selectKeys(result.implementation, IMPL_KEYS)
+    if (result.inputScope) task.inputScope = selectKeys(result.inputScope, SCOPE_KEYS)
     const events = result.events
     const last = events.findLast((event:any) => event.status === 'acted')
     task.events = events.filter((event:any) => event.status !== 'acted' || event === last)
     task.revisions = result.revisions.filter((r:any) => !r.superseded || r.id === result.lockedId)
       .map((r:any) => {
-        const revision = select(r,'id role label title intent status error superseded simulated refreshed buildComplete reviewInput nextAction screenVerdictRequired')
+        const revision = selectKeys(r, REV_KEYS)
         // Keep the latest render IDs for evidence.read without the replay log.
         const renders = r.observations?.filter((o:any) => o.kind === 'render' && !o.caseId && (!r.attempt || r.attempt === o.attempt))
-        if (renders?.length) revision.observations = renders.slice(-2).map((o:any) => select(o,'id view kind'))
+        if (renders?.length) revision.observations = renders.slice(-2).map((o:any) => selectKeys(o, OBS_KEYS))
         return revision
       })
-    task.cases = result.cases?.map((row:any) => select(row,'id title status required revisionId observationId view width height theme error'))
-    task.automation = result.automation && select(result.automation, 'active source check checkReason stopReason mandatory remaining limits spend')
-    task.materials = result.materials?.map((row:any) => select(row,'id title source'))
+    task.cases = result.cases?.map((row:any) => selectKeys(row, CASE_KEYS))
+    task.automation = result.automation && selectKeys(result.automation, AUTO_KEYS)
+    task.materials = result.materials?.map((row:any) => selectKeys(row, MAT_KEYS))
     task.detail = 'summary'
     return task
   }
   if (['comparison.set','direction.lock','direction.unlock','state.inventory','state.review'].includes(operation)) {
-    const receipt = select(result, 'id lockedId pendingLock partLocks')
-    if (operation === 'comparison.set') return {...receipt,...select(result,'view viewSettings')}
+    const receipt = selectKeys(result, RECEIPT_KEYS)
+    if (operation === 'comparison.set') return {...receipt,...selectKeys(result, COMPARISON_KEYS)}
     receipt.gaps = result.gaps
     if (operation === 'state.review') {
       const board = result.implementation?.candidateId === input.revisionId ? result.implementation : result
       receipt.gaps = board.gaps
       const row = board.cases.find((c:any) => c.id === input.caseId)
-      return {...receipt,caseId:input.caseId,...select(row,'status revisionId observationId')}
+      return {...receipt,caseId:input.caseId,...selectKeys(row, STATE_REVIEW_KEYS)}
     }
-    receipt.cases = result.cases?.map((c:any)=>select(c,'id status required'))
+    receipt.cases = result.cases?.map((c:any)=>selectKeys(c, RECEIPT_CASE_KEYS))
     return receipt
   }
   return result
 }
+
+type TaskGetMemo = { raw: string, full: boolean, result: CallToolResult, serialized: string }
+const taskGetMemo: TaskGetMemo[] = []
+const TASK_GET_MEMO_MAX = 4
+const TASK_GET_MEMO_MAX_BYTES = 512 * 1024
 
 // Keep the MCP channel exclusively for JSON-RPC. In particular, large requests
 // go on the CLI's stdin and never into shell commands or process arguments.
@@ -397,12 +656,13 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
   if (request) {
     request.executed = true
     for (const [key, id] of Object.entries(input)) {
-      if (['taskId','eventId','revisionId'].includes(key) && typeof id === 'string' &&
+      if ((key === 'taskId' || key === 'eventId' || key === 'revisionId') && typeof id === 'string' &&
           /^(?:w-[a-f0-9]{32}-)?[a-f0-9]{32}$/.test(id)) request.fields[key] = id
     }
   }
-  const values:Record<string,unknown> = {...input}
-  if (operation === 'task.list') values.summary ??= values.detail !== 'full'
+  const values: Record<string, unknown> = operation === 'task.list'
+    ? { ...input, summary: (input as Record<string, unknown>).summary ?? (input as Record<string, unknown>).detail !== 'full' }
+    : (input as Record<string, unknown>)
   let output: string | undefined
   if (!profile && operation !== 'logs.query' && operation !== 'task.link') {
     output = await callDirectHttp(operation, values, signal, request)
@@ -425,6 +685,15 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
       child.stdin!.on('error', reject).end(JSON.stringify(values))
     })
   }
+  if (!profile && operation === 'task.get') {
+    const full = values.detail === 'full'
+    for (let i = 0; i < taskGetMemo.length; i++) {
+      const entry = taskGetMemo[i]
+      if (entry.full === full && entry.raw === output) {
+        return entry.result
+      }
+    }
+  }
   // A response from a remote server must never select a path on this device.
   const needsReviver = Boolean(profile) || output.includes('"marker"')
   let result = needsReviver
@@ -438,6 +707,17 @@ async function call(operation: string, input: object, signal: AbortSignal): Prom
     }
   }
   result = summary(operation, result, values)
+  if (!profile && operation === 'task.get') {
+    const text = JSON.stringify(result)
+    const callResult: CallToolResult = { content: [{ type: 'text', text }], structuredContent: result }
+    if (output.length <= TASK_GET_MEMO_MAX_BYTES) {
+      const serialized = JSON.stringify(callResult)
+      preSerializedResults.set(callResult, serialized)
+      if (taskGetMemo.length >= TASK_GET_MEMO_MAX) taskGetMemo.shift()
+      taskGetMemo.push({ raw: output, full: values.detail === 'full', result: callResult, serialized })
+    }
+    return callResult
+  }
   const content: CallToolResult['content'] = []
   async function readImageData(row:any, screen = false): Promise<string | undefined> {
     const field = operation === 'reference.read' ? 'image' : screen ? 'screenPng' : 'png'
@@ -498,4 +778,5 @@ server.registerTool('design_call', {
 }, ({operation,input}, {signal}) => call(operation, operations.get(operation)!.inputSchema.parse(input ?? {}), signal))
 
 server.server.onerror = error => record('mcp.transport', {source:'mcp', outcome:'error', reason:failure(error)})
+if (!profile) warmupPromise = warmupLoopback().catch(() => {})
 await server.connect(new ObservedStdio())

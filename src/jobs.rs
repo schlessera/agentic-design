@@ -884,7 +884,7 @@ impl Jobs {
             prepared.push((name, context, url));
         }
         let stored_images: Vec<(String, PathBuf)> = if same_view_capture {
-            let stored = store.put_image_path(t, &fs::read(tmp.path().join("0.png"))?)?;
+            let stored = store.put_image_from_file(t, &tmp.path().join("0.png"))?;
             vec![stored; prepared.len()]
         } else if prepared.len() > 1 {
             let tmp_dir = tmp.path();
@@ -892,13 +892,12 @@ impl Jobs {
                 let handles: Vec<_> = (1..prepared.len())
                     .map(|index| {
                         s.spawn(move || {
-                            store
-                                .put_image_path(t, &fs::read(tmp_dir.join(format!("{index}.png")))?)
+                            store.put_image_from_file(t, &tmp_dir.join(format!("{index}.png")))
                         })
                     })
                     .collect();
                 let mut out = Vec::with_capacity(prepared.len());
-                out.push(store.put_image_path(t, &fs::read(tmp_dir.join("0.png"))?)?);
+                out.push(store.put_image_from_file(t, &tmp_dir.join("0.png"))?);
                 for h in handles {
                     out.push(h.join().unwrap()?);
                 }
@@ -907,9 +906,7 @@ impl Jobs {
         } else {
             let mut out = Vec::with_capacity(prepared.len());
             for index in 0..prepared.len() {
-                out.push(
-                    store.put_image_path(t, &fs::read(tmp.path().join(format!("{index}.png")))?)?,
-                );
+                out.push(store.put_image_from_file(t, &tmp.path().join(format!("{index}.png")))?);
             }
             out
         };
@@ -993,10 +990,7 @@ impl Jobs {
                 arg(row, "url")?.starts_with(&expected_prefix),
                 "Unexpected render origin"
             );
-            let bytes = fs::read(folder.join(format!("{index}.png")))?;
-            let size = bytes.len();
-            let (hash, path) = store.put_image_path(t, &bytes)?;
-            Ok((hash, path, size))
+            store.put_image_from_file_sized(t, &folder.join(format!("{index}.png")))
         };
         let unique_captures: Vec<(String, PathBuf, usize)> = if rendered.len() >= 2 {
             let store_one = &store_one;
@@ -1171,7 +1165,7 @@ impl Jobs {
             let details: Value = serde_json::from_slice(&fs::read(file)?)?;
             return Ok(json!({"revisionId":rid,"url":url,"view":view,"foundations":details}));
         }
-        let (hash, image_path) = store.put_image_path(t, &fs::read(&file)?)?;
+        let (hash, image_path) = store.put_image_from_file(t, &file)?;
         context.insert("view".into(), json!(view));
         store.claimed(&t.id,input["claimId"].as_str(),None,|task|{
             if let Some(case) = case {

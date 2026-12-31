@@ -17,14 +17,165 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ffi::OsStr,
     fs::{self, File},
     io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
+
+/// Pure-Rust FIPS 180-4 SHA-1 used for Git blob OID comparison (`dirty_paths`)
+/// and `.git/index` trailer checksum verification (`check_head`).
+struct Sha1 {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha1 {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len += data.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+fn git_blob_sha1(data: &[u8]) -> [u8; 20] {
+    let mut sha = Sha1::new();
+    let header = format!("blob {}\0", data.len());
+    sha.update(header.as_bytes());
+    sha.update(data);
+    sha.finalize()
+}
+
+fn hex_to_oid20(hex: &[u8]) -> Option<[u8; 20]> {
+    if hex.len() != 40 {
+        return None;
+    }
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 20];
+    for i in 0..20 {
+        out[i] = (nibble(hex[i * 2])? << 4) | nibble(hex[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
+fn hex_encode_lower(bytes: &[u8], out: &mut [u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -328,27 +479,30 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
     Ok(r)
 }
 
-fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> {
+type PreparedPatch = (Inputs, Plan, Task, Option<Registry>, bool, Option<Vec<u8>>);
+
+fn prepare(store: &Store, task: &Task, input: &Value) -> Result<PreparedPatch> {
     let rid = input["revisionId"]
         .as_str()
         .or(task.locked_id.as_deref())
         .context("Choose a locked revision")?;
     let r_design = reviewed(store, task, rid)?;
     let candidate = input["candidateId"].as_str();
-    let projected;
-    let (board, r) = if let Some(cid) = candidate {
-        projected = implementation::target(store, task, Some(cid))?;
-        let r = reviewed(store, &projected, cid)?;
-        (&projected, r)
+    let (board, r_owned);
+    let r = if let Some(cid) = candidate {
+        board = implementation::target(store, task, Some(cid))?;
+        r_owned = reviewed(store, &board, cid)?.clone();
+        &r_owned
     } else {
-        (task, r_design)
+        board = task.clone();
+        r_design
     };
     let registry = if candidate.is_none() && implementation::requires_candidate(task) {
         None
     } else {
-        Registry::load(store, board, rid, &r.id)?
+        Registry::load(store, &board, rid, &r.id)?
     };
-    let plan_id = registry.map(|p| p.plan_id);
+    let plan_id = registry.as_ref().map(|p| p.plan_id.clone());
     ensure!(
         input["planId"]
             .as_str()
@@ -382,7 +536,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
             plan.attribution = attribution;
             paths.save(&plan)?;
         }
-        return Ok((paths, plan));
+        return Ok((paths, plan, board, registry, false, None));
     }
     let manifest = (!task.standalone).then(|| store.manifest(task));
     let (submodules_res, trees_res) = std::thread::scope(|s| {
@@ -436,8 +590,9 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
     fs::create_dir_all(&paths.dir)?;
     let patch = paths.dir.join("design.patch");
     source::diff(&paths.base, &paths.result, &patch)?;
+    let patch_bytes = fs::read(&patch)?;
     ensure!(
-        source::digest(&patch)? == design_hash,
+        hash(&patch_bytes) == design_hash,
         "This source no longer matches the reviewed patch"
     );
     let plan = Plan {
@@ -472,7 +627,297 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<(Inputs, Plan)> 
         attribution,
     };
     paths.save(&plan)?;
-    Ok((paths, plan))
+    Ok((paths, plan, board, registry, true, Some(patch_bytes)))
+}
+
+fn git_config_has_no_filters(git_dir: &Path) -> bool {
+    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_CONFIG_COUNT").is_some()
+        || git_dir.join("commondir").exists()
+    {
+        return false;
+    }
+    if let Ok(attrs) = fs::read_to_string(git_dir.join("info/attributes"))
+        && attrs.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+    {
+        return false;
+    }
+    let Ok(config) = fs::read_to_string(git_dir.join("config")) else {
+        return false;
+    };
+    let lower = config.to_ascii_lowercase();
+    !lower.contains("autocrlf")
+        && !lower.contains("eol")
+        && !lower.contains("filter")
+        && !lower.contains("safecrlf")
+        && !lower.contains("worktree")
+        && !lower.contains("include")
+}
+
+// Fast 1-process dirty_paths: `git ls-tree -r -z <head>` + pure-Rust parallel
+// Git blob SHA-1 comparison against `base`. Returns Ok(None) to fall back to
+// the 3-command git path whenever attributes, filters, CRLF conversion, or
+// non-SHA1 formats could apply.
+fn try_dirty_paths_fast(
+    plan: &Plan,
+    base: &Path,
+    git_dir: &Path,
+    manifest_submodules: Option<&BTreeSet<PathBuf>>,
+) -> Result<Option<BTreeSet<String>>> {
+    if plan.head.len() != 40
+        || !plan
+            .head
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !git_config_has_no_filters(git_dir)
+    {
+        return Ok(None);
+    }
+    let req_id = crate::logs::request_id();
+    let run_ls_tree = || -> Result<Vec<u8>> {
+        let output = Command::new("git")
+            .current_dir(base)
+            .env("GIT_DIR", git_dir)
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .args([
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "ls-tree",
+                "-r",
+                "-z",
+                &plan.head,
+            ])
+            .logged_output("ls-tree")?;
+        ensure!(
+            output.status.success(),
+            "The original feature base is unavailable"
+        );
+        Ok(output.stdout)
+    };
+    let (ls_tree_res, live_subs_res) = if let Some(subs) = manifest_submodules {
+        (run_ls_tree(), Ok(subs.clone()))
+    } else {
+        std::thread::scope(|s| {
+            let sub =
+                s.spawn(|| crate::logs::scoped(req_id, || source::submodules(&plan.destination)));
+            let lt = run_ls_tree();
+            (lt, sub.join().unwrap())
+        })
+    };
+    let ls_tree = ls_tree_res?;
+    let mut submodules = live_subs_res?;
+    let mut head_files: HashMap<String, (u32, [u8; 20])> = HashMap::new();
+    for row in ls_tree.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let Some(tab) = row.iter().position(|&b| b == b'\t') else {
+            return Ok(None);
+        };
+        let meta = &row[..tab];
+        let Ok(path) = std::str::from_utf8(&row[tab + 1..]) else {
+            return Ok(None);
+        };
+        let mut parts = meta.split(|&b| b == b' ');
+        let (Some(mode_bytes), Some(kind), Some(oid_hex), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Ok(None);
+        };
+        if mode_bytes == b"160000" {
+            submodules.insert(PathBuf::from(path));
+            continue;
+        }
+        if kind != b"blob" {
+            return Ok(None);
+        }
+        let mode = match mode_bytes {
+            b"100644" => 0o100644u32,
+            b"100755" => 0o100755u32,
+            b"120000" => 0o120000u32,
+            _ => return Ok(None),
+        };
+        let Some(oid) = hex_to_oid20(oid_hex) else {
+            return Ok(None);
+        };
+        head_files.insert(path.to_owned(), (mode, oid));
+    }
+
+    let mut base_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+    let mut found_gitattributes = false;
+    fn walk_base(
+        root: &Path,
+        dir: &Path,
+        submodules: &BTreeSet<PathBuf>,
+        out: &mut Vec<(String, PathBuf, fs::Metadata)>,
+        found_attrs: &mut bool,
+    ) -> Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let path = item.path();
+            let rel_path = path.strip_prefix(root)?;
+            if rel_path.ancestors().any(|d| submodules.contains(d)) {
+                continue;
+            }
+            let rel = rel_path.to_str().context("Non-UTF8 path in snapshot")?;
+            validate_path(rel)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                walk_base(root, &path, submodules, out, found_attrs)?;
+            } else {
+                if item.file_name() == OsStr::new(".gitattributes") {
+                    *found_attrs = true;
+                    return Ok(());
+                }
+                out.push((rel.to_owned(), path, meta));
+            }
+        }
+        Ok(())
+    }
+    walk_base(
+        base,
+        base,
+        &submodules,
+        &mut base_entries,
+        &mut found_gitattributes,
+    )?;
+    if found_gitattributes {
+        return Ok(None);
+    }
+
+    let mut base_names: HashSet<&str> = HashSet::with_capacity(base_entries.len());
+    for (rel, _, _) in &base_entries {
+        base_names.insert(rel.as_str());
+    }
+
+    enum CheckOutcome {
+        Clean,
+        Dirty,
+        Fallback,
+    }
+    let check_one = |(rel, path, meta): &(String, PathBuf, fs::Metadata)| -> Result<CheckOutcome> {
+        let Some(&(head_mode, head_oid)) = head_files.get(rel) else {
+            return Ok(CheckOutcome::Dirty);
+        };
+        if meta.is_symlink() {
+            if head_mode != 0o120000 {
+                return Ok(CheckOutcome::Dirty);
+            }
+            let target = fs::read_link(path)?;
+            let oid = git_blob_sha1(target.as_os_str().as_encoded_bytes());
+            return Ok(if oid == head_oid {
+                CheckOutcome::Clean
+            } else {
+                CheckOutcome::Dirty
+            });
+        }
+        if !meta.is_file() || (head_mode != 0o100644 && head_mode != 0o100755) {
+            return Ok(CheckOutcome::Dirty);
+        }
+        let exec = (meta.permissions().mode() & 0o100) != 0;
+        if exec != (head_mode == 0o100755) {
+            return Ok(CheckOutcome::Dirty);
+        }
+        let bytes = fs::read(path)?;
+        if git_blob_sha1(&bytes) == head_oid {
+            return Ok(CheckOutcome::Clean);
+        }
+        if bytes.contains(&b'\r') {
+            return Ok(CheckOutcome::Fallback);
+        }
+        Ok(CheckOutcome::Dirty)
+    };
+
+    let mut dirty = BTreeSet::new();
+    let workers = if base_entries.len() < 16 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(base_entries.len())
+    };
+    if workers <= 1 {
+        for entry in &base_entries {
+            match check_one(entry)? {
+                CheckOutcome::Clean => {}
+                CheckOutcome::Dirty => {
+                    dirty.insert(entry.0.clone());
+                }
+                CheckOutcome::Fallback => return Ok(None),
+            }
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let fallback = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+        let local_dirty: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let entries = &base_entries;
+                let next = &next;
+                let fallback = &fallback;
+                let failed = &failed;
+                let first_err = &first_err;
+                let local_dirty = &local_dirty;
+                let check_one = &check_one;
+                s.spawn(move || {
+                    let mut mine = Vec::new();
+                    loop {
+                        if failed.load(Ordering::Relaxed) || fallback.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = entries.get(idx) else {
+                            break;
+                        };
+                        match check_one(entry) {
+                            Ok(CheckOutcome::Clean) => {}
+                            Ok(CheckOutcome::Dirty) => mine.push(entry.0.clone()),
+                            Ok(CheckOutcome::Fallback) => {
+                                fallback.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            Err(err) => {
+                                failed.store(true, Ordering::Relaxed);
+                                let mut slot = first_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if !mine.is_empty() {
+                        local_dirty.lock().unwrap().extend(mine);
+                    }
+                });
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        if fallback.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        dirty.extend(local_dirty.into_inner().unwrap());
+    }
+
+    for path in head_files.keys() {
+        if !base_names.contains(path.as_str()) {
+            validate_path(path)?;
+            if !Path::new(path)
+                .ancestors()
+                .any(|dir| submodules.contains(dir))
+            {
+                dirty.insert(path.clone());
+            }
+        }
+    }
+    Ok(Some(dirty))
 }
 
 // Full feature attribution is deliberately separate from the shippable patch.
@@ -506,6 +951,16 @@ fn dirty_paths(plan: &Plan, base: &Path) -> Result<BTreeSet<String>> {
         let stored: StoredManifest = serde_json::from_slice(&bytes).ok()?;
         (stored.head == plan.head && stored.index == plan.index).then_some(stored.submodules)
     })();
+    if let Some(result) =
+        try_dirty_paths_fast(plan, base, &git_dir, submodules_from_manifest.as_ref())?
+    {
+        let mut cache = DIRTY_CACHE.lock().unwrap();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(cache_key, result.clone());
+        return Ok(result);
+    }
     let private = tempfile::tempdir()?;
     let index_file = private.path().join("index");
     let run = |args: &[&str]| -> Result<Vec<u8>> {
@@ -889,22 +1344,429 @@ fn same_git_view(a: &Tree, b: &Tree) -> Result<bool> {
     Ok(true)
 }
 
-fn replay_work(paths: &Inputs, plan: &Plan, work: &Path) -> Result<(Tree, Result<()>)> {
+fn parse_hunk_range(token: &[u8], prefix: u8) -> Option<(usize, usize)> {
+    let rest = token.strip_prefix(&[prefix])?;
+    let text = std::str::from_utf8(rest).ok()?;
+    match text.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((text.parse().ok()?, 1)),
+    }
+}
+
+fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.strip_prefix(b"@@ ")?;
+    let end = rest.windows(3).position(|w| w == b" @@")?;
+    let header = &rest[..end];
+    let mut parts = header.split(|&b| b == b' ');
+    let old = parts.next()?;
+    let new = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (old_start, old_count) = parse_hunk_range(old, b'-')?;
+    let (new_start, new_count) = parse_hunk_range(new, b'+')?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+fn matches_diff_line(actual: &[u8], content: &[u8], has_nl: bool) -> bool {
+    if has_nl {
+        actual.len() == content.len() + 1
+            && actual.ends_with(b"\n")
+            && &actual[..content.len()] == content
+    } else {
+        actual == content
+    }
+}
+
+// Pure-Rust exact unified-diff replay for standard text edits, additions, and
+// deletions inside `work`. Validates every path, target, and hunk in memory
+// before mutating disk; returns Ok(false) without touching `work` on any
+// binary patch, mode change, symlink, offset, or conflict so callers fall back
+// cleanly to `git apply`.
+fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
+    if patch.is_empty() {
+        return Ok(false);
+    }
+    let trimmed = patch.strip_suffix(b"\n").unwrap_or(patch);
+    let lines: Vec<&[u8]> = trimmed.split(|&b| b == b'\n').collect();
+    if lines.is_empty() {
+        return Ok(false);
+    }
+    let canon_dest = dest.canonicalize()?;
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    enum PatchAction {
+        Write(PathBuf, Vec<u8>, Option<u32>),
+        Delete(PathBuf),
+    }
+    let mut actions: Vec<PatchAction> = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let Some(rest) = lines[i].strip_prefix(b"diff --git a/") else {
+            return Ok(false);
+        };
+        if rest.len() < 5 || !(rest.len() - 3).is_multiple_of(2) {
+            return Ok(false);
+        }
+        let half = (rest.len() - 3) / 2;
+        if &rest[half..half + 3] != b" b/" || rest[..half] != rest[half + 3..] {
+            return Ok(false);
+        }
+        let Ok(rel) = std::str::from_utf8(&rest[..half]) else {
+            return Ok(false);
+        };
+        if rel.is_empty()
+            || rel.contains(['\r', '\0', '\t', '"', '\\'])
+            || validate_path(rel).is_err()
+            || !seen_paths.insert(rel.to_owned())
+        {
+            return Ok(false);
+        }
+        i += 1;
+
+        enum FileKind {
+            Modify,
+            Add(u32),
+            Delete(u32),
+        }
+        let kind = if let Some(m) = lines.get(i).and_then(|l| l.strip_prefix(b"new file mode ")) {
+            let mode = match m {
+                b"100644" => 0o600,
+                b"100755" => 0o700,
+                _ => return Ok(false),
+            };
+            i += 1;
+            FileKind::Add(mode)
+        } else if let Some(m) = lines
+            .get(i)
+            .and_then(|l| l.strip_prefix(b"deleted file mode "))
+        {
+            let mode = match m {
+                b"100644" => 0o644,
+                b"100755" => 0o755,
+                _ => return Ok(false),
+            };
+            i += 1;
+            FileKind::Delete(mode)
+        } else {
+            FileKind::Modify
+        };
+
+        if let Some(index_line) = lines.get(i).and_then(|l| l.strip_prefix(b"index ")) {
+            if index_line.ends_with(b"\r") {
+                return Ok(false);
+            }
+            let parts: Vec<&[u8]> = index_line.split(|&b| b == b' ').collect();
+            match parts.as_slice() {
+                [_hashes] => {}
+                [_hashes, mode] if *mode == b"100644" || *mode == b"100755" => {}
+                _ => return Ok(false),
+            }
+            i += 1;
+        }
+
+        let target = dest.join(rel);
+        match kind {
+            FileKind::Add(mode) => {
+                let expected_new = format!("+++ b/{rel}");
+                if lines.get(i).copied() != Some(b"--- /dev/null".as_slice())
+                    || lines.get(i + 1).copied() != Some(expected_new.as_bytes())
+                {
+                    return Ok(false);
+                }
+                i += 2;
+                if fs::symlink_metadata(&target).is_ok() {
+                    return Ok(false);
+                }
+                let mut cur = dest.to_path_buf();
+                if let Some(parent) = Path::new(rel).parent() {
+                    for comp in parent.components() {
+                        cur.push(comp);
+                        match fs::symlink_metadata(&cur) {
+                            Ok(m) if m.is_dir() => {}
+                            Ok(_) => return Ok(false),
+                            Err(e) if e.kind() == ErrorKind::NotFound => break,
+                            Err(_) => return Ok(false),
+                        }
+                    }
+                }
+                let Some((0, 0, 1, new_count)) = lines.get(i).and_then(|l| parse_hunk_header(l))
+                else {
+                    return Ok(false);
+                };
+                i += 1;
+                let mut out = Vec::new();
+                let mut seen_new = 0usize;
+                while seen_new < new_count {
+                    let Some(&raw_line) = lines.get(i) else {
+                        return Ok(false);
+                    };
+                    if raw_line.first() != Some(&b'+') {
+                        return Ok(false);
+                    }
+                    let content = &raw_line[1..];
+                    i += 1;
+                    let has_nl = if lines.get(i).copied()
+                        == Some(b"\\ No newline at end of file".as_slice())
+                    {
+                        i += 1;
+                        false
+                    } else {
+                        true
+                    };
+                    out.extend_from_slice(content);
+                    if has_nl {
+                        out.push(b'\n');
+                    }
+                    seen_new += 1;
+                }
+                if let Some(&next_line) = lines.get(i)
+                    && !next_line.starts_with(b"diff --git ")
+                {
+                    return Ok(false);
+                }
+                actions.push(PatchAction::Write(target, out, Some(mode)));
+            }
+            FileKind::Delete(mode) => {
+                let expected_old = format!("--- a/{rel}");
+                if lines.get(i).copied() != Some(expected_old.as_bytes())
+                    || lines.get(i + 1).copied() != Some(b"+++ /dev/null".as_slice())
+                {
+                    return Ok(false);
+                }
+                i += 2;
+                let meta = match fs::symlink_metadata(&target) {
+                    Ok(m) if m.is_file() => m,
+                    _ => return Ok(false),
+                };
+                if ((meta.permissions().mode() & 0o100) != 0) != ((mode & 0o100) != 0) {
+                    return Ok(false);
+                }
+                if target.canonicalize().ok().as_deref() != Some(canon_dest.join(rel).as_path()) {
+                    return Ok(false);
+                }
+                let orig = fs::read(&target)?;
+                let orig_lines: Vec<&[u8]> = orig.split_inclusive(|&b| b == b'\n').collect();
+                let Some((1, old_count, 0, 0)) = lines.get(i).and_then(|l| parse_hunk_header(l))
+                else {
+                    return Ok(false);
+                };
+                if old_count != orig_lines.len() {
+                    return Ok(false);
+                }
+                i += 1;
+                for orig_line in &orig_lines {
+                    let Some(&raw_line) = lines.get(i) else {
+                        return Ok(false);
+                    };
+                    if raw_line.first() != Some(&b'-') {
+                        return Ok(false);
+                    }
+                    let content = &raw_line[1..];
+                    i += 1;
+                    let has_nl = if lines.get(i).copied()
+                        == Some(b"\\ No newline at end of file".as_slice())
+                    {
+                        i += 1;
+                        false
+                    } else {
+                        true
+                    };
+                    if !matches_diff_line(orig_line, content, has_nl) {
+                        return Ok(false);
+                    }
+                }
+                if let Some(&next_line) = lines.get(i)
+                    && !next_line.starts_with(b"diff --git ")
+                {
+                    return Ok(false);
+                }
+                actions.push(PatchAction::Delete(target));
+            }
+            FileKind::Modify => {
+                let expected_old = format!("--- a/{rel}");
+                let expected_new = format!("+++ b/{rel}");
+                if lines.get(i).copied() != Some(expected_old.as_bytes())
+                    || lines.get(i + 1).copied() != Some(expected_new.as_bytes())
+                {
+                    return Ok(false);
+                }
+                i += 2;
+                let meta = match fs::symlink_metadata(&target) {
+                    Ok(m) if m.is_file() => m,
+                    _ => return Ok(false),
+                };
+                if meta.permissions().mode() & 0o200 == 0 {
+                    return Ok(false);
+                }
+                if target.canonicalize().ok().as_deref() != Some(canon_dest.join(rel).as_path()) {
+                    return Ok(false);
+                }
+                let orig = fs::read(&target)?;
+                let orig_lines: Vec<&[u8]> = orig.split_inclusive(|&b| b == b'\n').collect();
+                let mut out = Vec::with_capacity(orig.len() + 64);
+                let mut orig_pos = 0usize;
+                let mut hunk_count = 0usize;
+
+                while i < lines.len() && !lines[i].starts_with(b"diff --git ") {
+                    let Some((old_start, old_count, _new_start, new_count)) =
+                        parse_hunk_header(lines[i])
+                    else {
+                        return Ok(false);
+                    };
+                    let target_idx = if old_count == 0 {
+                        old_start
+                    } else {
+                        match old_start.checked_sub(1) {
+                            Some(v) => v,
+                            None => return Ok(false),
+                        }
+                    };
+                    if target_idx < orig_pos || target_idx > orig_lines.len() {
+                        return Ok(false);
+                    }
+                    for line in &orig_lines[orig_pos..target_idx] {
+                        out.extend_from_slice(line);
+                    }
+                    orig_pos = target_idx;
+                    i += 1;
+
+                    let mut seen_old = 0usize;
+                    let mut seen_new = 0usize;
+                    while seen_old < old_count || seen_new < new_count {
+                        let Some(&raw_line) = lines.get(i) else {
+                            return Ok(false);
+                        };
+                        let Some(&tag) = raw_line.first() else {
+                            return Ok(false);
+                        };
+                        let content = &raw_line[1..];
+                        i += 1;
+                        let has_nl = if lines.get(i).copied()
+                            == Some(b"\\ No newline at end of file".as_slice())
+                        {
+                            i += 1;
+                            false
+                        } else {
+                            true
+                        };
+                        match tag {
+                            b' ' => {
+                                if orig_pos >= orig_lines.len()
+                                    || !matches_diff_line(orig_lines[orig_pos], content, has_nl)
+                                {
+                                    return Ok(false);
+                                }
+                                out.extend_from_slice(orig_lines[orig_pos]);
+                                orig_pos += 1;
+                                seen_old += 1;
+                                seen_new += 1;
+                            }
+                            b'-' => {
+                                if orig_pos >= orig_lines.len()
+                                    || !matches_diff_line(orig_lines[orig_pos], content, has_nl)
+                                {
+                                    return Ok(false);
+                                }
+                                orig_pos += 1;
+                                seen_old += 1;
+                            }
+                            b'+' => {
+                                out.extend_from_slice(content);
+                                if has_nl {
+                                    out.push(b'\n');
+                                }
+                                seen_new += 1;
+                            }
+                            _ => return Ok(false),
+                        }
+                    }
+                    if seen_old != old_count || seen_new != new_count {
+                        return Ok(false);
+                    }
+                    if let Some(&next_line) = lines.get(i)
+                        && !next_line.starts_with(b"@@ ")
+                        && !next_line.starts_with(b"diff --git ")
+                    {
+                        return Ok(false);
+                    }
+                    hunk_count += 1;
+                }
+
+                if hunk_count == 0 {
+                    return Ok(false);
+                }
+                for line in &orig_lines[orig_pos..] {
+                    out.extend_from_slice(line);
+                }
+                actions.push(PatchAction::Write(target, out, None));
+            }
+        }
+    }
+
+    if actions.is_empty() {
+        return Ok(false);
+    }
+    for action in actions {
+        match action {
+            PatchAction::Write(target, bytes, mode) => {
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&target, &bytes)?;
+                if let Some(mode) = mode {
+                    fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+                }
+            }
+            PatchAction::Delete(target) => {
+                fs::remove_file(&target)?;
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn replay_work(
+    paths: &Inputs,
+    plan: &Plan,
+    work: &Path,
+    checked_before: bool,
+) -> Result<(Tree, Result<()>)> {
     source::copy_tree(&paths.base, work)?;
-    let result = Command::new("git")
-        .current_dir(work)
-        .env("GIT_CEILING_DIRECTORIES", work.parent().unwrap())
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .args(["apply", "--no-index", "--binary", "--whitespace=nowarn"])
-        .arg(paths.dir.join("design.patch"))
-        .logged_output("apply")?;
-    ensure!(
-        result.status.success(),
-        "Patch does not replay: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    let patch_path = paths.dir.join("design.patch");
+    let applied_fast = fs::read(&patch_path)
+        .ok()
+        .map(|bytes| try_apply_simple_patch(work, &bytes))
+        .transpose()?
+        .unwrap_or(false);
+    if !applied_fast {
+        let result = Command::new("git")
+            .current_dir(work)
+            .env("GIT_CEILING_DIRECTORIES", work.parent().unwrap())
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(["apply", "--no-index", "--binary", "--whitespace=nowarn"])
+            .arg(&patch_path)
+            .logged_output("apply")?;
+        ensure!(
+            result.status.success(),
+            "Patch does not replay: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    // When start_verification just proved Position::Before (every file in
+    // `paths.base` is non-ignored under the checkout's index and rules) and
+    // this patch neither adds files nor edits any `.gitignore`, no file in
+    // `work` can newly become ignored.
+    let skip_ignored = checked_before
+        && !plan.branch.is_empty()
+        && plan.files.iter().all(|c| {
+            c.before.is_some() && Path::new(&c.path).file_name() != Some(OsStr::new(".gitignore"))
+        });
+    if skip_ignored {
+        return Ok((tree(work)?, Ok(())));
+    }
     // Git stores only the executable bit. Delivery additionally guards the
     // complete mode, including changes by an editor or a different umask.
     let req_id = crate::logs::request_id();
@@ -936,6 +1798,7 @@ pub(crate) struct Run {
     plan: Plan,
     paths: Inputs,
     destination: bool,
+    checked_before: bool,
     background: bool,
     checks: Vec<Requirement>,
     diagnostics: Vec<Vec<String>>,
@@ -983,6 +1846,7 @@ pub(crate) fn start_verification(
         "Checkout moved. Inspect it before verifying."
     );
     let destination = pos_result.0 == Position::After;
+    let checked_before = pos_result.0 == Position::Before;
     let files = plan.files.iter().map(|file| &file.path).collect::<Vec<_>>();
     let lease = Lease::new(&task.id, plan.target(), serde_json::to_string(&files)?);
     plan.run_id = Some(lease.id.clone());
@@ -1022,6 +1886,7 @@ pub(crate) fn start_verification(
             false,
             true,
             Some((&board, registry.as_ref())),
+            None,
         )?
     } else {
         let mut gaps = current.gaps();
@@ -1080,6 +1945,7 @@ pub(crate) fn start_verification(
             plan,
             paths,
             destination,
+            checked_before,
             background,
             checks,
             diagnostics,
@@ -1170,6 +2036,7 @@ impl Run {
                 validated,
                 true,
                 Some((&board, registry.as_ref())),
+                None,
             )?;
             result["runId"] = json!(self.lease.id);
             Ok(Some(result))
@@ -1268,8 +2135,12 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
                     if run_ref.destination {
                         Ok((capture_destination(&run_ref.plan, work_ref)?, None))
                     } else {
-                        let (work_tree, ignored_res) =
-                            replay_work(&run_ref.paths, &run_ref.plan, work_ref)?;
+                        let (work_tree, ignored_res) = replay_work(
+                            &run_ref.paths,
+                            &run_ref.plan,
+                            work_ref,
+                            run_ref.checked_before,
+                        )?;
                         Ok((work_tree, Some(ignored_res)))
                     }
                 })
@@ -1412,12 +2283,127 @@ enum Position {
     Detached,
 }
 
+fn index_hash_fast(root: &Path) -> Option<String> {
+    if std::env::var_os("GIT_DIR").is_some()
+        || std::env::var_os("GIT_COMMON_DIR").is_some()
+        || std::env::var_os("GIT_INDEX_FILE").is_some()
+        || std::env::var_os("GIT_WORK_TREE").is_some()
+    {
+        return None;
+    }
+    let dot_git = root.join(".git");
+    if !fs::symlink_metadata(&dot_git).ok()?.is_dir() || dot_git.join("reftable").exists() {
+        return None;
+    }
+    let config = fs::read_to_string(dot_git.join("config")).ok()?;
+    let lower = config.to_ascii_lowercase();
+    if lower.contains("fsmonitor") || lower.contains("worktree") || lower.contains("include") {
+        return None;
+    }
+    let index_path = dot_git.join("index");
+    if !fs::symlink_metadata(&index_path).ok()?.is_file() {
+        return None;
+    }
+    for entry in fs::read_dir(&dot_git).ok()? {
+        let Ok(entry) = entry else {
+            return None;
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("sharedindex."))
+        {
+            return None;
+        }
+    }
+    let raw = fs::read(&index_path).ok()?;
+    if raw.len() < 32 || &raw[0..4] != b"DIRC" {
+        return None;
+    }
+    let version = u32::from_be_bytes(raw[4..8].try_into().ok()?);
+    if version != 2 && version != 3 {
+        return None;
+    }
+    let num_entries = u32::from_be_bytes(raw[8..12].try_into().ok()?) as usize;
+    let body_end = raw.len() - 20;
+    let mut trailer = Sha1::new();
+    trailer.update(&raw[..body_end]);
+    if trailer.finalize() != raw[body_end..] {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut sha = Sha256::new();
+    let mut oid_hex = [0u8; 40];
+    let mut hdr_buf = [0u8; 64];
+    for _ in 0..num_entries {
+        if pos + 62 > body_end {
+            return None;
+        }
+        let mode = u32::from_be_bytes(raw[pos + 24..pos + 28].try_into().ok()?);
+        let flags = u16::from_be_bytes(raw[pos + 60..pos + 62].try_into().ok()?);
+        if (flags & 0x4000) != 0 || (mode & 0o170000) == 0o040000 {
+            return None;
+        }
+        let stage = ((flags >> 12) & 0x3) as u8;
+        let name_len_hint = (flags & 0x0FFF) as usize;
+        let name_start = pos + 62;
+        let name_len = if name_len_hint < 0x0FFF {
+            if name_start + name_len_hint >= body_end || raw[name_start + name_len_hint] != 0 {
+                return None;
+            }
+            name_len_hint
+        } else {
+            raw[name_start..body_end].iter().position(|&b| b == 0)?
+        };
+        hex_encode_lower(&raw[pos + 40..pos + 60], &mut oid_hex);
+        let mode_str = {
+            use std::io::Write;
+            let mut cursor = std::io::Cursor::new(&mut hdr_buf[..]);
+            write!(cursor, "{mode:06o} ").ok()?;
+            cursor.position() as usize
+        };
+        sha.update(&hdr_buf[..mode_str]);
+        sha.update(oid_hex);
+        sha.update([b' ', b'0' + stage, b'\t']);
+        sha.update(&raw[name_start..name_start + name_len]);
+        sha.update([0u8]);
+        let entry_unpadded = 62 + name_len;
+        let pad = 8 - (entry_unpadded % 8);
+        pos = pos.checked_add(entry_unpadded)?.checked_add(pad)?;
+        if pos > body_end {
+            return None;
+        }
+    }
+    while pos < body_end {
+        if pos + 8 > body_end {
+            return None;
+        }
+        let sig = &raw[pos..pos + 4];
+        if sig == b"link" || sig == b"sdir" {
+            return None;
+        }
+        let ext_len = u32::from_be_bytes(raw[pos + 4..pos + 8].try_into().ok()?) as usize;
+        pos = pos.checked_add(8)?.checked_add(ext_len)?;
+        if pos > body_end {
+            return None;
+        }
+    }
+    let digest = sha.finalize();
+    let mut out = [0u8; 64];
+    hex_encode_lower(&digest, &mut out);
+    String::from_utf8(out.to_vec()).ok()
+}
+
 fn check_head(plan: &Plan) -> Result<bool> {
     let root = &plan.destination;
     let (head, cur_branch) = checkout::head_and_branch(root)?;
-    Ok(cur_branch == plan.branch
-        && head == plan.head
-        && hash(git(root, &["ls-files", "--stage", "-z"])?) == plan.index)
+    if cur_branch != plan.branch || head != plan.head {
+        return Ok(false);
+    }
+    if let Some(index) = index_hash_fast(root) {
+        return Ok(index == plan.index);
+    }
+    Ok(hash(git(root, &["ls-files", "--stage", "-z"])?) == plan.index)
 }
 
 fn position(plan: &Plan) -> Result<(Position, Vec<String>)> {
@@ -1440,31 +2426,37 @@ fn position(plan: &Plan) -> Result<(Position, Vec<String>)> {
             vec!["Git branch, HEAD or staging changed".into()],
         ));
     }
-    let files: Tree = manifest
+    let files: BTreeMap<&str, &str> = manifest
         .files()
         .iter()
         .map(|(p, stamp)| {
             Ok((
-                p.to_str().context("Non-UTF-8 manifest path")?.to_owned(),
-                stamp.clone(),
+                p.to_str().context("Non-UTF-8 manifest path")?,
+                stamp.as_str(),
             ))
         })
         .collect::<Result<_>>()?;
-    let current = tree_hash(&files)?;
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, &files)?;
+    let current = format!("{:x}", hasher.finalize());
     let mut before = true;
     let mut after = true;
     let mut conflicts = Vec::new();
     let mut completed = Vec::new();
     for edit in &plan.files {
-        let actual = match files.get(&edit.path) {
-            Some(stamp) => Some(stamp.clone()),
-            None => entry(&plan.destination.join(&edit.path))?,
+        let owned;
+        let actual = match files.get(edit.path.as_str()) {
+            Some(&stamp) => Some(stamp),
+            None => {
+                owned = entry(&plan.destination.join(&edit.path))?;
+                owned.as_deref()
+            }
         };
-        before &= actual == edit.before;
-        after &= actual == edit.after;
-        if actual == edit.after {
+        before &= actual == edit.before.as_deref();
+        after &= actual == edit.after.as_deref();
+        if actual == edit.after.as_deref() {
             completed.push(edit.path.clone());
-        } else if actual != edit.before {
+        } else if actual != edit.before.as_deref() {
             conflicts.push(edit.path.clone());
         }
     }
@@ -1717,7 +2709,9 @@ fn write(
 }
 
 fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool) -> Result<Value> {
-    report_with(store, task, plan, paths, private, None, false, true, None)
+    report_with(
+        store, task, plan, paths, private, None, false, true, None, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1731,6 +2725,7 @@ fn report_with(
     already_validated: bool,
     include_feature: bool,
     precomputed: Option<(&Task, Option<&Registry>)>,
+    precomputed_patch: Option<&[u8]>,
 ) -> Result<Value> {
     let ((pos, drift), feature_result) = if include_feature {
         let req_id = crate::logs::request_id();
@@ -1889,11 +2884,17 @@ fn report_with(
         && pos == Position::Before
         && !active;
     let patch = paths.dir.join("design.patch");
-    let patch_bytes = fs::read(&patch)?;
-    ensure!(
-        hash(&patch_bytes) == plan.design_hash,
-        "Stored patch changed"
-    );
+    let owned_patch_bytes;
+    let patch_bytes: &[u8] = if let Some(bytes) = precomputed_patch {
+        bytes
+    } else {
+        owned_patch_bytes = fs::read(&patch)?;
+        ensure!(
+            hash(&owned_patch_bytes) == plan.design_hash,
+            "Stored patch changed"
+        );
+        &owned_patch_bytes
+    };
     let (feature, disputed, unfinished) = feature_result.unwrap_or_else(|err| {
         (
             String::new(),
@@ -1931,7 +2932,7 @@ fn report_with(
         "runId":plan.run_id.as_ref().filter(|_|active),
         "checkIds":checks_plan.map(|r|r.checks.iter().map(|c|&c.id).collect::<Vec<_>>()).unwrap_or_default(),
         "head":plan.head,"branch":plan.branch,"operationId":plan.operation_id,
-        "designDiff":String::from_utf8_lossy(&patch_bytes),
+        "designDiff":String::from_utf8_lossy(patch_bytes),
         "featureDiff":feature,"disputed":disputed,"attributionDiff":unfinished,
         "verificationScope":plan.verification_scope,"destinationVerified":destination_verified,
         "checks":checks,"gaps":gaps,"drift":drift,"canApply":can_apply,
@@ -2329,8 +3330,24 @@ pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
 
 pub fn prepare_patch(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
     let (_guard, task) = current(store, task)?;
-    let (paths, plan) = prepare(store, &task, input)?;
-    report(store, &store.get(&task.id)?, &plan, &paths, private)
+    let (paths, plan, board, registry, already_validated, patch_bytes) =
+        prepare(store, &task, input)?;
+    let policy_ok = (plan.candidate_id.is_none()
+        || crate::policy::check_delivery(store, &task, &plan.revision_id).is_ok())
+        && crate::policy::check_delivery(store, &board, plan.target()).is_ok();
+    let precomputed = policy_ok.then_some((&board, registry.as_ref()));
+    report_with(
+        store,
+        &task,
+        &plan,
+        &paths,
+        private,
+        None,
+        already_validated,
+        true,
+        precomputed,
+        patch_bytes.as_deref(),
+    )
 }
 
 pub fn inspect_patch(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
@@ -2414,6 +3431,7 @@ fn change_checkout(
         Some(final_pos),
         false,
         true,
+        None,
         None,
     )
 }
@@ -2874,6 +3892,132 @@ printf 'token\0/\0'
         assert_eq!(
             fs::read_to_string(checkout.join("private.txt"))?,
             "unrelated\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fast_index_hash_matches_git_and_respects_fsmonitor() -> Result<()> {
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().canonicalize()?;
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("sub"))?;
+        git(&repo, &["init", "--quiet"])?;
+        fs::write(repo.join("a.txt"), "hello\n")?;
+        fs::write(repo.join("sub/run.sh"), "#!/bin/sh\necho hi\n")?;
+        fs::set_permissions(repo.join("sub/run.sh"), fs::Permissions::from_mode(0o755))?;
+        std::os::unix::fs::symlink("a.txt", repo.join("link.txt"))?;
+        git(&repo, &["add", "."])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-qm",
+                "init",
+                "--no-gpg-sign",
+            ],
+        )?;
+        let expected = hash(git(&repo, &["ls-files", "--stage", "-z"])?);
+        assert_eq!(index_hash_fast(&repo).as_deref(), Some(expected.as_str()));
+
+        // Merge conflict (stages 1, 2, 3) still matches exact git stage output.
+        git(&repo, &["branch", "other"])?;
+        fs::write(repo.join("a.txt"), "ours\n")?;
+        git(&repo, &["add", "a.txt"])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-qm",
+                "ours",
+                "--no-gpg-sign",
+            ],
+        )?;
+        git(&repo, &["checkout", "--quiet", "other"])?;
+        fs::write(repo.join("a.txt"), "theirs\n")?;
+        git(&repo, &["add", "a.txt"])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-qm",
+                "theirs",
+                "--no-gpg-sign",
+            ],
+        )?;
+        let _ = Command::new("git")
+            .args(["--no-optional-locks", "-C"])
+            .arg(&repo)
+            .args(["merge", "-"])
+            .output()?;
+        let conflict_expected = hash(git(&repo, &["ls-files", "--stage", "-z"])?);
+        assert_eq!(
+            index_hash_fast(&repo).as_deref(),
+            Some(conflict_expected.as_str())
+        );
+
+        // Configuring core.fsmonitor forces fallback to git so fsmonitor hooks still fire.
+        git(&repo, &["config", "core.fsmonitor", ".git/monitor"])?;
+        assert_eq!(index_hash_fast(&repo), None);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_simple_patch_applies_modify_add_delete_and_falls_back_on_binary() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().join("base");
+        let cand = tmp.path().join("cand");
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(base.join("src"))?;
+        fs::create_dir_all(cand.join("src"))?;
+        fs::write(base.join("src/a.js"), "one\ntwo\nthree\n")?;
+        fs::write(cand.join("src/a.js"), "one\nTWO\nthree\n")?;
+        fs::write(base.join("gone.txt"), "bye\n")?;
+        fs::write(cand.join("sub_new.js"), "export const x = 1\n")?;
+        let patch_path = tmp.path().join("changes.patch");
+        source::diff(&base, &cand, &patch_path)?;
+        let patch = fs::read(&patch_path)?;
+
+        source::copy_tree(&base, &dest)?;
+        assert!(try_apply_simple_patch(&dest, &patch)?);
+        assert_eq!(
+            fs::read_to_string(dest.join("src/a.js"))?,
+            "one\nTWO\nthree\n"
+        );
+        assert!(!dest.join("gone.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dest.join("sub_new.js"))?,
+            "export const x = 1\n"
+        );
+
+        // Binary patch falls back cleanly without modifying dest.
+        let bin_cand = tmp.path().join("bin_cand");
+        source::copy_tree(&base, &bin_cand)?;
+        fs::write(bin_cand.join("src/a.js"), "one\nTWO\nthree\n")?;
+        fs::write(bin_cand.join("img.bin"), [0u8, 1, 2, 255])?;
+        let bin_patch_path = tmp.path().join("bin.patch");
+        source::diff(&base, &bin_cand, &bin_patch_path)?;
+        let bin_dest = tmp.path().join("bin_dest");
+        source::copy_tree(&base, &bin_dest)?;
+        assert!(!try_apply_simple_patch(
+            &bin_dest,
+            &fs::read(&bin_patch_path)?
+        )?);
+        assert_eq!(
+            fs::read_to_string(bin_dest.join("src/a.js"))?,
+            "one\ntwo\nthree\n"
         );
         Ok(())
     }
