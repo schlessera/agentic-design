@@ -214,6 +214,10 @@ impl FileMetaKey {
             ctime_nsec: meta.ctime_nsec(),
         }
     }
+
+    pub(crate) fn is_cache_safe_at(&self, now_secs: i64) -> bool {
+        self.ctime < now_secs.saturating_sub(2)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -249,7 +253,7 @@ fn digest_shard(key: &DigestKey) -> &'static RwLock<HashMap<DigestKey, String>> 
     &DIGEST_CACHE[idx]
 }
 
-fn unix_now_secs() -> Option<i64> {
+pub(crate) fn unix_now_secs() -> Option<i64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -602,7 +606,48 @@ fn is_standard_checkout_root(root: &Path) -> bool {
         return false;
     };
     let lower = config.to_ascii_lowercase();
-    !lower.contains("worktree") && !lower.contains("include")
+    !lower.contains("worktree")
+        && !lower.contains("include")
+        && !lower.contains("fsmonitor")
+        && !lower.contains("objectformat")
+        && !lower.contains("sparsecheckout")
+}
+
+fn read_packed_ref_oid(git_dir: &Path, refname: &str) -> Option<String> {
+    let raw = fs::read_to_string(git_dir.join("packed-refs")).ok()?;
+    for line in raw.lines() {
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let Some((oid, name)) = line.split_once(' ') else {
+            continue;
+        };
+        if name == refname && is_oid_hex(oid) {
+            return Some(oid.to_owned());
+        }
+    }
+    None
+}
+
+fn head_oid_fast_with_packed(root: &Path) -> Option<String> {
+    if let Some((head, _)) = head_and_branch_fast(root) {
+        return Some(head);
+    }
+    let git_dir = git_dir_fast(root)?;
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let refname = head.trim().strip_prefix("ref:")?.trim();
+    if !refname.starts_with("refs/")
+        || !Path::new(refname)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let loose_path = git_dir.join(refname);
+    match fs::symlink_metadata(&loose_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => read_packed_ref_oid(&git_dir, refname),
+        _ => None,
+    }
 }
 
 pub(crate) fn branch_fast(root: &Path) -> Option<String> {
@@ -659,22 +704,19 @@ fn parse_staged(staged: &[u8]) -> Result<(String, BTreeSet<PathBuf>)> {
     Ok((index, submodules))
 }
 
-fn stamp(root: &Path) -> Result<(String, String, BTreeSet<PathBuf>)> {
-    let req_id = crate::logs::request_id();
-    let (head, staged) = std::thread::scope(|s| {
-        let req_h = req_id.clone();
-        let h = s.spawn(move || {
-            crate::logs::scoped(req_h, || git(root, &["rev-parse", "--verify", "HEAD"]))
-        });
-        let staged = git(root, &["ls-files", "--stage", "-z"]);
-        (h.join().unwrap(), staged)
-    });
-    let head = String::from_utf8(head?)?;
-    let (index, submodules) = parse_staged(&staged?)?;
-    Ok((head.trim().into(), index, submodules))
+struct ParsedIndex {
+    index_digest: String,
+    submodules: BTreeSet<PathBuf>,
+    tracked_paths: Vec<PathBuf>,
+    has_conflicts: bool,
 }
 
-fn parse_index_submodules(raw: &[u8]) -> Option<BTreeSet<PathBuf>> {
+/// Pure-Rust `.git/index` v2/v3 parser that computes the exact SHA-256 digest
+/// of `git ls-files --stage -z`, extracts gitlink submodules, and collects
+/// deduplicated tracked paths in index order. Returns `None` on v4, split,
+/// sparse, extended-flag (intent-to-add / skip-worktree), fsmonitor, SHA-256,
+/// or malformed indices so callers fall back seamlessly to `git`.
+fn parse_index_stage_fast(raw: &[u8]) -> Option<ParsedIndex> {
     if raw.len() < 32 || &raw[0..4] != b"DIRC" {
         return None;
     }
@@ -684,21 +726,39 @@ fn parse_index_submodules(raw: &[u8]) -> Option<BTreeSet<PathBuf>> {
     }
     let num_entries = u32::from_be_bytes(raw[8..12].try_into().ok()?) as usize;
     let body_end = raw.len() - 20;
-    let mut sha = Sha1::new();
-    sha.update(&raw[..body_end]);
-    if sha.finalize() != raw[body_end..] {
+    let mut sha1 = Sha1::new();
+    sha1.update(&raw[..body_end]);
+    if sha1.finalize() != raw[body_end..] {
         return None;
     }
-    let mut pos = 12usize;
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut stage_sha = Sha256::new();
     let mut subs = BTreeSet::new();
+    let mut tracked_paths: Vec<PathBuf> = Vec::with_capacity(num_entries);
+    let mut has_conflicts = false;
+    let mut pos = 12usize;
+
     for _ in 0..num_entries {
         if pos + 62 > body_end {
             return None;
         }
         let mode = u32::from_be_bytes(raw[pos + 24..pos + 28].try_into().ok()?);
+        let mode_bytes: &[u8] = match mode {
+            0o100644 => b"100644 ",
+            0o100755 => b"100755 ",
+            0o120000 => b"120000 ",
+            0o160000 => b"160000 ",
+            _ => return None,
+        };
         let flags = u16::from_be_bytes(raw[pos + 60..pos + 62].try_into().ok()?);
-        if (flags & 0x4000) != 0 || (mode & 0o170000) == 0o040000 {
+        // Extended v3 flags (intent-to-add / skip-worktree) have special ls-files behavior.
+        if (flags & 0x4000) != 0 {
             return None;
+        }
+        let stage = ((flags >> 12) & 0x3) as u8;
+        if stage != 0 {
+            has_conflicts = true;
         }
         let name_len_hint = (flags & 0x0FFF) as usize;
         let name_start = pos + 62;
@@ -710,23 +770,49 @@ fn parse_index_submodules(raw: &[u8]) -> Option<BTreeSet<PathBuf>> {
         } else {
             raw[name_start..body_end].iter().position(|&b| b == 0)?
         };
-        if (mode & 0o170000) == 0o160000 {
-            let path_str = std::str::from_utf8(&raw[name_start..name_start + name_len]).ok()?;
+        let path_bytes = &raw[name_start..name_start + name_len];
+        let path_str = std::str::from_utf8(path_bytes).ok()?;
+
+        let oid = &raw[pos + 40..pos + 60];
+        let mut oid_tail = [0u8; 43];
+        for (i, &b) in oid.iter().enumerate() {
+            oid_tail[i * 2] = HEX[(b >> 4) as usize];
+            oid_tail[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        oid_tail[40] = b' ';
+        oid_tail[41] = b'0' + stage;
+        oid_tail[42] = b'\t';
+
+        stage_sha.update(mode_bytes);
+        stage_sha.update(oid_tail);
+        stage_sha.update(path_bytes);
+        stage_sha.update([0u8]);
+
+        if mode == 0o160000 {
             subs.insert(PathBuf::from(path_str));
         }
+        if tracked_paths
+            .last()
+            .is_none_or(|p| p.as_os_str() != path_str)
+        {
+            tracked_paths.push(PathBuf::from(path_str));
+        }
+
         let entry_unpadded = 62 + name_len;
         let pad = 8 - (entry_unpadded % 8);
-        pos = pos.checked_add(entry_unpadded)?.checked_add(pad)?;
-        if pos > body_end {
+        let next_pos = pos.checked_add(entry_unpadded)?.checked_add(pad)?;
+        if next_pos > body_end || !raw[name_start + name_len..next_pos].iter().all(|&b| b == 0) {
             return None;
         }
+        pos = next_pos;
     }
+
     while pos < body_end {
         if pos + 8 > body_end {
             return None;
         }
         let sig = &raw[pos..pos + 4];
-        if sig == b"link" || sig == b"sdir" {
+        if sig == b"link" || sig == b"sdir" || sig == b"FSMN" {
             return None;
         }
         let ext_len = u32::from_be_bytes(raw[pos + 4..pos + 8].try_into().ok()?) as usize;
@@ -735,23 +821,483 @@ fn parse_index_submodules(raw: &[u8]) -> Option<BTreeSet<PathBuf>> {
             return None;
         }
     }
-    Some(subs)
+
+    Some(ParsedIndex {
+        index_digest: hex_digest(&stage_sha.finalize()),
+        submodules: subs,
+        tracked_paths,
+        has_conflicts,
+    })
 }
 
-fn submodules_fast(root: &Path) -> Option<BTreeSet<PathBuf>> {
+fn parse_root_index_fast(root: &Path) -> Option<ParsedIndex> {
     if !is_standard_checkout_root(root) {
         return None;
     }
     let raw = read_raw_index_fast(root)?;
-    parse_index_submodules(&raw)
+    parse_index_stage_fast(&raw)
+}
+
+pub fn index_digest_and_submodules(root: &Path) -> Result<(String, BTreeSet<PathBuf>)> {
+    if let Some(parsed) = parse_root_index_fast(root) {
+        return Ok((parsed.index_digest, parsed.submodules));
+    }
+    let staged = git(root, &["ls-files", "--stage", "-z"])?;
+    parse_staged(&staged)
+}
+
+fn stamp(root: &Path) -> Result<(String, String, BTreeSet<PathBuf>)> {
+    let fast_head = head_oid_fast_with_packed(root);
+    let fast_stage = parse_root_index_fast(root).map(|p| (p.index_digest, p.submodules));
+    match (fast_head, fast_stage) {
+        (Some(head), Some((index, submodules))) => Ok((head, index, submodules)),
+        (Some(head), None) => {
+            let staged = git(root, &["ls-files", "--stage", "-z"])?;
+            let (index, submodules) = parse_staged(&staged)?;
+            Ok((head, index, submodules))
+        }
+        (None, Some((index, submodules))) => {
+            let head = String::from_utf8(git(root, &["rev-parse", "--verify", "HEAD"])?)?;
+            Ok((head.trim().into(), index, submodules))
+        }
+        (None, None) => {
+            let req_id = crate::logs::request_id();
+            let (head, staged) = std::thread::scope(|s| {
+                let req_h = req_id.clone();
+                let h = s.spawn(move || {
+                    crate::logs::scoped(req_h, || git(root, &["rev-parse", "--verify", "HEAD"]))
+                });
+                let staged = git(root, &["ls-files", "--stage", "-z"]);
+                (h.join().unwrap(), staged)
+            });
+            let head = String::from_utf8(head?)?;
+            let (index, submodules) = parse_staged(&staged?)?;
+            Ok((head.trim().into(), index, submodules))
+        }
+    }
+}
+
+#[cfg(test)]
+fn submodules_fast(root: &Path) -> Option<BTreeSet<PathBuf>> {
+    parse_root_index_fast(root).map(|p| p.submodules)
 }
 
 pub fn submodules(root: &Path) -> Result<BTreeSet<PathBuf>> {
-    if let Some(subs) = submodules_fast(root) {
-        return Ok(subs);
+    Ok(index_digest_and_submodules(root)?.1)
+}
+
+fn config_file_is_clean(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.is_file() => {
+            let Ok(text) = fs::read_to_string(path) else {
+                return false;
+            };
+            let lower = text.to_ascii_lowercase();
+            !lower.contains("excludesfile")
+                && !lower.contains("include")
+                && !lower.contains("ignorecase")
+                && !lower.contains("fsmonitor")
+        }
+        _ => false,
     }
-    let staged = git(root, &["ls-files", "--stage", "-z"])?;
-    Ok(parse_staged(&staged)?.1)
+}
+
+fn ignore_file_is_empty(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Ok(meta) if meta.is_file() => {
+            let Ok(raw) = fs::read(path) else {
+                return false;
+            };
+            if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                return false;
+            }
+            let Ok(text) = std::str::from_utf8(&raw) else {
+                return false;
+            };
+            for line in text.split('\n') {
+                let line = line.strip_suffix('\r').unwrap_or(line);
+                if line.bytes().all(|b| b == b' ') || line.starts_with('#') {
+                    continue;
+                }
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn has_no_global_excludes() -> bool {
+    if std::env::var_os("GIT_CONFIG_GLOBAL").is_some()
+        || std::env::var_os("GIT_CONFIG_SYSTEM").is_some()
+        || std::env::var_os("GIT_CONFIG_PARAMETERS").is_some()
+        || std::env::var_os("GIT_CONFIG_COUNT").is_some()
+    {
+        return false;
+    }
+    if std::env::var_os("GIT_CONFIG_NOSYSTEM").is_none()
+        && !config_file_is_clean(Path::new("/etc/gitconfig"))
+    {
+        return false;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(ref home) = home
+        && !config_file_is_clean(&home.join(".gitconfig"))
+    {
+        return false;
+    }
+    let xdg_git = match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(v) if !v.is_empty() => Some(PathBuf::from(v).join("git")),
+        _ => home.as_ref().map(|h| h.join(".config").join("git")),
+    };
+    if let Some(xdg_git) = xdg_git {
+        if !config_file_is_clean(&xdg_git.join("config")) {
+            return false;
+        }
+        if !ignore_file_is_empty(&xdg_git.join("ignore")) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Default)]
+struct SimpleIgnoreRules {
+    exact_any: HashSet<String>,
+    exact_dir: HashSet<String>,
+    globs: Vec<(String, bool)>,
+    anchored_any: HashSet<PathBuf>,
+    anchored_dir: HashSet<PathBuf>,
+}
+
+fn simple_star_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+impl SimpleIgnoreRules {
+    fn is_empty(&self) -> bool {
+        self.exact_any.is_empty()
+            && self.exact_dir.is_empty()
+            && self.globs.is_empty()
+            && self.anchored_any.is_empty()
+            && self.anchored_dir.is_empty()
+    }
+
+    fn is_ignored(&self, name: &str, rel: &Path, is_dir: bool) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if self.exact_any.contains(name) || (is_dir && self.exact_dir.contains(name)) {
+            return true;
+        }
+        if self.anchored_any.contains(rel) || (is_dir && self.anchored_dir.contains(rel)) {
+            return true;
+        }
+        for (pat, dir_only) in &self.globs {
+            if (!*dir_only || is_dir) && simple_star_match(pat.as_bytes(), name.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn parse_simple_gitignore(root: &Path) -> Option<SimpleIgnoreRules> {
+    let mut rules = SimpleIgnoreRules::default();
+    let path = root.join(".gitignore");
+    let raw = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(rules),
+        Ok(meta) if meta.is_file() => fs::read(&path).ok()?,
+        _ => return None,
+    };
+    if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return None;
+    }
+    let text = std::str::from_utf8(&raw).ok()?;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.bytes().all(|b| b == b' ') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('!')
+            || line.contains('\\')
+            || line.contains('?')
+            || line.contains('[')
+            || line.contains(']')
+            || line.contains("**")
+        {
+            return None;
+        }
+        let line = line.trim_end_matches(' ');
+        if line.is_empty() {
+            continue;
+        }
+        let (body, dir_only) = match line.strip_suffix('/') {
+            Some(stripped) => (stripped, true),
+            None => (line, false),
+        };
+        if body.is_empty() || body.ends_with('/') {
+            return None;
+        }
+        let (body, had_leading_slash) = match body.strip_prefix('/') {
+            Some(stripped) => (stripped, true),
+            None => (body, false),
+        };
+        if body.is_empty() || body.contains("//") {
+            return None;
+        }
+        let anchored = had_leading_slash || body.contains('/');
+        if anchored {
+            if body.contains('*') {
+                return None;
+            }
+            for seg in body.split('/') {
+                if seg.is_empty() || seg == "." || seg == ".." {
+                    return None;
+                }
+            }
+            let rel = PathBuf::from(body);
+            if dir_only {
+                rules.anchored_dir.insert(rel);
+            } else {
+                rules.anchored_any.insert(rel);
+            }
+        } else {
+            if body == "." || body == ".." {
+                return None;
+            }
+            if body.contains('*') {
+                rules.globs.push((body.to_owned(), dir_only));
+            } else if dir_only {
+                rules.exact_dir.insert(body.to_owned());
+            } else {
+                rules.exact_any.insert(body.to_owned());
+            }
+        }
+    }
+    Some(rules)
+}
+
+fn is_valid_nested_git_dir(dot_git: &Path) -> bool {
+    let head_path = dot_git.join("HEAD");
+    if !fs::symlink_metadata(&head_path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(head_text) = fs::read_to_string(&head_path) else {
+        return false;
+    };
+    let head_trim = head_text.trim();
+    if !(head_trim.starts_with("ref:") || is_oid_hex(head_trim)) {
+        return false;
+    }
+    fs::symlink_metadata(dot_git.join("objects")).is_ok_and(|m| m.is_dir())
+        && (fs::symlink_metadata(dot_git.join("refs")).is_ok_and(|m| m.is_dir())
+            || fs::symlink_metadata(dot_git.join("reftable")).is_ok_and(|m| m.is_dir()))
+}
+
+struct FastListed {
+    index_digest: String,
+    submodules: BTreeSet<PathBuf>,
+    files: Vec<PathBuf>,
+    dir_stats: Option<Vec<(PathBuf, FileMetaKey)>>,
+}
+
+fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastListed> {
+    if !is_standard_checkout_root(root) || !has_no_global_excludes() {
+        return None;
+    }
+    let git_dir = root.join(".git");
+    if !config_file_is_clean(&git_dir.join("config"))
+        || !ignore_file_is_empty(&git_dir.join("info").join("exclude"))
+    {
+        return None;
+    }
+    let raw_index = read_raw_index_fast(root)?;
+    let parsed = parse_index_stage_fast(&raw_index)?;
+    if !parsed.submodules.is_empty() || parsed.has_conflicts {
+        return None;
+    }
+    let rules = parse_simple_gitignore(root)?;
+
+    let mut tracked_set: HashSet<&Path> = HashSet::with_capacity(parsed.tracked_paths.len());
+    let mut tracked_ancestors: HashSet<&Path> = HashSet::new();
+    for p in &parsed.tracked_paths {
+        tracked_set.insert(p.as_path());
+        let mut cur = p.parent();
+        while let Some(dir) = cur {
+            if dir.as_os_str().is_empty() || !tracked_ancestors.insert(dir) {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
+    let mut files = Vec::with_capacity(parsed.tracked_paths.len().max(16));
+    let mut pruned_ignored_dirs: Vec<PathBuf> = Vec::new();
+    let mut dir_stats = if collect_dir_stats {
+        let root_meta = fs::symlink_metadata(root).ok()?;
+        if !root_meta.is_dir() {
+            return None;
+        }
+        Some(vec![(PathBuf::new(), FileMetaKey::from_meta(&root_meta))])
+    } else {
+        None
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        root: &Path,
+        rel: &Path,
+        rules: &SimpleIgnoreRules,
+        tracked_set: &HashSet<&Path>,
+        tracked_ancestors: &HashSet<&Path>,
+        files: &mut Vec<PathBuf>,
+        pruned_ignored_dirs: &mut Vec<PathBuf>,
+        dir_stats: &mut Option<Vec<(PathBuf, FileMetaKey)>>,
+    ) -> Option<()> {
+        let dir = if rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        let mut entries: Vec<(OsString, fs::FileType)> = Vec::new();
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            entries.push((entry.file_name(), ft));
+        }
+        if !rel.as_os_str().is_empty() {
+            for (name, ft) in &entries {
+                if name == ".gitignore" {
+                    return None;
+                }
+                if name == ".git" {
+                    if ft.is_dir()
+                        && is_valid_nested_git_dir(&dir.join(".git"))
+                        && !tracked_ancestors.contains(rel)
+                        && !tracked_set.contains(rel)
+                    {
+                        return Some(());
+                    }
+                    return None;
+                }
+            }
+        }
+        for (name, ft) in entries {
+            if rel.as_os_str().is_empty() && name == ".git" {
+                continue;
+            }
+            let name_str = name.to_str()?;
+            let child_rel = if rel.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                rel.join(&name)
+            };
+            if ft.is_dir() {
+                if rules.is_ignored(name_str, &child_rel, true) {
+                    pruned_ignored_dirs.push(child_rel);
+                    continue;
+                }
+                if let Some(ds) = dir_stats.as_mut() {
+                    let meta = fs::symlink_metadata(root.join(&child_rel)).ok()?;
+                    if !meta.is_dir() {
+                        return None;
+                    }
+                    ds.push((child_rel.clone(), FileMetaKey::from_meta(&meta)));
+                }
+                walk(
+                    root,
+                    &child_rel,
+                    rules,
+                    tracked_set,
+                    tracked_ancestors,
+                    files,
+                    pruned_ignored_dirs,
+                    dir_stats,
+                )?;
+            } else if ft.is_file() || ft.is_symlink() {
+                // If a directory with tracked children was replaced by a file/symlink,
+                // let git reproduce the exact behavior or error.
+                if tracked_ancestors.contains(child_rel.as_path()) {
+                    return None;
+                }
+                if !rules.is_ignored(name_str, &child_rel, false)
+                    || tracked_set.contains(child_rel.as_path())
+                {
+                    files.push(child_rel);
+                }
+            } else {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    walk(
+        root,
+        Path::new(""),
+        &rules,
+        &tracked_set,
+        &tracked_ancestors,
+        &mut files,
+        &mut pruned_ignored_dirs,
+        &mut dir_stats,
+    )?;
+
+    let mut dir_stats_complete = true;
+    let dirs_with_tracked: Vec<PathBuf> = pruned_ignored_dirs
+        .into_iter()
+        .filter(|d| tracked_ancestors.contains(d.as_path()))
+        .collect();
+    if !dirs_with_tracked.is_empty() {
+        for tracked in &parsed.tracked_paths {
+            if dirs_with_tracked.iter().any(|d| tracked.starts_with(d)) {
+                match fs::symlink_metadata(root.join(tracked)) {
+                    Ok(meta) if !meta.is_dir() => files.push(tracked.clone()),
+                    Ok(_) => {
+                        dir_stats_complete = false;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        dir_stats_complete = false;
+                    }
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+
+    files.sort_unstable();
+    files.dedup();
+    Some(FastListed {
+        index_digest: parsed.index_digest,
+        submodules: parsed.submodules,
+        files,
+        dir_stats: dir_stats_complete.then_some(dir_stats).flatten(),
+    })
 }
 
 /// Add the files to capture below `dir`, including those of submodules.
@@ -782,9 +1328,25 @@ fn list(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+type StageListing = (
+    String,
+    BTreeSet<PathBuf>,
+    Vec<PathBuf>,
+    Option<Vec<(PathBuf, FileMetaKey)>>,
+);
+
 /// Read both the exact stage index (for `index` digest and `submodules`) and
-/// the working-tree + untracked file list in one `git ls-files` invocation.
-fn list_with_stage(root: &Path) -> Result<(String, BTreeSet<PathBuf>, Vec<PathBuf>)> {
+/// the working-tree + untracked file list. Uses the pure-Rust fast path when
+/// safe and falls back to one `git ls-files` invocation otherwise.
+fn list_with_stage_impl(root: &Path, collect_dir_stats: bool) -> Result<StageListing> {
+    if let Some(fast) = list_with_stage_fast(root, collect_dir_stats) {
+        return Ok((
+            fast.index_digest,
+            fast.submodules,
+            fast.files,
+            fast.dir_stats,
+        ));
+    }
     let raw = git(
         root,
         &[
@@ -839,7 +1401,12 @@ fn list_with_stage(root: &Path) -> Result<(String, BTreeSet<PathBuf>, Vec<PathBu
     // During a merge conflict Git lists each version of a file.
     files.sort_unstable();
     files.dedup();
-    Ok((hex_digest(&sha.finalize()), submodules, files))
+    Ok((hex_digest(&sha.finalize()), submodules, files, None))
+}
+
+fn list_with_stage(root: &Path) -> Result<(String, BTreeSet<PathBuf>, Vec<PathBuf>)> {
+    let (index, submodules, files, _) = list_with_stage_impl(root, false)?;
+    Ok((index, submodules, files))
 }
 
 /// Reject a design that changes a submodule. `manifest` is the stored record
@@ -1186,13 +1753,20 @@ fn scan_entries(root: &Path, paths: &[PathBuf], dest: Option<&Path>) -> Result<S
     Ok((files, stats))
 }
 
-fn scan_with_stats(
+pub(crate) struct InspectedCheckout {
+    pub(crate) manifest: Manifest,
+    pub(crate) file_stats: Vec<(PathBuf, FileMetaKey)>,
+    pub(crate) dir_stats: Option<Vec<(PathBuf, FileMetaKey)>>,
+}
+
+fn scan_with_tree_stats(
     root: &Path,
     dest: Option<&Path>,
-) -> Result<(Manifest, Vec<(PathBuf, FileMetaKey)>)> {
+    collect_dir_stats: bool,
+) -> Result<InspectedCheckout> {
     let raw_index_0 = read_raw_index_fast(root);
-    let (head, listed) = if let Some((h, _)) = head_and_branch_fast(root) {
-        (Ok(h), list_with_stage(root))
+    let (head, listed) = if let Some(h) = head_oid_fast_with_packed(root) {
+        (Ok(h), list_with_stage_impl(root, collect_dir_stats))
     } else {
         let req_id = crate::logs::request_id();
         std::thread::scope(|s| {
@@ -1205,17 +1779,17 @@ fn scan_with_stats(
                     )
                 })
             });
-            let listed = list_with_stage(root);
+            let listed = list_with_stage_impl(root, collect_dir_stats);
             (h.join().unwrap(), listed)
         })
     };
     let head = head?;
-    let (index, submodules, paths) = listed?;
+    let (index, submodules, paths, dir_stats) = listed?;
     let raw_index_stable = raw_index_0.filter(|b0| read_raw_index_fast(root).as_ref() == Some(b0));
     let before = (head, index, submodules);
-    let (files, stats) = scan_entries(root, &paths, dest)?;
+    let (files, file_stats) = scan_entries(root, &paths, dest)?;
     let unchanged_fast = raw_index_stable.is_some_and(|b0| {
-        head_and_branch_fast(root).is_some_and(|(h, _)| h == before.0)
+        head_oid_fast_with_packed(root).is_some_and(|h| h == before.0)
             && read_raw_index_fast(root).as_ref() == Some(&b0)
     });
     if !unchanged_fast {
@@ -1225,23 +1799,24 @@ fn scan_with_stats(
         );
     }
     let (head, index, submodules) = before;
-    Ok((
-        Manifest {
+    Ok(InspectedCheckout {
+        manifest: Manifest {
             head,
             index,
             files,
             submodules,
         },
-        stats,
-    ))
+        file_stats,
+        dir_stats,
+    })
 }
 
-pub(crate) fn inspect_with_stats(root: &Path) -> Result<(Manifest, Vec<(PathBuf, FileMetaKey)>)> {
-    scan_with_stats(root, None)
+pub(crate) fn inspect_with_tree_stats(root: &Path) -> Result<InspectedCheckout> {
+    scan_with_tree_stats(root, None, true)
 }
 
 pub fn scan(root: &Path, dest: Option<&Path>) -> Result<Manifest> {
-    Ok(scan_with_stats(root, dest)?.0)
+    Ok(scan_with_tree_stats(root, dest, false)?.manifest)
 }
 
 pub fn inspect(root: &Path) -> Result<Manifest> {
@@ -1366,7 +1941,7 @@ fn verify_snapshot(
         "Working files, HEAD or staging changed during capture. Retry."
     );
     // Phase 2: check HEAD and file contents after Phase 1 (including any fsmonitor hook).
-    let files_ok = if let Some((after_head, _)) = head_and_branch_fast(root) {
+    let files_ok = if let Some(after_head) = head_oid_fast_with_packed(root) {
         ensure!(
             after_head == snapshot.head,
             "Working files, HEAD or staging changed during capture. Retry."
@@ -1636,7 +2211,11 @@ fn independent_copy_with_dev(
     Ok(())
 }
 
-fn independent_copy_with_meta(from: &Path, to: &Path, meta: Option<&fs::Metadata>) -> Result<()> {
+pub(crate) fn independent_copy_with_meta(
+    from: &Path,
+    to: &Path,
+    meta: Option<&fs::Metadata>,
+) -> Result<()> {
     independent_copy_with_dev(from, to, meta, None)
 }
 
@@ -3286,6 +3865,262 @@ printf 'snapshot\0/\0'
             assert!(status.success(), "case {name}: git apply failed");
             assert_trees_byte_identical(&applied, &b)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_index_stage_fast_matches_git_ls_files_stage_byte_for_byte() -> Result<()> {
+        let fx = fixture()?;
+        let root = fx.path().canonicalize()?;
+
+        // Regular, executable, symlink, tabbed path, and nested directory file.
+        fs::write(root.join("exec.sh"), "#!/bin/sh\necho ok\n")?;
+        fs::set_permissions(root.join("exec.sh"), fs::Permissions::from_mode(0o755))?;
+        symlink("old", root.join("sym-link"))?;
+        fs::write(root.join("weird\tfile"), "tab\n")?;
+        fs::create_dir_all(root.join("deep/sub"))?;
+        fs::write(root.join("deep/sub/mod.ts"), "export const x = 1\n")?;
+        git(&root, &["add", "."])?;
+        commit(&root)?;
+
+        // Create a 3-stage merge conflict (stages 1, 2, 3) on `picker button`.
+        git(&root, &["branch", "conflict-side"])?;
+        fs::write(root.join("picker button"), "ours\n")?;
+        git(&root, &["add", "picker button"])?;
+        commit(&root)?;
+        git(&root, &["checkout", "--quiet", "conflict-side"])?;
+        fs::write(root.join("picker button"), "theirs\n")?;
+        git(&root, &["add", "picker button"])?;
+        commit(&root)?;
+        let _ = Command::new("git")
+            .args(["--no-optional-locks", "-C"])
+            .arg(&root)
+            .args(["merge", "-"])
+            .output()?;
+
+        // Add a gitlink submodule (160000) and a very long path (> 4095 bytes,
+        // forcing Git's 0x0FFF name-length sentinel in the index header).
+        let head = String::from_utf8(git(&root, &["rev-parse", "--verify", "HEAD"])?)?;
+        let head = head.trim();
+        let blob_oid = String::from_utf8(git(&root, &["hash-object", "-w", "exec.sh"])?)?;
+        let blob_oid = blob_oid.trim();
+        let long_path = format!(
+            "{}leaf.txt",
+            "abcdefghij0123456789/".repeat(200) // 4208 bytes > 4095
+        );
+        assert!(long_path.len() > 0x0FFF);
+        git(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},vendor/sub"),
+                "--cacheinfo",
+                &format!("100644,{blob_oid},{long_path}"),
+            ],
+        )?;
+
+        let raw_stage = git(&root, &["ls-files", "--stage", "-z"])?;
+        let (expected_digest, expected_subs) = parse_staged(&raw_stage)?;
+        let raw_index = fs::read(root.join(".git/index"))?;
+        let parsed = parse_index_stage_fast(&raw_index).expect("v2 index should parse fast");
+        assert_eq!(parsed.index_digest, expected_digest);
+        assert_eq!(parsed.submodules, expected_subs);
+        assert!(parsed.submodules.contains(Path::new("vendor/sub")));
+        assert!(parsed.tracked_paths.contains(&PathBuf::from(&long_path)));
+        // Conflict stages on `picker button` must be deduplicated in `tracked_paths`.
+        assert_eq!(
+            parsed
+                .tracked_paths
+                .iter()
+                .filter(|p| *p == Path::new("picker button"))
+                .count(),
+            1
+        );
+
+        // Public API and `stamp` match git (including after `pack-refs --all` and detached HEAD).
+        assert_eq!(
+            index_digest_and_submodules(&root)?,
+            (expected_digest.clone(), expected_subs.clone())
+        );
+        assert_eq!(
+            stamp(&root)?,
+            (
+                head.to_owned(),
+                expected_digest.clone(),
+                expected_subs.clone()
+            )
+        );
+        git(&root, &["pack-refs", "--all"])?;
+        assert_eq!(head_oid_fast_with_packed(&root).as_deref(), Some(head));
+        assert_eq!(
+            stamp(&root)?,
+            (
+                head.to_owned(),
+                expected_digest.clone(),
+                expected_subs.clone()
+            )
+        );
+
+        // Corrupted checksum and truncated buffer return None cleanly.
+        let mut corrupted = raw_index.clone();
+        *corrupted.last_mut().unwrap() ^= 0xFF;
+        assert!(parse_index_stage_fast(&corrupted).is_none());
+        assert!(parse_index_stage_fast(&raw_index[..16]).is_none());
+
+        // Extended v3 flag (intent-to-add `git add -N`): parser returns None
+        // and `index_digest_and_submodules` falls back cleanly to git.
+        let ita_fixture = fixture()?;
+        let ita_root = ita_fixture.path().canonicalize()?;
+        fs::write(ita_root.join("intent.txt"), "hi\n")?;
+        git(&ita_root, &["add", "-N", "intent.txt"])?;
+        let ita_raw = fs::read(ita_root.join(".git/index"))?;
+        assert!(parse_index_stage_fast(&ita_raw).is_none());
+        let expected_ita = parse_staged(&git(&ita_root, &["ls-files", "--stage", "-z"])?)?;
+        assert_eq!(index_digest_and_submodules(&ita_root)?, expected_ita);
+        Ok(())
+    }
+
+    #[test]
+    fn list_with_stage_fast_matches_git_across_gitignore_deletions_conflicts_and_fallbacks()
+    -> Result<()> {
+        let fixture = fixture()?;
+        let root = fixture.path().canonicalize()?;
+
+        // Set up tracked files, unstaged deletion, root .gitignore with every
+        // supported simple rule form, force-tracked file inside an ignored dir,
+        // dangling symlink, symlink-to-dir matching a dir-only rule, empty dir,
+        // and a valid nested git repository.
+        fs::write(
+            root.join(".gitignore"),
+            "# comment\r\n\r\n   \nnode_modules/\ndist\n*.log\n/target/\nweb/out/\nsdir/\n.DS_Store\n",
+        )?;
+        fs::create_dir_all(root.join("node_modules/pkg"))?;
+        fs::write(root.join("node_modules/pkg/index.js"), "ignored\n")?;
+        fs::create_dir_all(root.join("dist"))?;
+        fs::write(root.join("dist/keep.txt"), "force tracked\n")?;
+        fs::write(root.join("dist/untracked.txt"), "ignored\n")?;
+        // Nested .gitignore INSIDE an ignored dir must NOT prevent the fast path
+        // and must NOT un-ignore files inside `dist/` (matching Git).
+        fs::write(root.join("dist/.gitignore"), "!untracked.txt\n")?;
+        git(&root, &["add", "-f", "dist/keep.txt"])?;
+
+        fs::write(root.join("a.log"), "ignored\n")?;
+        fs::write(root.join(".log"), "ignored dotlog\n")?;
+        fs::write(root.join(".DS_Store"), "ignored\n")?;
+        fs::create_dir_all(root.join("target"))?;
+        fs::write(root.join("target/bin"), "ignored at root\n")?;
+        fs::create_dir_all(root.join("sub/target"))?;
+        fs::write(root.join("sub/target/keep.txt"), "kept in subdir\n")?;
+        fs::create_dir_all(root.join("web/out"))?;
+        fs::write(root.join("web/out/bundle.js"), "ignored at web/out\n")?;
+        fs::create_dir_all(root.join("sub/web/out"))?;
+        fs::write(root.join("sub/web/out/keep.js"), "kept in sub/web/out\n")?;
+        fs::create_dir_all(root.join("realdir"))?;
+        fs::write(root.join("realdir/a.txt"), "a\n")?;
+        symlink("realdir", root.join("sdir"))?; // symlink must NOT match `sdir/`
+        symlink("missing-target", root.join("dangling"))?;
+        fs::create_dir_all(root.join("empty-dir"))?;
+        fs::remove_file(root.join("old"))?; // unstaged deletion
+
+        let nested_repo = root.join("nested-repo");
+        fs::create_dir(&nested_repo)?;
+        git(&nested_repo, &["init", "--quiet"])?;
+        fs::write(nested_repo.join("inner.txt"), "nested repo file\n")?;
+
+        // Helper comparing pure-Rust fast path against real git ls-files.
+        let git_expected = |r: &Path| -> Result<(String, BTreeSet<PathBuf>, Vec<PathBuf>)> {
+            let raw_stage = git(r, &["ls-files", "--stage", "-z"])?;
+            let (idx, subs) = parse_staged(&raw_stage)?;
+            let mut files = Vec::new();
+            list(r, Path::new(""), &mut files)?;
+            files.sort_unstable();
+            files.dedup();
+            Ok((idx, subs, files))
+        };
+
+        let expected = git_expected(&root)?;
+        let fast = list_with_stage_fast(&root, true).expect("simple gitignore repo uses fast path");
+        assert_eq!(
+            (
+                fast.index_digest.clone(),
+                fast.submodules.clone(),
+                fast.files.clone()
+            ),
+            expected
+        );
+        assert!(fast.files.contains(&PathBuf::from("dist/keep.txt")));
+        assert!(!fast.files.contains(&PathBuf::from("dist/untracked.txt")));
+        assert!(!fast.files.contains(&PathBuf::from(".log")));
+        assert!(!fast.files.contains(&PathBuf::from("a.log")));
+        assert!(!fast.files.contains(&PathBuf::from("target/bin")));
+        assert!(fast.files.contains(&PathBuf::from("sub/target/keep.txt")));
+        assert!(!fast.files.contains(&PathBuf::from("web/out/bundle.js")));
+        assert!(fast.files.contains(&PathBuf::from("sub/web/out/keep.js")));
+        assert!(fast.files.contains(&PathBuf::from("sdir")));
+        assert!(fast.files.contains(&PathBuf::from("dangling")));
+        assert!(!fast.files.contains(&PathBuf::from("old")));
+        assert!(!fast.files.contains(&PathBuf::from("nested-repo/inner.txt")));
+
+        let dirs = fast.dir_stats.expect("dir_stats should be complete");
+        let dir_set: HashSet<PathBuf> = dirs.into_iter().map(|(p, _)| p).collect();
+        assert!(dir_set.contains(Path::new("")));
+        assert!(dir_set.contains(Path::new("empty-dir")));
+        assert!(dir_set.contains(Path::new("sub/target")));
+        assert!(dir_set.contains(Path::new("nested-repo")));
+        assert!(!dir_set.contains(Path::new("node_modules")));
+        assert!(!dir_set.contains(Path::new("dist")));
+
+        // Verify fallback cases cleanly return None from `list_with_stage_fast`
+        // while `list_with_stage` still returns the exact Git result.
+        // 1. Nested .gitignore in a non-ignored directory.
+        fs::write(root.join("sub/.gitignore"), "keep.txt\n")?;
+        assert!(list_with_stage_fast(&root, true).is_none());
+        assert_eq!(list_with_stage(&root)?, git_expected(&root)?);
+        fs::remove_file(root.join("sub/.gitignore"))?;
+        assert!(list_with_stage_fast(&root, true).is_some());
+
+        // 2. Complex root .gitignore patterns (`!`, `**`, `[...]`, `?`).
+        let simple_gitignore = fs::read_to_string(root.join(".gitignore"))?;
+        for complex in ["!a.log\n", "**/tmp\n", "*.[oa]\n", "?.txt\n"] {
+            fs::write(root.join(".gitignore"), complex)?;
+            assert!(
+                list_with_stage_fast(&root, true).is_none(),
+                "pattern {complex:?} must fall back to git"
+            );
+            assert_eq!(list_with_stage(&root)?, git_expected(&root)?);
+        }
+        // Removing root `.gitignore` un-ignores `dist/`, making `dist/.gitignore` active -> fallback!
+        fs::remove_file(root.join(".gitignore"))?;
+        assert!(list_with_stage_fast(&root, true).is_none());
+        assert_eq!(list_with_stage(&root)?, git_expected(&root)?);
+        fs::write(root.join(".gitignore"), simple_gitignore)?;
+        assert!(list_with_stage_fast(&root, true).is_some());
+
+        // 3. Active rule in `.git/info/exclude`.
+        let exclude_path = root.join(".git/info/exclude");
+        let orig_exclude = fs::read_to_string(&exclude_path)?;
+        fs::write(&exclude_path, format!("{orig_exclude}\n*.log\n"))?;
+        assert!(list_with_stage_fast(&root, true).is_none());
+        assert_eq!(list_with_stage(&root)?, git_expected(&root)?);
+        fs::write(&exclude_path, orig_exclude)?;
+        assert!(list_with_stage_fast(&root, true).is_some());
+
+        // 4. Invalid empty `.git` directory inside a subdirectory (Git descends into it).
+        fs::create_dir_all(root.join("fake-repo/.git"))?;
+        fs::write(root.join("fake-repo/y.txt"), "y\n")?;
+        assert!(list_with_stage_fast(&root, true).is_none());
+        assert_eq!(list_with_stage(&root)?, git_expected(&root)?);
+        fs::remove_dir_all(root.join("fake-repo"))?;
+        assert!(list_with_stage_fast(&root, true).is_some());
+
+        // 5. `core.fsmonitor` in `.git/config`.
+        git(&root, &["config", "core.fsmonitor", "false"])?;
+        assert!(list_with_stage_fast(&root, true).is_none());
+        git(&root, &["config", "--unset", "core.fsmonitor"])?;
+        assert!(list_with_stage_fast(&root, true).is_some());
+
         Ok(())
     }
 }

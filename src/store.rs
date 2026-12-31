@@ -918,6 +918,71 @@ impl Store {
         Ok((hash, path))
     }
 
+    pub(crate) fn put_image_from_file_sized(
+        &self,
+        t: &Task,
+        src: &Path,
+    ) -> Result<(String, PathBuf, usize)> {
+        let bytes = fs::read(src)?;
+        ensure!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                && bytes.len() > 32
+                && bytes.len() <= 8 * 1024 * 1024,
+            "Expected a PNG capture up to 8 MiB"
+        );
+        let len = bytes.len();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let path = self.root(t).join(format!("{hash}.png"));
+        let existing_meta = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() == len as u64 => {
+                let meta_key = is_racy_clean(&meta).then(|| ImageMetaKey::from_meta(&path, &meta));
+                let fast_hit = meta_key.as_ref().is_some_and(|key| {
+                    self.image_cache
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .get(&hash)
+                        .is_some_and(|cached| {
+                            cached.meta.as_ref() == Some(key) && cached.bytes == bytes
+                        })
+                });
+                if fast_hit || fs::read(&path).is_ok_and(|existing| existing == bytes) {
+                    Some(meta_key)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let stored_meta = if let Some(meta_key) = existing_meta {
+            meta_key
+        } else {
+            match fs::rename(src, &path) {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::CrossesDevices
+                        || err.raw_os_error() == Some(libc::EXDEV) =>
+                {
+                    let tmp = self.root(t).join(id());
+                    fs::write(&tmp, &bytes)?;
+                    fs::rename(tmp, &path)?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            None
+        };
+        self.image_cache
+            .lock()
+            .unwrap()
+            .insert(hash.clone(), stored_meta, bytes);
+        Ok((hash, path, len))
+    }
+
+    pub fn put_image_from_file(&self, t: &Task, src: &Path) -> Result<(String, PathBuf)> {
+        self.put_image_from_file_sized(t, src)
+            .map(|(hash, path, _)| (hash, path))
+    }
+
     pub fn put_image(&self, t: &Task, bytes: &[u8]) -> Result<String> {
         self.put_image_path(t, bytes).map(|(hash, _)| hash)
     }
@@ -1542,6 +1607,64 @@ mod tests {
         // Tamper in-place with same length!
         let mut tampered = png.clone();
         tampered[20] ^= 0xff;
+        fs::write(&path, &tampered)?;
+        let err = store.image(&task, &obs).unwrap_err();
+        assert!(
+            err.to_string().contains("Evidence content changed"),
+            "{err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn put_image_from_file_moves_without_copy_dedups_and_caches() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path().to_owned();
+        let store = Store::open(root.clone(), 0)?;
+        let task = Task::new(&json!({}), root.clone(), "base".into(), "idx".into())?;
+        store.insert(&task)?;
+        fs::create_dir_all(store.root(&task))?;
+
+        let tmp = tempfile::tempdir_in(&store.home)?;
+        let bad = tmp.path().join("bad.png");
+        fs::write(
+            &bad,
+            b"not-a-png-at-all-but-over-32-bytes-long-for-validation",
+        )?;
+        assert!(store.put_image_from_file(&task, &bad).is_err());
+        assert!(bad.exists());
+
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[42u8; 96]);
+        let src1 = tmp.path().join("0.png");
+        fs::write(&src1, &png)?;
+        let orig_ino = fs::metadata(&src1)?.ino();
+        let (hash, path) = store.put_image_from_file(&task, &src1)?;
+        assert!(!src1.exists(), "same-filesystem capture should be moved");
+        assert_eq!(fs::metadata(&path)?.ino(), orig_ino);
+        assert_eq!(fs::read(&path)?, png);
+
+        // Second identical capture deduplicates cleanly without clobbering inode.
+        let src2 = tmp.path().join("1.png");
+        fs::write(&src2, &png)?;
+        let (hash2, path2, len2) = store.put_image_from_file_sized(&task, &src2)?;
+        assert_eq!(hash2, hash);
+        assert_eq!(path2, path);
+        assert_eq!(len2, png.len());
+        assert_eq!(fs::metadata(&path)?.ino(), orig_ino);
+
+        let obs = Observation {
+            id: id(),
+            kind: "render".into(),
+            revision_id: task.revisions[0].id.clone(),
+            attempt: id(),
+            hash: Some(hash),
+            ..Default::default()
+        };
+        assert_eq!(store.image(&task, &obs)?, path);
+        // Same-second tampering is still detected.
+        let mut tampered = png;
+        tampered[24] ^= 0xff;
         fs::write(&path, &tampered)?;
         let err = store.image(&task, &obs).unwrap_err();
         assert!(

@@ -51,11 +51,6 @@ const BOARD_HTML = `<!doctype html><meta charset="utf-8"><style>
   img{display:block;border-top:1px solid #d5d9de;box-sizing:content-box}
 </style>`
 
-const HEADER_CSS = `*{box-sizing:border-box}
-  body,.b{margin:0;background:white;color:#172131;font:600 19px/1.35 system-ui,sans-serif}
-  article{background:white;overflow-wrap:anywhere}
-  header{padding:14px 16px} small{display:block;color:#4b5461;font:14px/1.6 system-ui,sans-serif}`
-
 // Each render gets an empty browser context and a single static site. No
 // service token, other preview origins, checkout or live network is available.
 const origin = 'http://prototype.localhost'
@@ -104,13 +99,209 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;')
 }
 
-function escapeXml(text: string): string {
-  return escapeHtml(text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, ''))
-}
-
 type CachedAsset = { path: string; body: Buffer; base64: string; contentType: string }
 type AssetCache = Map<string, Promise<CachedAsset>>
-const globalAssetCache = new Map<string, { body: Buffer; base64: string }>()
+const GLOBAL_ASSET_MAX_FILE = 2 * 1024 * 1024
+const GLOBAL_ASSET_MAX_TOTAL = 32 * 1024 * 1024
+const GLOBAL_ASSET_MAX_ENTRIES = 256
+const globalAssetCache = new Map<string, { body: Buffer; base64: string; size: number }>()
+let globalAssetCacheBytes = 0
+
+function parsePngRgb(png: Buffer): { width: number; height: number; idat: Buffer } | undefined {
+  if (png.length < 33 || png.readUInt32BE(0) !== 0x89504e47 || png.readUInt32BE(4) !== 0x0d0a1a0a) return undefined
+  const width = png.readUInt32BE(16)
+  const height = png.readUInt32BE(20)
+  // Fast zero-copy PDF embedding requires 8-bit non-interlaced Truecolor RGB (no alpha/tRNS).
+  if (png[24] !== 8 || png[25] !== 2 || png[26] !== 0 || png[27] !== 0 || png[28] !== 0) return undefined
+  const idats: Buffer[] = []
+  let off = 8
+  while (off + 12 <= png.length) {
+    const len = png.readUInt32BE(off)
+    const type = png.toString('ascii', off + 4, off + 8)
+    if (off + 12 + len > png.length) return undefined
+    if (type === 'tRNS') return undefined
+    if (type === 'IDAT') idats.push(png.subarray(off + 8, off + 8 + len))
+    else if (type === 'IEND') break
+    off += 12 + len
+  }
+  if (!idats.length) return undefined
+  return { width, height, idat: idats.length === 1 ? idats[0] : Buffer.concat(idats) }
+}
+
+function encodeWinAnsiPdfString(text: string): Buffer | undefined {
+  const out: number[] = [0x28] // '('
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff)) {
+      if (code === 0x28 || code === 0x29 || code === 0x5c) out.push(0x5c)
+      out.push(code)
+    } else {
+      return undefined
+    }
+  }
+  out.push(0x29) // ')'
+  return Buffer.from(out)
+}
+
+function buildFastPdf(
+  items: Array<{
+    r: number
+    panelWidth: number
+    innerWidth: number
+    capW: number
+    capH: number
+    label: string
+    dimensions: string
+    data: string
+  }>,
+  rowCount: number,
+): Buffer | undefined {
+  const parsed: Array<{
+    item: (typeof items)[number]
+    img: { width: number; height: number; idat: Buffer }
+    labelPdf: Buffer
+    dimsPdf: Buffer
+  }> = []
+  for (const item of items) {
+    // Fall back to Chromium printToPDF if headers may wrap onto multiple lines or use non-WinAnsi glyphs.
+    const textBudget = item.innerWidth - 32
+    if (
+      item.label.length * 12.5 > textBudget ||
+      item.dimensions.length * 9 > textBudget
+    ) {
+      return undefined
+    }
+    const labelPdf = encodeWinAnsiPdfString(item.label)
+    const dimsPdf = encodeWinAnsiPdfString(item.dimensions)
+    if (!labelPdf || !dimsPdf) return undefined
+    const img = parsePngRgb(Buffer.from(item.data, 'base64'))
+    if (!img) return undefined
+    parsed.push({ item, img, labelPdf, dimsPdf })
+  }
+
+  // Match BOARD_HTML CSS metrics (96 CSS px = 72 PDF pt):
+  // padding: 24px, gap: 24px, border: 1px, header: 14+26+23+14 = 77px.
+  const ptScale = 72 / 96
+  const hdrH = 77
+  const rowWidths = new Array<number>(rowCount).fill(48)
+  const rowCounts = new Array<number>(rowCount).fill(0)
+  const rowMaxH = new Array<number>(rowCount).fill(0)
+  for (const { item } of parsed) {
+    if (rowCounts[item.r] > 0) rowWidths[item.r] += 24
+    rowWidths[item.r] += item.panelWidth
+    rowCounts[item.r]++
+    const artH = 1 + hdrH + 1 + item.capH + 1
+    if (artH > rowMaxH[item.r]) rowMaxH[item.r] = artH
+  }
+  const pageW = (Math.max(...rowWidths) + 2) * ptScale
+  const pageH = (Math.max(...rowMaxH) + 48 + 2) * ptScale
+
+  const objects: Buffer[] = []
+  const addObj = (body: Buffer | string) => {
+    objects.push(typeof body === 'string' ? Buffer.from(body, 'latin1') : body)
+    return objects.length
+  }
+  addObj('') // 1: Catalog placeholder
+  addObj('') // 2: Pages placeholder
+  const fontBoldId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>')
+  const fontRegId = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>')
+
+  const imgObjIds: number[] = []
+  for (const { img } of parsed) {
+    const dict =
+      `<< /Type /XObject /Subtype /Image /Width ${img.width} /Height ${img.height} ` +
+      `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode ` +
+      `/DecodeParms << /Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns ${img.width} >> ` +
+      `/Length ${img.idat.length} >>\nstream\n`
+    imgObjIds.push(addObj(Buffer.concat([
+      Buffer.from(dict, 'latin1'),
+      img.idat,
+      Buffer.from('\nendstream', 'latin1'),
+    ])))
+  }
+
+  const pageObjIds: number[] = []
+  const f = (n: number) => n.toFixed(2)
+  for (let r = 0; r < rowCount; r++) {
+    const cmds: Buffer[] = []
+    const pushStr = (s: string) => cmds.push(Buffer.from(s, 'latin1'))
+    pushStr(`0.945 0.953 0.965 rg 0 0 ${f(pageW)} ${f(pageH)} re f\n`)
+    let ax = 24
+    const ay = 24
+    const xObjRefs: string[] = []
+    for (let idx = 0; idx < parsed.length; idx++) {
+      const { item, labelPdf, dimsPdf } = parsed[idx]
+      if (item.r !== r) continue
+      const artH = 1 + hdrH + 1 + item.capH + 1
+      pushStr(
+        `0.835 0.851 0.871 rg ${f(ax * ptScale)} ${f(pageH - (ay + artH) * ptScale)} ` +
+        `${f(item.panelWidth * ptScale)} ${f(artH * ptScale)} re f\n`,
+      )
+      pushStr(
+        `1 1 1 rg ${f((ax + 1) * ptScale)} ${f(pageH - (ay + artH - 1) * ptScale)} ` +
+        `${f(item.innerWidth * ptScale)} ${f((artH - 2) * ptScale)} re f\n`,
+      )
+      pushStr(
+        `0.090 0.129 0.192 rg BT /F1 ${f(19 * ptScale)} Tf ` +
+        `${f((ax + 17) * ptScale)} ${f(pageH - (ay + 35) * ptScale)} Td `,
+      )
+      cmds.push(labelPdf)
+      pushStr(' Tj ET\n')
+      pushStr(
+        `0.294 0.329 0.380 rg BT /F2 ${f(14 * ptScale)} Tf ` +
+        `${f((ax + 17) * ptScale)} ${f(pageH - (ay + 59) * ptScale)} Td `,
+      )
+      cmds.push(dimsPdf)
+      pushStr(' Tj ET\n')
+      pushStr(
+        `0.835 0.851 0.871 rg ${f((ax + 1) * ptScale)} ${f(pageH - (ay + 1 + hdrH + 1) * ptScale)} ` +
+        `${f(item.capW * ptScale)} ${f(ptScale)} re f\n`,
+      )
+      const imName = `/Im${idx}`
+      xObjRefs.push(`${imName} ${imgObjIds[idx]} 0 R`)
+      const imgX = (ax + 1) * ptScale
+      const imgY = pageH - (ay + 1 + hdrH + 1 + item.capH) * ptScale
+      pushStr(`q ${f(item.capW * ptScale)} 0 0 ${f(item.capH * ptScale)} ${f(imgX)} ${f(imgY)} cm ${imName} Do Q\n`)
+      ax += item.panelWidth + 24
+    }
+    const contentBuf = Buffer.concat(cmds)
+    const contentId = addObj(Buffer.concat([
+      Buffer.from(`<< /Length ${contentBuf.length} >>\nstream\n`, 'latin1'),
+      contentBuf,
+      Buffer.from('\nendstream', 'latin1'),
+    ]))
+    pageObjIds.push(addObj(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${f(pageW)} ${f(pageH)}] ` +
+      `/Resources << /Font << /F1 ${fontBoldId} 0 R /F2 ${fontRegId} 0 R >> /XObject << ${xObjRefs.join(' ')} >> >> ` +
+      `/Contents ${contentId} 0 R >>`,
+    ))
+  }
+
+  objects[0] = Buffer.from('<< /Type /Catalog /Pages 2 0 R >>', 'latin1')
+  objects[1] = Buffer.from(
+    `<< /Type /Pages /Kids [${pageObjIds.map(id => `${id} 0 R`).join(' ')}] /Count ${pageObjIds.length} >>`,
+    'latin1',
+  )
+
+  const parts: Buffer[] = [Buffer.from('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n', 'latin1')]
+  const offsets: number[] = [0]
+  let cursor = parts[0].length
+  for (let i = 0; i < objects.length; i++) {
+    offsets.push(cursor)
+    const hdr = Buffer.from(`${i + 1} 0 obj\n`, 'latin1')
+    const ftr = Buffer.from('\nendobj\n', 'latin1')
+    parts.push(hdr, objects[i], ftr)
+    cursor += hdr.length + objects[i].length + ftr.length
+  }
+  const xrefOff = cursor
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (let i = 1; i <= objects.length; i++) {
+    xref += String(offsets[i]).padStart(10, '0') + ' 00000 n \n'
+  }
+  xref += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOff}\n%%EOF\n`
+  parts.push(Buffer.from(xref, 'latin1'))
+  return Buffer.concat(parts)
+}
 
 function wsInitScript(wsKey: string, theme: Tile['theme']): string {
   const ws =
@@ -339,30 +530,67 @@ const PORTABLE_CHECK_FN = `async function(opts) {
 }`
 
 const BOARD_CANVAS_FN = `async function(opts) {
-  const { items, rowCount, css } = opts;
-  const style = document.createElement('style');
-  style.textContent = css;
-  document.head.appendChild(style);
-  document.body.innerHTML = items.map(it =>
-    '<article style="width:' + it.innerWidth + 'px"><header>' + it.labelHtml + '<small>' + it.dimsHtml + '</small></header></article>'
-  ).join('');
-  const imgPromises = items.map(it => {
+  const { items, rowCount } = opts;
+  const cached = window.__bt || {};
+  const imgPromises = items.map((it, idx) => {
+    if (it.streamed && cached[idx]) return cached[idx];
     const img = new Image();
     img.src = 'data:image/png;base64,' + it.data;
     return img.decode().then(() => img);
   });
-  if (document.fonts.status !== 'loaded') await document.fonts.ready;
-  const arts = Array.from(document.querySelectorAll('article'));
-  let curY = 0;
-  const rects = arts.map(a => {
-    const h = a.offsetHeight;
-    const w = a.offsetWidth;
-    const r = { x: 0, y: curY, w, h };
-    curY += h;
-    return r;
+  const measureCanvas = document.createElement('canvas');
+  measureCanvas.width = 1;
+  measureCanvas.height = 1;
+  const mctx = measureCanvas.getContext('2d');
+  if (!mctx) return { fallback: true };
+  const TITLE_FONT = '600 19px system-ui,sans-serif';
+  const DIMS_FONT = '14px system-ui,sans-serif';
+  const TITLE_LH = 26;
+  const DIMS_LH = 22;
+  const wrapLines = (font, text, maxW) => {
+    mctx.font = font;
+    if (!text) return [''];
+    if (mctx.measureText(text).width <= maxW) return [text];
+    const lines = [];
+    for (const para of String(text).split('\\n')) {
+      const words = para.split(/(\\s+)/);
+      let line = '';
+      for (const word of words) {
+        if (!word) continue;
+        const candidate = line ? line + word : word;
+        if (mctx.measureText(candidate).width <= maxW) {
+          line = candidate;
+        } else {
+          if (line.trim()) { lines.push(line.trimEnd()); line = ''; }
+          const trimmed = word.trimStart();
+          if (!trimmed) continue;
+          if (mctx.measureText(trimmed).width <= maxW) {
+            line = trimmed;
+          } else {
+            let chunk = '';
+            for (const ch of trimmed) {
+              if (chunk && mctx.measureText(chunk + ch).width > maxW) {
+                lines.push(chunk);
+                chunk = ch;
+              } else {
+                chunk += ch;
+              }
+            }
+            line = chunk;
+          }
+        }
+      }
+      if (line || !lines.length) lines.push(line.trimEnd());
+    }
+    return lines;
+  };
+  const headers = items.map(it => {
+    const maxW = Math.max(16, it.innerWidth - 32);
+    const labelLines = wrapLines(TITLE_FONT, it.label, maxW);
+    const dimsLines = wrapLines(DIMS_FONT, it.dimensions, maxW);
+    const h = 14 + labelLines.length * TITLE_LH + dimsLines.length * DIMS_LH + 14;
+    return { labelLines, dimsLines, h };
   });
-  const maxW = Math.max(...rects.map(r => r.w));
-  const totalH = curY;
   const rowWidths = new Array(rowCount).fill(48);
   const rowMaxH = new Array(rowCount).fill(0);
   const rowCounts = new Array(rowCount).fill(0);
@@ -371,7 +599,7 @@ const BOARD_CANVAS_FN = `async function(opts) {
     if (rowCounts[it.r] > 0) rowWidths[it.r] += 24;
     rowWidths[it.r] += it.panelWidth;
     rowCounts[it.r]++;
-    const artH = 1 + rects[i].h + 1 + it.capH + 1;
+    const artH = 1 + headers[i].h + 1 + it.capH + 1;
     if (artH > rowMaxH[it.r]) rowMaxH[it.r] = artH;
   }
   const boardW = Math.max(...rowWidths);
@@ -379,22 +607,12 @@ const BOARD_CANVAS_FN = `async function(opts) {
   if (boardW * boardH > 80_000_000 || Math.max(boardW, boardH) > 30_000) {
     return { tooLarge: true };
   }
-  if (boardW > 16384 || boardH > 16384 || totalH > 16384 || maxW > 16384) {
+  if (boardW > 16384 || boardH > 16384) {
     return { fallback: true };
   }
-  const svgMarkup = items.map((it, i) =>
-    '<article style="position:absolute;left:0;top:' + rects[i].y + 'px;width:' + it.innerWidth + 'px;height:' + rects[i].h + 'px"><header>' +
-    it.labelHtml + '<small>' + it.dimsHtml + '</small></header></article>'
-  ).join('');
-  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + maxW + '" height="' + totalH + '">' +
-    '<foreignObject width="100%" height="100%"><div class="b" style="position:relative;width:' + maxW + 'px;height:' + totalH + 'px" xmlns="http://www.w3.org/1999/xhtml">' +
-    '<style>' + css + '</style>' + svgMarkup +
-    '</div></foreignObject></svg>';
-  const hdrImg = new Image();
-  hdrImg.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
   let imgs;
   try {
-    [imgs] = await Promise.all([Promise.all(imgPromises), hdrImg.decode()]);
+    imgs = await Promise.all(imgPromises);
   } catch {
     return { fallback: true };
   }
@@ -405,23 +623,36 @@ const BOARD_CANVAS_FN = `async function(opts) {
   if (!ctx) return { fallback: true };
   ctx.fillStyle = '#f1f3f6';
   ctx.fillRect(0, 0, boardW, boardH);
+  ctx.textBaseline = 'top';
   const rowY = new Array(rowCount).fill(0);
   for (let r = 1; r < rowCount; r++) rowY[r] = rowY[r - 1] + rowMaxH[r - 1] + 48;
   const rowX = new Array(rowCount).fill(24);
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
-    const hr = rects[i];
+    const hdr = headers[i];
     const ax = rowX[it.r];
     const ay = rowY[it.r] + 24;
-    const ah = 1 + hr.h + 1 + it.capH + 1;
+    const ah = 1 + hdr.h + 1 + it.capH + 1;
     ctx.fillStyle = '#d5d9de';
     ctx.fillRect(ax, ay, it.panelWidth, ah);
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(ax + 1, ay + 1, it.innerWidth, ah - 2);
-    ctx.drawImage(hdrImg, hr.x, hr.y, hr.w, hr.h, ax + 1, ay + 1, hr.w, hr.h);
+    let ty = ay + 1 + 14;
+    ctx.fillStyle = '#172131';
+    ctx.font = TITLE_FONT;
+    for (const line of hdr.labelLines) {
+      ctx.fillText(line, ax + 17, ty);
+      ty += TITLE_LH;
+    }
+    ctx.fillStyle = '#4b5461';
+    ctx.font = DIMS_FONT;
+    for (const line of hdr.dimsLines) {
+      ctx.fillText(line, ax + 17, ty);
+      ty += DIMS_LH;
+    }
     ctx.fillStyle = '#d5d9de';
-    ctx.fillRect(ax + 1, ay + 1 + hr.h, it.capW, 1);
-    ctx.drawImage(imgs[i], ax + 1, ay + 1 + hr.h + 1);
+    ctx.fillRect(ax + 1, ay + 1 + hdr.h, it.capW, 1);
+    ctx.drawImage(imgs[i], ax + 1, ay + 1 + hdr.h + 1);
     rowX[it.r] += it.panelWidth + 24;
   }
   const dataUrl = canvas.toDataURL('image/png');
@@ -480,16 +711,27 @@ async function render(
       const statKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
       const hit = globalAssetCache.get(statKey)
       if (hit) {
+        // Refresh LRU order.
+        globalAssetCache.delete(statKey)
+        globalAssetCache.set(statKey, hit)
         return { path, body: hit.body, base64: hit.base64, contentType: contentTypeFor(path) }
       }
       const body = await readFile(path)
       const base64 = body.toString('base64')
-      if (body.length <= 512 * 1024) {
-        if (globalAssetCache.size >= 256) {
-          const oldest = globalAssetCache.keys().next().value
-          if (oldest !== undefined) globalAssetCache.delete(oldest)
+      if (body.length <= GLOBAL_ASSET_MAX_FILE) {
+        const entrySize = body.length + base64.length
+        while (
+          globalAssetCache.size >= GLOBAL_ASSET_MAX_ENTRIES ||
+          (globalAssetCacheBytes + entrySize > GLOBAL_ASSET_MAX_TOTAL && globalAssetCache.size > 0)
+        ) {
+          const oldestKey = globalAssetCache.keys().next().value
+          if (oldestKey === undefined) break
+          const evicted = globalAssetCache.get(oldestKey)
+          globalAssetCache.delete(oldestKey)
+          if (evicted) globalAssetCacheBytes -= evicted.size
         }
-        globalAssetCache.set(statKey, { body, base64 })
+        globalAssetCache.set(statKey, { body, base64, size: entrySize })
+        globalAssetCacheBytes += entrySize
       }
       return { path, body, base64, contentType: contentTypeFor(path) }
     }
@@ -604,7 +846,6 @@ async function render(
     page.on('pageerror', error => warn('Script error — ' + error.message))
     const setupOps: Promise<unknown>[] = []
     if (blank) {
-      setupOps.push(context.setOffline(true))
       if (width !== 390 || height !== 640) {
         setupOps.push(activeCdp.send('Emulation.setDeviceMetricsOverride', {
           width,
@@ -621,15 +862,15 @@ async function render(
           ],
         }))
       }
+      // Enforce offline mode + Fetch interception + WebSocket/theme init script
+      // on the same CDP session in strict FIFO order ahead of Page.navigate.
+      setupOps.push(activeCdp.send('Network.emulateNetworkConditions', {
+        offline: true,
+        latency: 0,
+        downloadThroughput: -1,
+        uploadThroughput: -1,
+      }))
     }
-    // Enforce offline mode + Fetch interception + WebSocket/theme init script
-    // on the same CDP session in strict FIFO order ahead of Page.navigate.
-    setupOps.push(activeCdp.send('Network.emulateNetworkConditions', {
-      offline: true,
-      latency: 0,
-      downloadThroughput: -1,
-      uploadThroughput: -1,
-    }))
     setupOps.push(activeCdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }))
     setupOps.push(activeCdp.send('Page.addScriptToEvaluateOnNewDocument', { source: wsInitScript(wsKey, theme) }))
     await Promise.all([...setupOps, navigateCdp(context, activeCdp, url.href)])
@@ -726,9 +967,52 @@ async function render(
 async function visual(browsers: Browser[], input: Input, warnings: Set<string>, hooks?: PortableHooks) {
   let boardContext: BrowserContext | undefined
   let boardSlot: unknown
+  let boardPromise: Promise<{ cdp: CDPSession; frameId: string }> | undefined
+  const streamOps: Promise<unknown>[] = []
   const closingContexts: Promise<void>[] = []
   const assetCache: AssetCache = new Map()
   try {
+    const boardBrowser = browsers[browsers.length - 1]
+    const acquireBoard = (): Promise<{ cdp: CDPSession; frameId: string }> => {
+      if (!boardPromise) {
+        boardPromise = (async () => {
+          const blank = await hooks?.acquireBlank?.(390, 640, undefined, false)
+          let cdp: CDPSession
+          let frameId = blank?.frameId
+          if (blank) {
+            boardContext = blank.context
+            boardSlot = blank.slot
+            hooks?.register?.(blank.context, blank.slot)
+            cdp = blank.cdp
+          } else {
+            const ctx = await boardBrowser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' })
+            boardContext = ctx
+            hooks?.register?.(ctx, undefined)
+            const board = await ctx.newPage()
+            cdp = await ctx.newCDPSession(board)
+          }
+          if (!frameId) {
+            const { frameTree } = await cdp.send('Page.getFrameTree')
+            frameId = frameTree.frame.id
+          }
+          return { cdp, frameId }
+        })()
+        boardPromise.catch(() => {})
+      }
+      return boardPromise
+    }
+
+    const canStreamPng = input.format === 'png' && input.tiles.length > 1 && input.tiles.length <= 32
+    // Without warm spares (standalone CLI), overlap cold board context creation
+    // with tile rendering. With warm spares, acquire lazily as the first tile
+    // finishes so tiles claim idle browsers first and the board lands on an idle slot.
+    if (input.format === 'png' && !hooks?.acquireBlank) {
+      void acquireBoard()
+    }
+    const streamedTiles = new Set<number>()
+    let streamedPixels = 0
+    let finishedTiles = 0
+
     const tileWarnings = input.tiles.map(() => new Set<string>())
     const captures = new Array<Capture | undefined>(input.tiles.length)
     const tileErrors = new Array<unknown>(input.tiles.length)
@@ -739,7 +1023,7 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       while (!failed && next < input.tiles.length) {
         const idx = next++
         try {
-          captures[idx] = await render(
+          const cap = await render(
             browsers[idx % browsers.length],
             input.tiles[idx],
             input.format,
@@ -748,55 +1032,38 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
             assetCache,
             hooks,
           )
+          captures[idx] = cap
+          finishedTiles++
+          // Overlap PNG tile image transfer & decoding onto the board context while
+          // remaining slower tiles are still finishing.
+          if (canStreamPng && cap && !failed && finishedTiles < input.tiles.length) {
+            streamedPixels += cap.width * cap.height
+            if (streamedPixels <= 64_000_000) {
+              const b = acquireBoard()
+              streamOps.push(
+                b.then(({ cdp }) => {
+                  streamedTiles.add(idx)
+                  return cdp.send('Runtime.evaluate', {
+                    expression:
+                      `(window.__bt ??= {})[${idx}] = (() => { const i = new Image(); ` +
+                      `i.src = 'data:image/png;base64,${cap.data}'; ` +
+                      `const p = i.decode().then(() => i); p.catch(() => {}); return p; })()`,
+                    awaitPromise: false,
+                    returnByValue: false,
+                  })
+                }).catch(() => { streamedTiles.delete(idx) }),
+              )
+            }
+          }
         } catch (error) {
           tileErrors[idx] = error
           failed = true
         }
       }
     }))
-    const boardBrowser = browsers[browsers.length - 1]
-    const acquireBoard = async (): Promise<{ cdp: CDPSession; frameId: string }> => {
-      const blank = await hooks?.acquireBlank?.(390, 640, undefined, false)
-      let cdp: CDPSession
-      let frameId = blank?.frameId
-      if (blank) {
-        boardContext = blank.context
-        boardSlot = blank.slot
-        hooks?.register?.(blank.context, blank.slot)
-        cdp = blank.cdp
-      } else {
-        const ctx = await boardBrowser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' })
-        boardContext = ctx
-        hooks?.register?.(ctx, undefined)
-        const board = await ctx.newPage()
-        cdp = await ctx.newCDPSession(board)
-      }
-      if (!frameId) {
-        const { frameTree } = await cdp.send('Page.getFrameTree')
-        frameId = frameTree.frame.id
-      }
-      return { cdp, frameId }
-    }
-    // When warm spares are available from the daemon pool, acquire the board
-    // context AFTER tiles finish so it never steals a browser slot during tile
-    // rendering. Without warm spares (standalone CLI), overlap board creation.
-    let boardCdp: CDPSession
-    let frameId: string
-    if (hooks?.acquireBlank) {
-      await renderTiles
-      for (const error of tileErrors) {
-        if (error !== undefined) throw error
-      }
-      ;({ cdp: boardCdp, frameId } = await acquireBoard())
-    } else {
-      const prepareBoard = acquireBoard()
-      prepareBoard.catch(() => {})
-      const [, prepared] = await Promise.all([renderTiles, prepareBoard])
-      for (const error of tileErrors) {
-        if (error !== undefined) throw error
-      }
-      boardCdp = prepared.cdp
-      frameId = prepared.frameId
+    await renderTiles
+    for (const error of tileErrors) {
+      if (error !== undefined) throw error
     }
     for (const set of tileWarnings) {
       for (const w of set) {
@@ -849,21 +1116,30 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       })
     }
     const rowCount = rowIdx + 1
+    if (input.format === 'pdf') {
+      const fastPdf = buildFastPdf(items, rowCount)
+      if (fastPdf) {
+        await writeFile(input.output, fastPdf)
+        return
+      }
+    }
+    const { cdp: boardCdp, frameId } = await acquireBoard()
+    if (streamOps.length) await Promise.all(streamOps)
     if (input.format === 'png') {
       const canvasRes = await evalCdp<{ data?: string; tooLarge?: boolean; fallback?: boolean }>(
         boardCdp,
         `(${BOARD_CANVAS_FN})(${JSON.stringify({
           rowCount,
-          css: HEADER_CSS,
-          items: items.map(it => ({
+          items: items.map((it, idx) => ({
             r: it.r,
             panelWidth: it.panelWidth,
             innerWidth: it.innerWidth,
             capW: it.capW,
             capH: it.capH,
-            labelHtml: escapeXml(it.label),
-            dimsHtml: escapeXml(it.dimensions),
-            data: it.data,
+            label: it.label,
+            dimensions: it.dimensions,
+            streamed: streamedTiles.has(idx),
+            data: streamedTiles.has(idx) ? '' : it.data,
           })),
         })})`,
       )
@@ -942,6 +1218,12 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       await writeFile(input.output, Buffer.from(data, 'base64'))
     }
   } finally {
+    if (boardPromise) {
+      await boardPromise.catch(() => {})
+    }
+    if (streamOps.length) {
+      await Promise.allSettled(streamOps)
+    }
     if (boardContext) {
       hooks?.unregister?.(boardContext, boardSlot)
       if (hooks?.deferClose) hooks.deferClose(boardContext, boardSlot)
@@ -993,22 +1275,6 @@ async function prototype(browser: Browser, tile: Tile, warnings: Set<string>, ho
     })())
   }
   const theme = themeScript(tile.theme)
-  const fileOps: Promise<unknown>[] = [...catalogOps]
-  for (const file of files) {
-    if (!file.isFile()) continue
-    const path = join(file.parentPath, file.name)
-    if (file.name.endsWith('.map') || file.name === '__design-bridge.js') {
-      fileOps.push(rm(path))
-    } else if (/\.html?$/i.test(file.name)) {
-      fileOps.push((async () => {
-        const html = await readFile(path, 'utf8')
-        const clean = html.replace(/<script\b[^>]*\bsrc=["'][^"']*__design-bridge\.js["'][^>]*>\s*<\/script>/gi, '')
-        const page = theme ? clean.replace(/^(\s*<!doctype[^>]*>)?/i, match => match + '<script>' + theme + '</script>') : clean
-        if (page !== html) await writeFile(path, page)
-      })())
-    }
-  }
-  if (fileOps.length) await Promise.all(fileOps)
   // Keep the site at its original root so absolute imports and dynamic chunks
   // still resolve when an ordinary local HTTP server serves the unpacked ZIP.
   const target = url.pathname + url.search + url.hash
@@ -1016,13 +1282,36 @@ async function prototype(browser: Browser, tile: Tile, warnings: Set<string>, ho
   const route = JSON.stringify(target).replaceAll('<', '\\u003c')
   const root = ['/', '/index.html'].includes(url.pathname)
   const explorer = url.pathname === '/iframe.html' || histoire(url) || url.pathname.startsWith('/__app/')
-  if (!root && (explorer || !files.some(f => join(f.parentPath, f.name) === index))) {
-    await writeFile(index, '<!doctype html><meta charset="utf-8"><script>location.replace(' + route + ')</script>')
-  } else if (!root || url.search || url.hash) {
-    const html = await readFile(index, 'utf8')
-    const script = '<script>if(!document.referrer&&!location.search&&!location.hash)location.replace(' + route + ')</script>'
-    await writeFile(index, html.replace(/^(\s*<!doctype[^>]*>)?/i, match => match + script))
+  const hasIndex = files.some(f => f.isFile() && join(f.parentPath, f.name) === index)
+  const replaceIndex = !root && (explorer || !hasIndex)
+  const prependRedirect = !replaceIndex && (!root || Boolean(url.search) || Boolean(url.hash))
+  const redirectScript = prependRedirect
+    ? '<script>if(!document.referrer&&!location.search&&!location.hash)location.replace(' + route + ')</script>'
+    : ''
+  const fileOps: Promise<unknown>[] = [...catalogOps]
+  if (replaceIndex) {
+    fileOps.push(writeFile(index, '<!doctype html><meta charset="utf-8"><script>location.replace(' + route + ')</script>'))
   }
+  for (const file of files) {
+    if (!file.isFile()) continue
+    const path = join(file.parentPath, file.name)
+    if (file.name.endsWith('.map') || file.name === '__design-bridge.js') {
+      fileOps.push(rm(path))
+    } else if (/\.html?$/i.test(file.name)) {
+      if (replaceIndex && path === index) continue
+      const isIndex = path === index
+      fileOps.push((async () => {
+        const html = await readFile(path, 'utf8')
+        const clean = html.replace(/<script\b[^>]*\bsrc=["'][^"']*__design-bridge\.js["'][^>]*>\s*<\/script>/gi, '')
+        const themed = theme ? clean.replace(/^(\s*<!doctype[^>]*>)?/i, match => match + '<script>' + theme + '</script>') : clean
+        const page = isIndex && redirectScript
+          ? themed.replace(/^(\s*<!doctype[^>]*>)?/i, match => match + redirectScript)
+          : themed
+        if (page !== html) await writeFile(path, page)
+      })())
+    }
+  }
+  if (fileOps.length) await Promise.all(fileOps)
   await render(browser, tile, 'html', warnings, undefined, undefined, hooks)
   if (story || histoire(url))
     warnings.add('Shared compiled assets may contain code for other examples.')

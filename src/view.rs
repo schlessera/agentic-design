@@ -13,27 +13,42 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    sync::{Arc, LazyLock, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, RwLock},
 };
 
-#[derive(Hash, PartialEq, Eq)]
-struct ViewCacheKey {
+struct CachedView {
     boot: String,
-    task_id: String,
+    home: PathBuf,
+    checkout: PathBuf,
+    standalone: bool,
     version: u64,
-    private: bool,
-    compact: bool,
     connected: bool,
     offers: usize,
     auto_active: bool,
+    task_root_path: PathBuf,
+    builds_dir_path: Option<PathBuf>,
+    grant_path: Option<PathBuf>,
+    project_policy_path: PathBuf,
+    personal_policy_path: PathBuf,
     task_root_meta: Option<FileMetaKey>,
     offload_meta: Option<FileMetaKey>,
     project_policy_meta: Option<FileMetaKey>,
     personal_policy_meta: Option<FileMetaKey>,
+    bytes: Arc<Vec<u8>>,
 }
 
-static VIEW_BYTES_CACHE: LazyLock<Mutex<HashMap<ViewCacheKey, Arc<Vec<u8>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[inline]
+fn meta_key(path: &Path) -> Option<FileMetaKey> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|m| FileMetaKey::from_meta(&m))
+}
+
+type ViewSlots = [Option<Arc<CachedView>>; 4];
+
+static VIEW_BYTES_CACHE: LazyLock<RwLock<HashMap<String, ViewSlots>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 pub fn full_cached_bytes(
     store: &Store,
@@ -60,56 +75,90 @@ pub fn full_cached_bytes(
         return Ok(Arc::new(serde_json::to_vec(&v)?));
     }
     let auto_active = t.auto_origin.is_some() && origin::active(&store.home, t);
-    let task_root_meta = fs::symlink_metadata(store.root(t))
-        .ok()
-        .map(|m| FileMetaKey::from_meta(&m));
-    let offload_meta = if t.standalone {
-        None
+    let slot = (usize::from(private) << 1) | usize::from(compact);
+    let candidate = VIEW_BYTES_CACHE
+        .read()
+        .unwrap()
+        .get(t.id.as_str())
+        .and_then(|slots| slots[slot].clone());
+    if let Some(entry) = candidate
+        && entry.version == version
+        && entry.connected == connected
+        && entry.offers == offers
+        && entry.auto_active == auto_active
+        && entry.standalone == t.standalone
+        && entry.boot == store.boot()
+        && entry.home == store.home
+        && entry.checkout == t.checkout
+        && meta_key(&entry.task_root_path) == entry.task_root_meta
+        && meta_key(&entry.project_policy_path) == entry.project_policy_meta
+        && meta_key(&entry.personal_policy_path) == entry.personal_policy_meta
+    {
+        let offload_matches = match (&entry.builds_dir_path, &entry.grant_path) {
+            (None, _) => true,
+            (Some(builds), Some(grant)) => {
+                let current = fs::symlink_metadata(builds)
+                    .ok()
+                    .and_then(|_| meta_key(grant));
+                current == entry.offload_meta
+            }
+            (Some(builds), None) => {
+                fs::symlink_metadata(builds).is_err() && entry.offload_meta.is_none()
+            }
+        };
+        if offload_matches {
+            return Ok(Arc::clone(&entry.bytes));
+        }
+    }
+    let task_root_path = store.root(t);
+    let task_root_meta = meta_key(&task_root_path);
+    let (builds_dir_path, grant_path, offload_meta) = if t.standalone {
+        (None, None, None)
     } else {
         let builds = store.home.join("network/builds");
-        fs::symlink_metadata(&builds).ok().and_then(|_| {
-            let grant = builds.join(format!(
-                "{:x}",
-                Sha256::digest(t.checkout.as_os_str().as_encoded_bytes())
-            ));
-            fs::symlink_metadata(grant)
-                .ok()
-                .map(|m| FileMetaKey::from_meta(&m))
-        })
+        let grant = builds.join(format!(
+            "{:x}",
+            Sha256::digest(t.checkout.as_os_str().as_encoded_bytes())
+        ));
+        let meta = fs::symlink_metadata(&builds)
+            .ok()
+            .and_then(|_| meta_key(&grant));
+        (Some(builds), Some(grant), meta)
     };
-    let project_policy_meta = fs::symlink_metadata(t.checkout.join(".agentic-design/project.json"))
-        .ok()
-        .map(|m| FileMetaKey::from_meta(&m));
-    let personal_policy_meta = fs::symlink_metadata(store.home.join("settings.json"))
-        .ok()
-        .map(|m| FileMetaKey::from_meta(&m));
-    let key = ViewCacheKey {
-        boot: store.boot().to_owned(),
-        task_id: t.id.clone(),
-        version,
-        private,
-        compact,
-        connected,
-        offers,
-        auto_active,
-        task_root_meta,
-        offload_meta,
-        project_policy_meta,
-        personal_policy_meta,
-    };
-    if let Some(hit) = VIEW_BYTES_CACHE.lock().unwrap().get(&key).cloned() {
-        return Ok(hit);
-    }
+    let project_policy_path = t.checkout.join(".agentic-design/project.json");
+    let project_policy_meta = meta_key(&project_policy_path);
+    let personal_policy_path = store.home.join("settings.json");
+    let personal_policy_meta = meta_key(&personal_policy_path);
     let mut v = full(store, t, private)?;
     if !compact {
         catalog::expand(&mut v);
     }
     let bytes = Arc::new(serde_json::to_vec(&v)?);
-    let mut cache = VIEW_BYTES_CACHE.lock().unwrap();
-    if cache.len() >= 64 {
+    let entry = Arc::new(CachedView {
+        boot: store.boot().to_owned(),
+        home: store.home.clone(),
+        checkout: t.checkout.clone(),
+        standalone: t.standalone,
+        version,
+        connected,
+        offers,
+        auto_active,
+        task_root_path,
+        builds_dir_path,
+        grant_path,
+        project_policy_path,
+        personal_policy_path,
+        task_root_meta,
+        offload_meta,
+        project_policy_meta,
+        personal_policy_meta,
+        bytes: Arc::clone(&bytes),
+    });
+    let mut cache = VIEW_BYTES_CACHE.write().unwrap();
+    if cache.len() >= 64 && !cache.contains_key(t.id.as_str()) {
         cache.clear();
     }
-    cache.insert(key, bytes.clone());
+    cache.entry(t.id.clone()).or_default()[slot] = Some(entry);
     Ok(bytes)
 }
 

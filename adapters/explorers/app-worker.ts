@@ -3,7 +3,7 @@
 // completely separate from concurrent Storybook/Histoire builds in the parent thread.
 import { parentPort } from 'node:worker_threads'
 import { pathToFileURL } from 'node:url'
-import { preloadViteAppState, runViteAppBuild, type FileChanges, type WarmState } from './fast.ts'
+import { preloadViteAppState, runViteAppBuild, type FileChanges, type WarmState } from './vite-app-fast.ts'
 
 type PreloadRequest = {
   id: number
@@ -55,7 +55,10 @@ async function ensureVite(viteEntry: string) {
 
 parentPort?.on('message', async (req: PreloadRequest | BuildRequest) => {
   try {
-    const viteMod = await ensureVite(req.viteEntry)
+    const viteMod =
+      workerState.viteEntry === req.viteEntry && workerState.viteMod
+        ? workerState.viteMod
+        : await ensureVite(req.viteEntry)
     if (req.type === 'preload') {
       const task = preloadViteAppState(viteMod, req.viteEntry, req.workspaceRoot, req.root, workerState, req.cacheDir)
       pendingPreload = task

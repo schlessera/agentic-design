@@ -54,7 +54,7 @@ fn applied(store: &Store, task: &Task) -> Result<bool> {
 // No rehash of a large project on every UI poll. Porcelain v2 includes the
 // branch, HEAD, index blobs and paths. Stat dirty files too: a second save
 // usually leaves Git's status unchanged. Decisions always use full hashes.
-fn hint(task: &Task) -> Option<u64> {
+fn hint(baseline_id: &str, checkout: &Path) -> Option<u64> {
     fn observe(root: &Path, hash: &mut DefaultHasher) -> Option<()> {
         let output = Command::new("git")
             .current_dir(root)
@@ -98,8 +98,8 @@ fn hint(task: &Task) -> Option<u64> {
         Some(())
     }
     let mut hash = DefaultHasher::new();
-    task.revisions[0].id.hash(&mut hash);
-    observe(&task.checkout, &mut hash)?;
+    baseline_id.hash(&mut hash);
+    observe(checkout, &mut hash)?;
     Some(hash.finish())
 }
 
@@ -125,13 +125,13 @@ pub fn watch(service: &Arc<Service>, task: &Task) {
     }
     static POLLS: LazyLock<Mutex<HashMap<String, Poll>>> = LazyLock::new(Mutex::default);
     let mut polls = POLLS.lock().unwrap();
-    polls.retain(|_, p| p.started.elapsed() < Duration::from_secs(30));
     if polls
-        .get(&task.id)
+        .get(task.id.as_str())
         .is_some_and(|p| p.started.elapsed() < Duration::from_secs(1))
     {
         return;
     }
+    polls.retain(|_, p| p.started.elapsed() < Duration::from_secs(30));
     let started = Instant::now();
     let previous = polls
         .insert(
@@ -142,26 +142,31 @@ pub fn watch(service: &Arc<Service>, task: &Task) {
             },
         )
         .and_then(|p| p.hint);
-    let task = task.clone();
+    drop(polls);
+    let task_id = task.id.clone();
+    let baseline_id = task.revisions[0].id.clone();
+    let checkout = task.checkout.clone();
+    let stale = task.refresh["stale"] == true;
+    let failed = task.refresh.status() == Some(RefreshStatus::Failed);
     let worker = service.clone();
     service.refreshes.spawn(move || {
-        let current = hint(&task);
-        if (previous.is_none() || current != previous || task.refresh["stale"] == true)
-            && let Err(e) = refresh(&worker.store, &worker.jobs, &task, None, true)
+        let current = hint(&baseline_id, &checkout);
+        if (previous.is_none() || current != previous || stale)
+            && let Err(e) = refresh(&worker.store, &worker.jobs, &task_id, None, true)
         {
             // A missing checkout may stay unavailable across many polls.
-            if task.refresh.status() != Some(RefreshStatus::Failed) {
+            if !failed {
                 crate::logs::record(
                     "refresh.auto",
                     json!({
-                        "source":"core","taskId":task.id,"outcome":"error","reason":crate::logs::reason(&e),
+                        "source":"core","taskId":task_id,"outcome":"error","reason":crate::logs::reason(&e),
                         "durationMs":crate::logs::millis(started)
                     }),
                 );
             }
             return;
         }
-        if let Some(p) = POLLS.lock().unwrap().get_mut(&task.id)
+        if let Some(p) = POLLS.lock().unwrap().get_mut(&task_id)
             && p.started == started
         {
             p.hint = current;
@@ -172,8 +177,10 @@ pub fn watch(service: &Arc<Service>, task: &Task) {
 /// Rebuild Current and its open alternatives from the present source.
 pub fn update(store: &Store, jobs: &Jobs, task: &Task, claim: Option<&str>) -> Result<Task> {
     ensure!(!task.standalone, STANDALONE);
-    refresh(store, jobs, task, claim, false)?;
-    store.get(&task.id)
+    match refresh(store, jobs, &task.id, claim, false)? {
+        Some(updated) => Ok(updated),
+        None => store.get(&task.id),
+    }
 }
 
 /// List source changes since Current was built.
@@ -194,15 +201,14 @@ enum RefreshInput<'a> {
 fn refresh(
     store: &Store,
     jobs: &Jobs,
-    original: &Task,
+    id: &str,
     claim: Option<&str>,
     auto: bool,
-) -> Result<()> {
-    let id = &original.id;
-    let lock = fs::File::create(store.root(original).join("refresh.lock"))?;
+) -> Result<Option<Task>> {
+    let lock = fs::File::create(store.home.join("tasks").join(id).join("refresh.lock"))?;
     if auto {
         if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-            return Ok(());
+            return Ok(None);
         }
     } else {
         fs2::FileExt::lock_exclusive(&lock)?;
@@ -229,12 +235,13 @@ fn refresh(
         let Some(prepared) = maybe else {
             // A restart may have interrupted a build just as the edit was reverted.
             if task.refresh["stale"] == true {
-                store.update(id, |t| {
+                let updated = store.update(id, |t| {
                     t.refresh = Flow::default();
-                    Ok(())
+                    Ok(t.clone())
                 })?;
+                return Ok(Some(updated));
             }
-            return Ok(());
+            return Ok(Some(task));
         };
         (json!(prepared.changed_files), Some(prepared))
     } else {
@@ -249,12 +256,13 @@ fn refresh(
         })?;
         if change["changed"] == false {
             if task.refresh["stale"] == true {
-                store.update(id, |t| {
+                let updated = store.update(id, |t| {
                     t.refresh = Flow::default();
-                    Ok(())
+                    Ok(t.clone())
                 })?;
+                return Ok(Some(updated));
             }
-            return Ok(());
+            return Ok(Some(task));
         }
         (change["changedFiles"].clone(), None)
     };
@@ -262,11 +270,11 @@ fn refresh(
     // Polling an open Studio must not keep uploading files or switch to local
     // execution when a permission is withdrawn mid-refresh.
     if auto && task.refresh["retryRequired"] == true {
-        return Ok(());
+        return Ok(None);
     }
     let guard = crate::checkout::lock(&store.home, &task.checkout)?;
     if auto && applied(store, &task)? {
-        return Ok(());
+        return Ok(None);
     }
     let mut baseline = Revision::draft("Current".into(), None);
     baseline.previous_id = Some(task.revisions[0].id.clone());
@@ -330,7 +338,7 @@ fn refresh(
             }
         }
     }
-    result
+    result.map(Some)
 }
 
 fn active(task: &Task) -> Vec<&Revision> {
@@ -657,7 +665,7 @@ fn rebuild(
     next: &mut Vec<Revision>,
     claim: Option<&str>,
     input: RefreshInput<'_>,
-) -> Result<()> {
+) -> Result<Task> {
     let target = crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
     let dir = store.root(task).join(&next[0].id);
     fs::create_dir(&dir)?;
@@ -673,17 +681,25 @@ fn rebuild(
                 prepared,
                 &source_dir,
             )?;
-            let req_id = crate::logs::request_id();
-            let (verified, scope) = std::thread::scope(|s| {
-                let v = s.spawn(|| {
-                    crate::logs::scoped(req_id, || {
-                        source::verify_observed(&task.checkout, &manifest, Some(&observed))
-                    })
+            // For remote build servers, verify the checkout before uploading.
+            // For local builds, the final verify_observed under checkout::lock
+            // before publishing already rejects any concurrent capture/build edit.
+            let scope = if target.is_some() {
+                let req_id = crate::logs::request_id();
+                let (verified, scope) = std::thread::scope(|s| {
+                    let v = s.spawn(|| {
+                        crate::logs::scoped(req_id, || {
+                            source::verify_observed(&task.checkout, &manifest, Some(&observed))
+                        })
+                    });
+                    let scope = crate::packages::plan(task, &source_dir);
+                    (v.join().unwrap(), scope)
                 });
-                let scope = crate::packages::plan(task, &source_dir);
-                (v.join().unwrap(), scope)
-            });
-            verified?;
+                verified?;
+                scope
+            } else {
+                crate::packages::plan(task, &source_dir)
+            };
             if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
                 return Err(anyhow::anyhow!(
                     "Server preview scope changed. Check dependencies or reopen with options.fullProject."
@@ -900,7 +916,8 @@ fn rebuild(
         t.index = manifest.index;
         t.branch = branch;
         t.refresh["changedFiles"] = captured_changed_files;
-        publish_comparison(t, next)
+        publish_comparison(t, next)?;
+        Ok(t.clone())
     };
     if claim.is_some() {
         store.claimed(&task.id, claim, None, publish)

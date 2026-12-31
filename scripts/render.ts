@@ -1,6 +1,6 @@
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright'
 import { join } from 'node:path'
-import { availableParallelism } from 'node:os'
+import { availableParallelism, totalmem } from 'node:os'
 import { readFileSync, realpathSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
@@ -203,6 +203,10 @@ const FAST_CHECK_FN = `async function(opts) {
     await waitUntil(hasBody, 'Timed out waiting for preview content');
   }
   if (opts.preReplay) return { status };
+  if (opts.replay) {
+    const result = await window.__agenticReplay(opts.replay);
+    if (result !== true) return { status, replayError: String(result) };
+  }
   if (document.fonts.status !== 'loaded') {
     await Promise.race([
       document.fonts.ready,
@@ -387,19 +391,47 @@ async function render(
     } else {
       await navigateCdp(context, cdp, url.href)
     }
-    let check: { status?: number; err?: boolean; flags?: boolean[]; foundations?: Foundations }
+    const combinedReplay = needsReplay && !isHistoire
+    let check: { status?: number; err?: boolean; flags?: boolean[]; foundations?: Foundations; replayError?: string }
     try {
-      check = await evalCdp(
-        cdp,
-        `(${FAST_CHECK_FN})(${JSON.stringify({
-          isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
-          preReplay: needsReplay,
-          selectors: needsReplay ? [] : CONTROL_SELECTORS,
-          wantControls: !needsReplay && inspect,
-          freezeAnimations: !needsReplay && freezeAnimations,
-          wantFoundations: !needsReplay && Boolean(settings.foundations),
-        })})`,
-      )
+      if (combinedReplay) {
+        // Non-Histoire previews load no new documents after DOMContentLoaded, so
+        // Fetch.enable and the combined readiness + replay + post-check evaluation
+        // pipeline in strict CDP FIFO order in a single Runtime.evaluate round-trip.
+        const activeCdp = cdp
+        onReplayPaused = ({ requestId }: { requestId: string }) => {
+          void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+        }
+        activeCdp.on('Fetch.requestPaused', onReplayPaused)
+        const [, evaluated] = await Promise.all([
+          activeCdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
+          evalCdp<typeof check>(
+            activeCdp,
+            `(${FAST_CHECK_FN})(${JSON.stringify({
+              isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
+              preReplay: false,
+              replay,
+              selectors: CONTROL_SELECTORS,
+              wantControls: inspect,
+              freezeAnimations,
+              wantFoundations: Boolean(settings.foundations),
+            })})`,
+          ),
+        ])
+        check = evaluated
+      } else {
+        check = await evalCdp(
+          cdp,
+          `(${FAST_CHECK_FN})(${JSON.stringify({
+            isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
+            preReplay: needsReplay,
+            selectors: needsReplay ? [] : CONTROL_SELECTORS,
+            wantControls: !needsReplay && inspect,
+            freezeAnimations: !needsReplay && freezeAnimations,
+            wantFoundations: !needsReplay && Boolean(settings.foundations),
+          })})`,
+        )
+      }
     } catch (error) {
       throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
     }
@@ -407,7 +439,10 @@ async function render(
       throw new Error('Preview did not load, HTTP ' + check.status)
     }
     let foundations = check.foundations
-    if (!needsReplay) {
+    if (!needsReplay || combinedReplay) {
+      if (check.replayError !== undefined) {
+        throw new Error('The preview did not finish rendering. ' + (errors[0] ?? 'Error: Could not replay preview · ' + check.replayError))
+      }
       sbError = Boolean(check.err)
       if (check.flags) cachedFeatures = CONTROL_NAMES.filter((_,i) => check.flags?.[i] === true)
     } else {
@@ -518,23 +553,26 @@ async function daemon() {
   })
   const primarySlot = makeSlot(primary)
   const slots: BrowserSlot[] = [primarySlot]
-  const workerCount = Math.min(4, Math.max(2, Math.floor(availableParallelism() / 4)))
+  const ramCap = Math.max(2, Math.floor(totalmem() / (2 * 1024 ** 3)))
+  const maxWorkers = Math.min(4, ramCap, Math.max(2, Math.floor(availableParallelism() / 2)))
   const extraLaunching: Array<Promise<Browser | undefined>> = []
-  let scaled = false
+  let launchedTarget = 1
   const idleMs = 120_000
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   let scaleTimer: ReturnType<typeof setTimeout> | undefined
   let refillScheduled = false
 
-  const targetSparesPerSlot = () => (!scaled ? 2 : slots.length < 3 ? 4 : 3)
-  const maxTotalPerSlot = () => (!scaled ? 6 : slots.length < 3 ? 8 : 7)
+  const targetSparesPerSlot = () => 2
+  const maxTotalPerSlot = () => 6
 
-  const ensureScaled = () => {
+  const scaleTo = (desired: number) => {
     if (scaleTimer) { clearTimeout(scaleTimer); scaleTimer = undefined }
-    if (scaled || closing) return
-    scaled = true
+    const target = Math.min(maxWorkers, desired)
+    if (target <= launchedTarget || closing) return
+    const toLaunch = target - launchedTarget
+    launchedTarget = target
     scheduleRefill()
-    for (let i = 1; i < workerCount; i++) {
+    for (let i = 0; i < toLaunch; i++) {
       extraLaunching.push(chromium.launch({ args: LAUNCH_ARGS }).then(extra => {
         if (closing) {
           void extra.close().catch(() => {})
@@ -550,6 +588,15 @@ async function daemon() {
         return extra
       }).catch(() => undefined))
     }
+  }
+
+  const scheduleScale = () => {
+    if (inFlight !== 0 || closing || launchedTarget >= maxWorkers || scaleTimer) return
+    scaleTimer = setTimeout(() => {
+      scaleTimer = undefined
+      if (!closing && inFlight === 0) scaleTo(maxWorkers)
+    }, 150)
+    scaleTimer.unref?.()
   }
 
   const createSpare = (slot: BrowserSlot): Promise<Spare | undefined> => {
@@ -802,12 +849,12 @@ async function daemon() {
     // Only spin up extra browser workers eagerly before a multi-job request or
     // when another capture is already in flight. A single cold capture (e.g.
     // initial preview.build) runs uncontended on the primary browser, then
-    // scales out in the background after its reply is flushed.
-    const multiJob =
-      (req.op === 'batch' && (req.jobs?.length ?? 0) > 1) ||
-      (req.op === 'portable' && ((req.request?.tiles?.length ?? 0) > 1 || req.request?.format === 'inspect'))
+    // scales out to maxWorkers (up to 4) once replies flush.
+    const batchLen = req.op === 'batch' ? (req.jobs?.length ?? 0) : 0
+    const tileLen = req.op === 'portable' ? (req.request?.tiles?.length ?? 0) : 0
+    const multiJob = batchLen > 1 || tileLen > 1 || (req.op === 'portable' && req.request?.format === 'inspect')
     if (multiJob || inFlight > 0) {
-      ensureScaled()
+      scaleTo(maxWorkers)
     }
     const id = req.id
     const owned = new Set<BrowserContext>()
@@ -872,13 +919,7 @@ async function daemon() {
         contexts.delete(id)
         canceled.delete(id)
         inFlight--
-        if (inFlight === 0 && !closing && !scaled && !scaleTimer) {
-          scaleTimer = setTimeout(() => {
-            scaleTimer = undefined
-            if (!closing && inFlight === 0) ensureScaled()
-          }, 150)
-          scaleTimer.unref?.()
-        }
+        scheduleScale()
         armIdle()
       }
     })()

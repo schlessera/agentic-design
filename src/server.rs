@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
+    serve::ListenerExt,
 };
 use serde_json::{Value, json};
 use std::{
@@ -29,19 +30,28 @@ const BRIDGE_TAG: &str = r#"<script src="/__design-bridge.js" defer></script>"#;
 
 static PROTOCOL_HEADER: LazyLock<HeaderValue> =
     LazyLock::new(|| HeaderValue::from_str(&crate::runtime::SERVICE_PROTOCOL.to_string()).unwrap());
+static RELEASE_HEADER_NAME: header::HeaderName =
+    header::HeaderName::from_static("x-design-release");
+static PROTOCOL_HEADER_NAME: header::HeaderName =
+    header::HeaderName::from_static("x-design-protocol");
+static RELEASE_HEADER: HeaderValue = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
+static JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/json");
 
 #[derive(Clone)]
 struct ServerState {
     service: Arc<Service>,
+    origin: String,
     preview_suffix: String,
     cache: Arc<PreviewCache>,
 }
 
 impl ServerState {
     fn new(service: Arc<Service>) -> Self {
+        let origin = format!("http://{}", service.host);
         let preview_suffix = service.host.replace("127.0.0.1", "localhost");
         Self {
             service,
+            origin,
             preview_suffix,
             cache: Arc::new(PreviewCache::default()),
         }
@@ -495,13 +505,80 @@ fn build_cached_response(entry: CachedPreview, is_head: bool) -> Response {
     builder.body(body).unwrap()
 }
 
-fn control(s: &Service, headers: &HeaderMap) -> bool {
+fn control(state: &ServerState, headers: &HeaderMap) -> bool {
     headers
         .get(header::HOST)
-        .is_some_and(|h| h == s.host.as_str())
+        .is_some_and(|h| h == state.service.host.as_str())
         && headers
             .get(header::ORIGIN)
-            .is_none_or(|h| h == format!("http://{}", s.host).as_str())
+            .is_none_or(|h| h == state.origin.as_str())
+}
+
+struct SharedBytes(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_api_call(
+    s: &Arc<Service>,
+    op: &str,
+    name: &'static str,
+    input: &Value,
+    token: &str,
+    compact: bool,
+    queued: Instant,
+    start: Instant,
+) -> Response {
+    let mut trace = json!({
+        "queueMs": logs::millis(queued),
+        "role": if token == s.secret { "private" } else { "workspace" }
+    });
+    let run = Instant::now();
+    let mut reply = api::call_reply(s, op, input, token, compact, &mut trace);
+    if !compact && let Ok(api::Reply::Value(data)) = &mut reply {
+        crate::catalog::expand(data);
+    }
+    trace["handlerMs"] = json!(logs::millis(run));
+    let encode = Instant::now();
+    let (response, log_reply) = match reply {
+        Ok(api::Reply::Raw(bytes)) => {
+            let len = bytes.len();
+            let res = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, JSON_CONTENT_TYPE.clone())
+                .header(header::CONTENT_LENGTH, HeaderValue::from(len))
+                .header(RELEASE_HEADER_NAME.clone(), RELEASE_HEADER.clone())
+                .header(PROTOCOL_HEADER_NAME.clone(), PROTOCOL_HEADER.clone())
+                .body(Body::from(Bytes::from_owner(SharedBytes(bytes))))
+                .unwrap();
+            (res, Ok(Value::Null))
+        }
+        Ok(api::Reply::Value(data)) => {
+            let mut res = Json(&data).into_response();
+            let hdrs = res.headers_mut();
+            hdrs.insert(RELEASE_HEADER_NAME.clone(), RELEASE_HEADER.clone());
+            hdrs.insert(PROTOCOL_HEADER_NAME.clone(), PROTOCOL_HEADER.clone());
+            (res, Ok(data))
+        }
+        Err(err) => {
+            let mut res = (
+                StatusCode::CONFLICT,
+                Json(json!({"error": format!("{err:#}")})),
+            )
+                .into_response();
+            let hdrs = res.headers_mut();
+            hdrs.insert(RELEASE_HEADER_NAME.clone(), RELEASE_HEADER.clone());
+            hdrs.insert(PROTOCOL_HEADER_NAME.clone(), PROTOCOL_HEADER.clone());
+            (res, Err(err))
+        }
+    };
+    trace["encodeMs"] = json!(logs::millis(encode));
+    logs::api(name, input, &log_reply, trace, start);
+    response
 }
 
 async fn call(
@@ -509,7 +586,6 @@ async fn call(
     Route(op): Route<String>,
     request: Request,
 ) -> Response {
-    let s = state.service;
     let start = Instant::now();
     let name = api::name(&op);
     let headers = request.headers();
@@ -527,10 +603,11 @@ async fn call(
             "outcome":if status==StatusCode::FORBIDDEN {"denied"} else {"error"}}),
         );
     };
-    if !control(&s, headers) {
+    if !control(&state, headers) {
         rejected(StatusCode::FORBIDDEN);
         return StatusCode::FORBIDDEN.into_response();
     }
+    let s = state.service;
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
@@ -549,50 +626,15 @@ async fn call(
         }
     };
     let queued = Instant::now();
+    if op == "service.status" || (op == "task.get" && input["ifCursor"].is_null()) {
+        return logs::scoped(Some(request_id), || {
+            execute_api_call(&s, &op, name, &input, &token, compact, queued, start)
+        });
+    }
     let trace_id = request_id.clone();
     let result = tokio::task::spawn_blocking(move || {
         logs::scoped(Some(trace_id), || {
-            let mut trace = json!({
-                "queueMs":logs::millis(queued),
-                "role":if token==s.secret {"private"} else {"workspace"}
-            });
-            let run = Instant::now();
-            let mut reply = api::call_reply(&s, &op, &input, &token, compact, &mut trace);
-            if !compact && let Ok(api::Reply::Value(data)) = &mut reply {
-                crate::catalog::expand(data);
-            }
-            trace["handlerMs"] = json!(logs::millis(run));
-            let encode = Instant::now();
-            let mut response = match &reply {
-                Ok(api::Reply::Value(data)) => Json(data).into_response(),
-                Ok(api::Reply::Raw(bytes)) => (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "application/json")],
-                    Body::from(bytes.as_ref().clone()),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::CONFLICT,
-                    Json(json!({"error":format!("{err:#}")})),
-                )
-                    .into_response(),
-            };
-            response.headers_mut().insert(
-                header::HeaderName::from_static("x-design-release"),
-                header::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
-            );
-            response.headers_mut().insert(
-                header::HeaderName::from_static("x-design-protocol"),
-                PROTOCOL_HEADER.clone(),
-            );
-            trace["encodeMs"] = json!(logs::millis(encode));
-            let log_reply = match reply {
-                Ok(api::Reply::Value(v)) => Ok(v),
-                Ok(api::Reply::Raw(_)) => Ok(Value::Null),
-                Err(err) => Err(err),
-            };
-            logs::api(name, &input, &log_reply, trace, start);
-            response
+            execute_api_call(&s, &op, name, &input, &token, compact, queued, start)
         })
     })
     .await;
@@ -752,6 +794,9 @@ pub async fn serve(home: &Path, port: u16) -> Result<()> {
     crate::network::dispatch(home, &["serve".into(), port.to_string()])?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let port = listener.local_addr()?.port();
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     let store = Arc::new(Store::open(home.to_owned(), port)?);
     let service = Arc::new(Service::new(store, port));
     let state = ServerState::new(service.clone());

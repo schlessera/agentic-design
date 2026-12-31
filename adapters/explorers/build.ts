@@ -1,18 +1,16 @@
 // This adapter runs in a disposable copy. It never writes to the selected checkout.
 import { execFileSync } from 'node:child_process'
 import { printBuild, recordBuildTiming, runBuildCommand } from './commands.ts'
-import * as fast from './fast.ts'
 import {
   AppBuildWorker,
-  buildStorybookFast,
-  buildTemporaryStorybookFast,
   buildViteAppFast,
   cleanEnv,
   findInModules,
+  preloadViteAppState,
+  withStdoutToStderr,
   type FileChanges,
   type WarmState,
-} from './fast.ts'
-import { buildHistoireFast, preloadHistoire } from './histoire-fast.ts'
+} from './vite-app-fast.ts'
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
 import { basename, delimiter, dirname, join, posix, relative, resolve, sep } from 'node:path'
@@ -24,6 +22,12 @@ import { previewSettings, type PreviewSettings } from './settings.ts'
 // Capture and immediately scrub internal cache path before any project code runs.
 const envCacheDir = process.env.DESIGN_PREVIEW_CACHE
 if (envCacheDir !== undefined) delete process.env.DESIGN_PREVIEW_CACHE
+
+let fastModPromise: Promise<typeof import('./fast.ts')> | undefined
+const loadFast = () => (fastModPromise ??= import('./fast.ts'))
+
+let histoireModPromise: Promise<typeof import('./histoire-fast.ts')> | undefined
+const loadHistoireFast = () => (histoireModPromise ??= import('./histoire-fast.ts'))
 
 export type BuildRuntime = {
   skipInstall?: boolean
@@ -239,6 +243,7 @@ export function temporarySubject(pkg: Package, options: Options) {
 // Storybook. The Vite project retains its aliases, CSS, and rendering plugins.
 async function temporaryStorybook(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
   const { component, componentName } = temporarySubject(pkg, options)
+  const { buildTemporaryStorybookFast } = await loadFast()
   await buildTemporaryStorybookFast(
     root, base, pkg, output, component, componentName,
     dir => install(dir),
@@ -260,7 +265,10 @@ function scopeChanges(changes: FileChanges | undefined, pkgPath: string): FileCh
 async function buildRequestedStories(root: string, base: string, output: string, pkg: Package, ids: string[], options: Options, runtime: BuildRuntime) {
   const wanted = new Set(ids.map(id => id.split('--')[0]))
   const candidates = pkg.stories.filter(file => /\.stories\.[jt]sx?$/.test(file))
-  const texts = await Promise.all(candidates.map(file => readFile(join(base, file), 'utf8')))
+  const [texts, { buildStorybookFast }] = await Promise.all([
+    Promise.all(candidates.map(file => readFile(join(base, file), 'utf8'))),
+    loadFast(),
+  ])
   const found = new Set<string>()
   const files: string[] = []
   for (let i = 0; i < candidates.length; i++) {
@@ -301,6 +309,7 @@ function histoireCatalogFromData(
 }
 
 async function nativeHistoire(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
+  const { buildHistoireFast } = await loadHistoireFast()
   const serialized = await buildHistoireFast(root, base, pkg, output, options, runtime.state, scopeChanges(runtime.changes, pkg.path), runtime.cacheDir)
   return serialized ? histoireCatalogFromData(serialized, options) : await histoireCatalog(output, options)
 }
@@ -426,9 +435,37 @@ export async function preload(
   const { pkg, explorer } = resolveSelection(packages, options)
   const base = join(root, pkg.path)
   const cacheDir = runtime.cacheDir ?? envCacheDir
+  if (explorer === 'app' || !explorer) {
+    const state = runtime.state
+    if (!state) return false
+    const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
+    if (!viteEntry) return false
+    try {
+      let warmReady = false
+      await withStdoutToStderr(async () => {
+        const viteMod = state.viteEntry === viteEntry && state.viteMod
+          ? state.viteMod
+          : await import(pathToFileURL(viteEntry).href).then(mod => {
+              state.viteMod = mod
+              state.viteEntry = viteEntry
+              return mod
+            }).catch(() => undefined)
+        if (!viteMod) return
+        await preloadViteAppState(viteMod, viteEntry, root, base, state, cacheDir)
+        if (explorer === 'app' && state.viteConfig && state.vendor) {
+          warmReady = true
+        }
+      })
+      return warmReady
+    } catch {
+      return false
+    }
+  }
   if (explorer === 'histoire' && runtime.state) {
     const state = runtime.state
-    const hstPromise = preloadHistoire(root, base, pkg, { ...options, explorer }, state, cacheDir)
+    const hstPromise = loadHistoireFast().then(({ preloadHistoire }) =>
+      preloadHistoire(root, base, pkg, { ...options, explorer }, state, cacheDir),
+    )
     let appPromise: Promise<void> | undefined
     if (pkg.application && options.useApp !== false && !options.screen) {
       const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
@@ -444,6 +481,7 @@ export async function preload(
     const [warm] = await Promise.all([hstPromise, appPromise])
     return Boolean(warm)
   }
+  const fast = await loadFast()
   return Boolean(await (fast as any).preloadExplorer?.(
     root,
     base,
@@ -509,7 +547,10 @@ export async function build(
     const explorerPromise = (async () => {
       if (explorer === 'storybook') {
         if (settings?.stories === 'requested') await buildRequestedStories(root, base, output, pkg, [wanted, ...(options.screen ? [options.screen] : [])], options, effectiveRuntime)
-        else await buildStorybookFast(root, base, output, { args: options.args, state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path), cacheDir: effectiveRuntime.cacheDir })
+        else {
+          const { buildStorybookFast } = await loadFast()
+          await buildStorybookFast(root, base, output, { args: options.args, state: effectiveRuntime.state, changes: scopeChanges(effectiveRuntime.changes, pkg.path), cacheDir: effectiveRuntime.cacheDir })
+        }
         return await storybookCatalog(output, options)
       } else if (explorer === 'histoire') {
         return await nativeHistoire(root, base, pkg, output, options, effectiveRuntime)

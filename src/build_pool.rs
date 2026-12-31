@@ -34,8 +34,9 @@ const MAX_CACHED_WORKSPACES: usize = 16;
 const MAX_CACHED_DEPS: usize = 16;
 const EVICTED: &str = ".evicted-";
 const SLOT_WAIT_BEFORE_SCALE: Duration = Duration::from_millis(2);
-const FAST_HOT_BUILD_MS: u64 = 280;
-const HOT_SLOT_WAIT_BUDGET: Duration = Duration::from_millis(750);
+const FAST_HOT_BUILD_MS: u64 = 650;
+const HOT_SLOT_WAIT_MIN_MS: u64 = 750;
+const HOT_SLOT_WAIT_MAX_MS: u64 = 1500;
 const WARMING_SLOT_WAIT_BUDGET: Duration = Duration::from_millis(1500);
 const FRESH_HOT_ESTIMATE_MS: u64 = 180;
 const PRELOAD_HOT_ESTIMATE_MS: u64 = 190;
@@ -421,6 +422,7 @@ struct SlotEntry {
 
 struct PoolInner {
     slots: HashMap<String, Vec<SlotEntry>>,
+    cold_build_ms: HashMap<String, u64>,
     hot_waiters: HashMap<String, usize>,
     active: HashMap<String, Arc<Cancel>>,
     installing_deps: HashSet<String>,
@@ -441,6 +443,7 @@ impl Default for BuildPool {
         Self {
             inner: Mutex::new(PoolInner {
                 slots: HashMap::new(),
+                cold_build_ms: HashMap::new(),
                 hot_waiters: HashMap::new(),
                 active: HashMap::new(),
                 installing_deps: HashSet::new(),
@@ -638,6 +641,7 @@ impl BuildPool {
             pool: &'a BuildPool,
             key: &'a str,
             hot_update: Option<(bool, Option<u64>)>,
+            cold_ms_hint: Option<u64>,
         }
         impl Drop for Release<'_> {
             fn drop(&mut self) {
@@ -652,6 +656,12 @@ impl BuildPool {
                     entry.warming = false;
                     entry.busy = false;
                 }
+                if let Some(cold_ms) = self.cold_ms_hint {
+                    inner
+                        .cold_build_ms
+                        .entry(self.key.to_owned())
+                        .or_insert(cold_ms);
+                }
                 drop(inner);
                 self.pool.ready.notify_all();
             }
@@ -660,6 +670,7 @@ impl BuildPool {
             pool: self,
             key: &ws_key,
             hot_update: Some((false, None)),
+            cold_ms_hint: None,
         };
 
         if aborted() {
@@ -732,6 +743,7 @@ impl BuildPool {
 
         let worker_ref = worker_guard.as_ref().unwrap();
         if deps_ready {
+            let preload_started = Instant::now();
             let Ok(warm) =
                 worker_ref.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
             else {
@@ -745,6 +757,9 @@ impl BuildPool {
             slot.last_signature = Some(worker_sig);
             slot.unbuilt = SyncChanges::default();
             release.hot_update = Some((warm, warm.then_some(PRELOAD_HOT_ESTIMATE_MS)));
+            if warm {
+                release.cold_ms_hint = Some(preload_started.elapsed().as_millis() as u64);
+            }
         } else {
             if worker_ref
                 .write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string())
@@ -762,6 +777,7 @@ impl BuildPool {
         if aborted() {
             slot.reset_worker();
             release.hot_update = Some((false, None));
+            release.cold_ms_hint = None;
         }
     }
 
@@ -891,6 +907,7 @@ impl BuildPool {
                 key: &'a str,
                 index: usize,
                 hot_update: Option<(bool, Option<u64>)>,
+                cold_ms_hint: Option<u64>,
             }
             impl Drop for Release<'_> {
                 fn drop(&mut self) {
@@ -905,6 +922,12 @@ impl BuildPool {
                         entry.warming = false;
                         entry.busy = false;
                     }
+                    if let Some(cold_ms) = self.cold_ms_hint {
+                        inner
+                            .cold_build_ms
+                            .entry(self.key.to_owned())
+                            .or_insert(cold_ms);
+                    }
                     drop(inner);
                     self.pool.ready.notify_all();
                 }
@@ -914,6 +937,7 @@ impl BuildPool {
                 key: &ws_key,
                 index,
                 hot_update: Some((false, None)),
+                cold_ms_hint: None,
             };
             if aborted() {
                 return;
@@ -985,6 +1009,7 @@ impl BuildPool {
             }
 
             let worker_ref = worker_guard.as_ref().unwrap();
+            let preload_started = Instant::now();
             let Ok(warm) =
                 worker_ref.preload_sync(&slot.src, options, Duration::from_secs(30), aborted)
             else {
@@ -998,9 +1023,13 @@ impl BuildPool {
             slot.last_signature = Some(worker_sig.clone());
             slot.unbuilt = SyncChanges::default();
             release.hot_update = Some((warm, warm.then_some(PRELOAD_HOT_ESTIMATE_MS)));
+            if warm {
+                release.cold_ms_hint = Some(preload_started.elapsed().as_millis() as u64);
+            }
             if aborted() {
                 slot.reset_worker();
                 release.hot_update = Some((false, None));
+                release.cold_ms_hint = None;
             }
         };
 
@@ -1075,6 +1104,7 @@ impl BuildPool {
             let mut inner = self.inner.lock().unwrap();
             inner.installing_deps.clear();
             inner.hot_waiters.clear();
+            inner.cold_build_ms.clear();
             (
                 std::mem::take(&mut inner.slots),
                 std::mem::take(&mut inner.snapshots),
@@ -1141,7 +1171,8 @@ impl BuildPool {
                 "Service is shutting down"
             );
             cancel.check()?;
-            let (any_warming, fast_hot_count, min_hot_ms) = {
+            let (any_warming, fast_hot_count, min_hot_ms, cold_ms) = {
+                let cold_ms = inner.cold_build_ms.get(key).copied();
                 let list = inner.slots.entry(key.to_owned()).or_default();
                 // Priority 1: grab an idle hot slot immediately, preferring the fastest one.
                 if let Some((idx, _)) = list
@@ -1163,13 +1194,14 @@ impl BuildPool {
                     if e.busy
                         && e.hot
                         && let Some(ms) = e.last_build_ms
-                        && ms <= FAST_HOT_BUILD_MS
+                        && (ms <= FAST_HOT_BUILD_MS
+                            || cold_ms.is_some_and(|cold| ms.saturating_mul(2) < cold))
                     {
                         fast_hot_count += 1;
                         min_hot_ms = min_hot_ms.min(ms);
                     }
                 }
-                (any_warming, fast_hot_count, min_hot_ms)
+                (any_warming, fast_hot_count, min_hot_ms, cold_ms)
             };
             // Priority 2a: if any peer slot is actively warming (cold-task warmup or
             // `warmup_slots` preloading peer workers), wait on `self.ready` so builds
@@ -1183,17 +1215,23 @@ impl BuildPool {
                 }
             }
             // Priority 2b: when fast hot slots are busy and no peer slots are warming,
-            // wait if our queued wave stays within HOT_SLOT_WAIT_BUDGET (750 ms) — still
-            // far faster than cold-booting a 1.5-2s Storybook/Histoire worker — while
-            // larger bursts on slower ~260ms slots scale out instead of serializing forever.
+            // wait if our queued wave stays within an adaptive wait budget scaled to
+            // this workspace's cold-build cost (clamped to 750..=1500 ms). Waiting on
+            // hot slots beats cold-booting a 1.5-2s Storybook/Histoire worker even
+            // under moderate host load, while fast Vite apps keep the tight 750 ms cap.
             if fast_hot_count > 0 {
+                let budget_ms = cold_ms
+                    .map(|c| {
+                        (c.saturating_mul(65) / 100)
+                            .clamp(HOT_SLOT_WAIT_MIN_MS, HOT_SLOT_WAIT_MAX_MS)
+                    })
+                    .unwrap_or(HOT_SLOT_WAIT_MIN_MS);
+                let budget = Duration::from_millis(budget_ms);
                 let existing_waiters = *inner.hot_waiters.get(key).unwrap_or(&0);
                 let waves = (existing_waiters + 1).div_ceil(fast_hot_count);
                 let projected_wait_ms = (waves as u64).saturating_mul(min_hot_ms);
-                let remaining = HOT_SLOT_WAIT_BUDGET.saturating_sub(wait_started.elapsed());
-                if projected_wait_ms <= HOT_SLOT_WAIT_BUDGET.as_millis() as u64
-                    && !remaining.is_zero()
-                {
+                let remaining = budget.saturating_sub(wait_started.elapsed());
+                if projected_wait_ms <= budget_ms && !remaining.is_zero() {
                     *inner.hot_waiters.entry(key.to_owned()).or_insert(0) += 1;
                     let (guard, _) = self.ready.wait_timeout(inner, remaining).unwrap();
                     inner = guard;
@@ -1279,6 +1317,7 @@ impl BuildPool {
             key: String,
             index: usize,
             hot_update: Option<(bool, Option<u64>)>,
+            cold_ms_update: Option<(u64, bool)>,
         }
         impl Drop for Release<'_> {
             fn drop(&mut self) {
@@ -1292,6 +1331,20 @@ impl BuildPool {
                     }
                     entry.busy = false;
                 }
+                if let Some((cold_ms, skip_install)) = self.cold_ms_update {
+                    if skip_install {
+                        inner
+                            .cold_build_ms
+                            .entry(self.key.clone())
+                            .and_modify(|prev| *prev = (*prev + cold_ms) / 2)
+                            .or_insert(cold_ms);
+                    } else {
+                        inner
+                            .cold_build_ms
+                            .entry(self.key.clone())
+                            .or_insert(cold_ms);
+                    }
+                }
                 drop(inner);
                 self.pool.ready.notify_all();
             }
@@ -1301,6 +1354,7 @@ impl BuildPool {
             key: ws_key,
             index: slot_idx,
             hot_update: None,
+            cold_ms_update: None,
         };
 
         // `_release` is declared before `slot`, so `slot` is always unlocked
@@ -1551,6 +1605,9 @@ impl BuildPool {
                 worker_ms
             };
             release.hot_update = Some((true, Some(est_warm_ms)));
+            if fresh_worker {
+                release.cold_ms_update = Some((worker_ms, skip_install));
+            }
             slot.last_signature = Some(worker_sig);
             slot.unbuilt = SyncChanges::default();
             if !is_static && !deps_ready {
@@ -2478,24 +2535,25 @@ struct FileSyncTask {
     rel_path: PathBuf,
     src_path: PathBuf,
     dst_path: PathBuf,
-    src_len: u64,
-    src_mode: u32,
     dst_exists: bool,
 }
 
 fn sync_one_file(task: &FileSyncTask) -> Result<bool> {
+    let src_meta = fs::symlink_metadata(&task.src_path)?;
     if !task.dst_exists {
-        crate::source::independent_copy(&task.src_path, &task.dst_path)?;
+        crate::source::independent_copy_with_meta(&task.src_path, &task.dst_path, Some(&src_meta))?;
         return Ok(true);
     }
+    let src_len = src_meta.len();
+    let src_mode = src_meta.permissions().mode() & 0o777;
     // Compare content. Every attempt seals its own copy, so file
     // identity and times never prove that two snapshots match.
     match fs::symlink_metadata(&task.dst_path) {
         Ok(dst) => {
             if dst.is_file()
-                && dst.len() == task.src_len
-                && (dst.permissions().mode() & 0o777) == task.src_mode
-                && crate::source::same_bytes(&task.src_path, &task.dst_path)?
+                && dst.len() == src_len
+                && (dst.permissions().mode() & 0o777) == src_mode
+                && (src_len == 0 || crate::source::same_bytes(&task.src_path, &task.dst_path)?)
             {
                 return Ok(false);
             }
@@ -2508,7 +2566,7 @@ fn sync_one_file(task: &FileSyncTask) -> Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    crate::source::independent_copy(&task.src_path, &task.dst_path)?;
+    crate::source::independent_copy_with_meta(&task.src_path, &task.dst_path, Some(&src_meta))?;
     Ok(true)
 }
 
@@ -2673,15 +2731,11 @@ fn sync_tree(
                 "Expected a regular file: {}",
                 src_path.display()
             );
-            let src_meta = fs::symlink_metadata(&src_path)?;
-            let src_mode = src_meta.permissions().mode() & 0o777;
             new_synced.insert(rel_path.clone());
             file_tasks.push(FileSyncTask {
                 rel_path,
                 src_path,
                 dst_path,
-                src_len: src_meta.len(),
-                src_mode,
                 dst_exists: dst_state.is_some(),
             });
         }
@@ -2851,6 +2905,7 @@ impl PoolInner {
             for entry in self.slots.remove(&name).unwrap_or_default() {
                 entry.slot.lock().unwrap().reset_worker();
             }
+            self.cold_build_ms.remove(&name);
             evicted.push(target);
         }
         evicted
@@ -3739,5 +3794,180 @@ mod tests {
             }
         }
         pool.clear();
+    }
+
+    #[test]
+    fn acquire_slot_waits_on_loaded_hot_slot_using_adaptive_cold_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let pool = BuildPool::default();
+
+        // Case A: Histoire-like workspace under load — busy hot slot took 350ms
+        // (> old 280ms cutoff) and cold build took 1800ms -> adaptive budget is
+        // 1800 * 65 / 100 = 1170ms. Three queued builds (projected 350, 700,
+        // 1050ms <= 1170ms) must all wait on hot slot-0 instead of cold-booting peers.
+        let hist_key = "hist-loaded";
+        let hist_ws = cache.join("workspaces").join(hist_key);
+        fs::create_dir_all(hist_ws.join("slot-0/src")).unwrap();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.cold_build_ms.insert(hist_key.to_owned(), 1800);
+            inner
+                .slots
+                .entry(hist_key.to_owned())
+                .or_default()
+                .push(SlotEntry {
+                    busy: true,
+                    hot: true,
+                    warming: false,
+                    last_build_ms: Some(350),
+                    slot: Arc::new(Mutex::new(Slot::new(hist_ws.join("slot-0")))),
+                });
+        }
+        let t1 = pool.ticket("h1");
+        let t2 = pool.ticket("h2");
+        let t3 = pool.ticket("h3");
+        let wait_until = |cond: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let acquired = thread::scope(|s| {
+            let h1 = s.spawn(|| pool.acquire_slot(&cache, hist_key, &t1.cancel).unwrap().0);
+            let h2 = s.spawn(|| pool.acquire_slot(&cache, hist_key, &t2.cancel).unwrap().0);
+            let h3 = s.spawn(|| pool.acquire_slot(&cache, hist_key, &t3.cancel).unwrap().0);
+            wait_until(&|| {
+                *pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .hot_waiters
+                    .get(hist_key)
+                    .unwrap_or(&0)
+                    >= 3
+            });
+            let (slot_count, waiters) = {
+                let inner = pool.inner.lock().unwrap();
+                (
+                    inner.slots.get(hist_key).unwrap().len(),
+                    *inner.hot_waiters.get(hist_key).unwrap_or(&0),
+                )
+            };
+            assert_eq!(
+                slot_count, 1,
+                "waiters must not spawn cold peers while hot slot beats cold budget"
+            );
+            assert_eq!(waiters, 3);
+            for _ in 0..3 {
+                {
+                    let mut inner = pool.inner.lock().unwrap();
+                    inner.slots.get_mut(hist_key).unwrap()[0].busy = false;
+                }
+                pool.ready.notify_all();
+                wait_until(&|| pool.inner.lock().unwrap().slots.get(hist_key).unwrap()[0].busy);
+            }
+            vec![h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap()]
+        });
+        assert_eq!(acquired, vec![0, 0, 0]);
+        assert!(pool.inner.lock().unwrap().hot_waiters.is_empty());
+        drop((t1, t2, t3));
+
+        // Case B: relative check (`ms * 2 < cold_ms`) above the 650ms floor —
+        // last_build_ms = 700, cold_build_ms = 2000 -> budget = 1300ms.
+        // Waiter 1 (700 <= 1300) waits on slot-0; Waiter 2 (1400 > 1300) scales to slot-1.
+        let rel_key = "heavy-relative";
+        let rel_ws = cache.join("workspaces").join(rel_key);
+        fs::create_dir_all(rel_ws.join("slot-0/src")).unwrap();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.cold_build_ms.insert(rel_key.to_owned(), 2000);
+            inner
+                .slots
+                .entry(rel_key.to_owned())
+                .or_default()
+                .push(SlotEntry {
+                    busy: true,
+                    hot: true,
+                    warming: false,
+                    last_build_ms: Some(700),
+                    slot: Arc::new(Mutex::new(Slot::new(rel_ws.join("slot-0")))),
+                });
+        }
+        let r1 = pool.ticket("r1");
+        let r2 = pool.ticket("r2");
+        let (r_idx1, r_idx2) = thread::scope(|s| {
+            let h1 = s.spawn(|| pool.acquire_slot(&cache, rel_key, &r1.cancel).unwrap().0);
+            wait_until(&|| {
+                *pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .hot_waiters
+                    .get(rel_key)
+                    .unwrap_or(&0)
+                    >= 1
+            });
+            let h2 = s.spawn(|| pool.acquire_slot(&cache, rel_key, &r2.cancel).unwrap().0);
+            let idx2 = h2.join().unwrap();
+            assert_eq!(idx2, 1);
+            {
+                let mut inner = pool.inner.lock().unwrap();
+                inner.slots.get_mut(rel_key).unwrap()[0].busy = false;
+            }
+            pool.ready.notify_all();
+            (h1.join().unwrap(), idx2)
+        });
+        assert_eq!((r_idx1, r_idx2), (0, 1));
+        drop((r1, r2));
+
+        // Case C: fast Vite app (cold_build_ms = 450) clamps budget at 750ms.
+        // last_build_ms = 400 -> Waiter 1 (400 <= 750) waits, Waiter 2 (800 > 750) scales.
+        let vite_key = "fast-vite";
+        let vite_ws = cache.join("workspaces").join(vite_key);
+        fs::create_dir_all(vite_ws.join("slot-0/src")).unwrap();
+        {
+            let mut inner = pool.inner.lock().unwrap();
+            inner.cold_build_ms.insert(vite_key.to_owned(), 450);
+            inner
+                .slots
+                .entry(vite_key.to_owned())
+                .or_default()
+                .push(SlotEntry {
+                    busy: true,
+                    hot: true,
+                    warming: false,
+                    last_build_ms: Some(400),
+                    slot: Arc::new(Mutex::new(Slot::new(vite_ws.join("slot-0")))),
+                });
+        }
+        let v1 = pool.ticket("v1");
+        let v2 = pool.ticket("v2");
+        let (v_idx1, v_idx2) = thread::scope(|s| {
+            let h1 = s.spawn(|| pool.acquire_slot(&cache, vite_key, &v1.cancel).unwrap().0);
+            wait_until(&|| {
+                *pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .hot_waiters
+                    .get(vite_key)
+                    .unwrap_or(&0)
+                    >= 1
+            });
+            let h2 = s.spawn(|| pool.acquire_slot(&cache, vite_key, &v2.cancel).unwrap().0);
+            let idx2 = h2.join().unwrap();
+            assert_eq!(idx2, 1);
+            {
+                let mut inner = pool.inner.lock().unwrap();
+                inner.slots.get_mut(vite_key).unwrap()[0].busy = false;
+            }
+            pool.ready.notify_all();
+            (h1.join().unwrap(), idx2)
+        });
+        assert_eq!((v_idx1, v_idx2), (0, 1));
+        drop((v1, v2));
+        pool.clear();
+        assert!(pool.inner.lock().unwrap().cold_build_ms.is_empty());
     }
 }
