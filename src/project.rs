@@ -12,17 +12,7 @@ use std::{fs, path::Path, process::Command};
 
 pub fn discover(home: &Path, input: &Value) -> Result<Value> {
     let root = Path::new(arg(input, "checkout")?).canonicalize()?;
-    let out = Command::new("node")
-        .arg("--experimental-strip-types")
-        .arg(crate::runtime::worker("adapters/explorers/discover.ts"))
-        .arg(&root)
-        .logged_output("discover")?;
-    ensure!(
-        out.status.success(),
-        "Discovery failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let mut discovery: Value = serde_json::from_slice(&out.stdout)?;
+    let mut discovery = crate::discover::discover(&root).context("Discovery failed")?;
     discovery["containerRequired"] =
         json!(crate::policy::execution(&root, "native")? == "container");
     crate::offload::describe(home, &root, &mut discovery)?;

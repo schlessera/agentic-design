@@ -11,6 +11,8 @@
     "build": "vite build web",
     "typecheck": "vue-tsc --noEmit",
     "test": "npm run build && node scripts/test.ts",
+    "bench": "node --experimental-strip-types scripts/perf-bench.ts",
+    "bench:quick": "node --experimental-strip-types scripts/perf-bench.ts --quick",
     "pilot": "node scripts/pilot.ts",
     "pilot:pi": "node adapters/hosts/pi-turn.test.ts",
     "package": "node scripts/package.ts",

@@ -132,6 +132,7 @@ fn run(
         .spawn(&mut cmd)
         .with_context(|| format!("Cannot start {program}"))?;
     let start = Instant::now();
+    let mut poll_ms = 2u64;
     loop {
         if let Some(status) = child.try_wait()? {
             trace.finish(Some(status), None);
@@ -154,6 +155,7 @@ fn run(
             lease.current()?;
             bail!("Verification timed out");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(50);
     }
 }

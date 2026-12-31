@@ -1,12 +1,12 @@
 // This adapter runs in a disposable copy. It never writes to the selected checkout.
-import { printBuild, runBuildCommand } from './commands.ts'
+import { execFileSync } from 'node:child_process'
+import { printBuild, recordBuildTiming, runBuildCommand } from './commands.ts'
 import {
   buildHistoireFast,
   buildStorybookFast,
   buildTemporaryStorybookFast,
   buildViteAppFast,
   cleanEnv,
-  executable,
   type FileChanges,
   type WarmState,
 } from './fast.ts'
@@ -38,16 +38,64 @@ function run(cwd: string, command: string, ...args: string[]) {
   })
 }
 
+const OFFLINE_MISS = /ENOTCACHED|ERR_OFFLINE|EAI_AGAIN|ENOTFOUND|not in cache|only-if-cached|\boffline\b/i
+
+function runNpmInstall(cwd: string, subcmd: string, commonArgs: string[]) {
+  const offlineArgs = [subcmd, ...commonArgs, '--offline']
+  const start = performance.now()
+  try {
+    const out = execFileSync('npm', offlineArgs, {
+      cwd,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: cleanEnv(),
+      maxBuffer: 16 * 1024 * 1024,
+    })
+    if (out?.length) process.stderr.write(out)
+    recordBuildTiming('npm', subcmd, offlineArgs.length, offlineArgs, start, 0)
+    return
+  } catch (error: any) {
+    const stderr = error?.stderr ? String(error.stderr) : ''
+    if (!OFFLINE_MISS.test(stderr)) {
+      if (error?.stdout?.length) process.stderr.write(error.stdout)
+      if (error?.stderr?.length) process.stderr.write(error.stderr)
+      const exitCode = typeof error?.status === 'number' ? error.status : null
+      recordBuildTiming('npm', subcmd, offlineArgs.length, offlineArgs, start, exitCode)
+      throw error
+    }
+  }
+  // Offline cache missed a package; retry with --prefer-offline and record one install timing.
+  const fallbackArgs = [subcmd, ...commonArgs, '--prefer-offline']
+  let exitCode: number | null = 0
+  try {
+    execFileSync('npm', fallbackArgs, {
+      cwd,
+      stdio: ['ignore', 2, 2],
+      env: cleanEnv(),
+    })
+  } catch (error: any) {
+    exitCode = typeof error?.status === 'number' ? error.status : null
+    throw error
+  } finally {
+    recordBuildTiming('npm', subcmd, fallbackArgs.length, fallbackArgs, start, exitCode)
+  }
+}
+
 export function install(root: string, filters: string[] = []) {
   const has = (name: string) => existsSync(join(root, name))
   if (!has('package.json')) return
   if (has('bun.lock') || has('bun.lockb')) run(root, 'bun', 'install', '--frozen-lockfile', '--ignore-scripts', ...filters.flatMap(name => ['--filter', name]))
   else if (has('pnpm-lock.yaml')) run(root, 'pnpm', 'install', '--frozen-lockfile', '--ignore-scripts')
   else if (has('yarn.lock')) run(root, 'yarn', 'install', '--frozen-lockfile', '--ignore-scripts')
-  else run(root, 'npm', has('package-lock.json') ? 'ci' : 'install',
-    ...(has('package-lock.json') ? [] : ['--no-package-lock']),
-    '--ignore-scripts', '--prefer-offline', '--no-fund', '--no-audit',
-    ...(filters.length ? ['--include-workspace-root', ...filters.map(name => '--workspace=' + name)] : []))
+  else {
+    const hasLock = has('package-lock.json')
+    const subcmd = hasLock ? 'ci' : 'install'
+    const commonArgs = [
+      ...(hasLock ? [] : ['--no-package-lock']),
+      '--ignore-scripts', '--no-fund', '--no-audit', '--no-progress', '--loglevel=error',
+      ...(filters.length ? ['--include-workspace-root', ...filters.map(name => '--workspace=' + name)] : []),
+    ]
+    runNpmInstall(root, subcmd, commonArgs)
+  }
 }
 
 // Run the project's own generator, and again when an edit can change what it
@@ -107,16 +155,16 @@ function scopeChanges(changes: FileChanges | undefined, pkgPath: string): FileCh
 // paths. Only the list of stories to build changes.
 async function buildRequestedStories(root: string, base: string, output: string, pkg: Package, ids: string[], options: Options, runtime: BuildRuntime) {
   const wanted = new Set(ids.map(id => id.split('--')[0]))
+  const candidates = pkg.stories.filter(file => /\.stories\.[jt]sx?$/.test(file))
+  const texts = await Promise.all(candidates.map(file => readFile(join(base, file), 'utf8')))
   const found = new Set<string>()
   const files: string[] = []
-  for (const file of pkg.stories) {
-    if (!/\.stories\.[jt]sx?$/.test(file)) continue
-    const text = await readFile(join(base, file), 'utf8')
-    const match = /\btitle:\s*["']([^"']+)["']/.exec(text)
+  for (let i = 0; i < candidates.length; i++) {
+    const match = /\btitle:\s*["']([^"']+)["']/.exec(texts[i])
     const title = match?.[1].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
     if (title && wanted.has(title)) {
       found.add(title)
-      files.push('../' + file)
+      files.push('../' + candidates[i])
     }
   }
   await buildStorybookFast(root, base, output, {
@@ -145,7 +193,12 @@ async function application(
   const prefix = nested ? '/__app/' : '/'
   const files = await readdir(base)
   if (files.includes('package.json') && [root, base].some(cwd => existsSync(join(cwd, 'node_modules/.bin/vite')))) {
-    await buildViteAppFast(root, base, destination, prefix, { state: runtime.state, isolateThread, changes: runtime.changes })
+    await buildViteAppFast(root, base, destination, prefix, {
+      state: runtime.state,
+      isolateThread,
+      changes: runtime.changes,
+      cacheDir: runtime.cacheDir,
+    })
   } else {
     // A plain HTML project needs no package manager. Exclude project metadata
     // and dependencies instead of recursively publishing the checkout.
@@ -177,6 +230,25 @@ async function appExamples(base: string, path: string): Promise<Example[]> {
   })
 }
 
+const DISCOVER_STRUCTURAL = /(?:^|\/)(?:package\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|npm-shrinkwrap\.json|package-lock\.json|index\.html|histoire\.config\.[cm]?[jt]s|\.storybook(?:\/|$))/
+const DISCOVER_ENTRY = /\.(?:(?:stories|story)\.(?:[mc]?[jt]sx?|vue|mdx)|[jt]sx|vue)$/
+
+function needsRediscover(state: WarmState | undefined, root: string, changes?: FileChanges): boolean {
+  const cached = state?.discovery
+  if (!cached || cached.root !== root) return true
+  if (!changes || changes.all) return true
+  for (const raw of changes.deleted) {
+    const f = raw.replaceAll('\\', '/')
+    if (DISCOVER_STRUCTURAL.test(f) || DISCOVER_ENTRY.test(f)) return true
+  }
+  for (const raw of changes.changed) {
+    const f = raw.replaceAll('\\', '/')
+    if (DISCOVER_STRUCTURAL.test(f)) return true
+    if (DISCOVER_ENTRY.test(f) && !cached.knownFiles.has(f)) return true
+  }
+  return false
+}
+
 export async function build(
   source: string,
   destination: string,
@@ -192,7 +264,21 @@ export async function build(
   if (!relative(root, output).startsWith('..' + sep) || (await readdir(output)).length) {
     throw new Error('Expected an empty preview directory outside the source copy')
   }
-  const { packages } = await discover(root)
+  let packages: Package[]
+  if (needsRediscover(effectiveRuntime.state, root, effectiveRuntime.changes)) {
+    packages = (await discover(root)).packages
+    if (effectiveRuntime.state) {
+      const knownFiles = new Set<string>()
+      for (const p of packages) {
+        const prefix = p.path === '.' ? '' : p.path.replaceAll('\\', '/') + '/'
+        for (const s of p.stories) knownFiles.add(prefix + s.replaceAll('\\', '/'))
+        for (const c of p.components) knownFiles.add(prefix + c.replaceAll('\\', '/'))
+      }
+      effectiveRuntime.state.discovery = { root, packages, knownFiles }
+    }
+  } else {
+    packages = effectiveRuntime.state!.discovery!.packages
+  }
   const project = previewSettings(options.previewSettings)
   // A named component can belong to another package. Find its owner as usual.
   const requested = options.package ?? (options.component ? undefined : project?.package)

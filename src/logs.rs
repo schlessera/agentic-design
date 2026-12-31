@@ -165,10 +165,11 @@ impl Writer {
             thread::sleep(Duration::from_millis(1));
         }
         let mut roll = false;
-        if self
-            .cleaned
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600))
-        {
+        let run_cleanup = lock_wait != DIRECT_LOCK_WAIT
+            && self
+                .cleaned
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3600));
+        if run_cleanup {
             for slot in 0..SEGMENTS {
                 let path = segment(&self.dir, slot);
                 if let Ok(stat) = fs::symlink_metadata(&path)

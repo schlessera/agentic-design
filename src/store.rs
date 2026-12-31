@@ -12,7 +12,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -117,9 +120,40 @@ fn others(db: &Connection, task: &str) -> Result<Vec<Task>> {
         .collect()
 }
 
+const IMAGE_CACHE_MAX_ENTRIES: usize = 64;
+const IMAGE_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct ImageCache {
+    entries: HashMap<String, Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl ImageCache {
+    fn insert(&mut self, hash: String, bytes: Vec<u8>) {
+        if bytes.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&hash) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        }
+        if self.entries.len() >= IMAGE_CACHE_MAX_ENTRIES
+            || self.total_bytes + bytes.len() > IMAGE_CACHE_MAX_BYTES
+        {
+            self.entries.clear();
+            self.total_bytes = 0;
+        }
+        self.total_bytes += bytes.len();
+        self.entries.insert(hash, bytes);
+    }
+}
+
 pub struct Store {
     pub home: PathBuf,
     db: Mutex<Connection>,
+    cache: Mutex<HashMap<String, (u64, Task)>>,
+    next_version: AtomicU64,
+    image_cache: Mutex<ImageCache>,
     boot: String,
     port: u16,
     links: Mutex<HashMap<String, Link>>,
@@ -157,7 +191,7 @@ impl Store {
         fs::create_dir_all(home.join("jobs"))?;
         let mut db = Connection::open(home.join("design.sqlite"))?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY, root TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS assigned_tasks ON tasks(json_extract(state,'$.handoff.listener'));",
@@ -190,6 +224,9 @@ impl Store {
         let store = Self {
             home,
             db: Mutex::new(db),
+            cache: Mutex::default(),
+            next_version: AtomicU64::new(1),
+            image_cache: Mutex::default(),
             boot: id(),
             port,
             links: Mutex::default(),
@@ -223,15 +260,25 @@ impl Store {
         })
     }
 
+    fn next_ver(&self) -> u64 {
+        self.next_version.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn insert(&self, t: &Task) -> Result<()> {
         ensure!(
             t.id.len() == 32 && t.id.bytes().all(|v| v.is_ascii_hexdigit()),
             "Invalid new task ID"
         );
-        self.db.lock().unwrap().execute(
+        let db = self.db.lock().unwrap();
+        db.execute(
             "INSERT INTO tasks(id,state) VALUES(?1,?2)",
             [&t.id, &serde_json::to_string(&t.compact(|_| true))?],
         )?;
+        let ver = self.next_ver();
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(t.id.clone(), (ver, t.clone()));
         Ok(())
     }
 
@@ -243,13 +290,33 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn get(&self, task: &str) -> Result<Task> {
+    pub fn get_versioned(&self, task: &str) -> Result<(Task, u64)> {
         let db = self.db.lock().unwrap();
-        let mut current = load(&db, task)?;
+        let (mut ver, mut current) = match self.cache.lock().unwrap().get(task).cloned() {
+            Some(cached) => cached,
+            None => {
+                let parsed = load(&db, task)?;
+                let ver = self.next_ver();
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .insert(task.to_owned(), (ver, parsed.clone()));
+                (ver, parsed)
+            }
+        };
         if candidate::expire(&mut current) {
             save(&db, &current)?;
+            ver = self.next_ver();
+            self.cache
+                .lock()
+                .unwrap()
+                .insert(task.to_owned(), (ver, current.clone()));
         }
-        Ok(current)
+        Ok((current, ver))
+    }
+
+    pub fn get(&self, task: &str) -> Result<Task> {
+        self.get_versioned(task).map(|(t, _)| t)
     }
 
     /// Every task except this one.
@@ -276,14 +343,24 @@ impl Store {
             !busy,
             "An agent is working on this design. Wait for it to finish or stop it first."
         );
+        let mut updated_others = Vec::new();
         for mut other in others(&tx, key)? {
             if unlink(&mut other) {
                 retire_stale(&mut other);
                 save(&tx, &other)?;
+                updated_others.push(other);
             }
         }
         tx.execute("DELETE FROM tasks WHERE id=?1", [key])?;
         tx.commit()?;
+        {
+            let mut cache = self.cache.lock().unwrap();
+            cache.remove(key);
+            for other in updated_others {
+                let ver = self.next_ver();
+                cache.insert(other.id.clone(), (ver, other));
+            }
+        }
         links.remove(key);
         cli.remove(key);
         Ok(())
@@ -322,11 +399,16 @@ impl Store {
     pub fn update<R>(&self, task: &str, change: impl FnOnce(&mut Task) -> Result<R>) -> Result<R> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        let mut t = load(&tx, task)?;
+        let mut t = match self.cache.lock().unwrap().get(task).map(|(_, t)| t.clone()) {
+            Some(cached) => cached,
+            None => load(&tx, task)?,
+        };
         let result = change(&mut t)?;
         retire_stale(&mut t);
         save(&tx, &t)?;
         tx.commit()?;
+        let ver = self.next_ver();
+        self.cache.lock().unwrap().insert(task.to_owned(), (ver, t));
         Ok(result)
     }
 
@@ -339,13 +421,31 @@ impl Store {
         ensure!(first != second, "Choose two distinct tasks");
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        let (mut a, mut b) = (load(&tx, first)?, load(&tx, second)?);
+        let (mut a, mut b) = {
+            let cache = self.cache.lock().unwrap();
+            let a = match cache.get(first).map(|(_, t)| t.clone()) {
+                Some(cached) => cached,
+                None => load(&tx, first)?,
+            };
+            let b = match cache.get(second).map(|(_, t)| t.clone()) {
+                Some(cached) => cached,
+                None => load(&tx, second)?,
+            };
+            (a, b)
+        };
         let result = change(&mut a, &mut b)?;
         retire_stale(&mut a);
         retire_stale(&mut b);
         save(&tx, &a)?;
         save(&tx, &b)?;
         tx.commit()?;
+        {
+            let mut cache = self.cache.lock().unwrap();
+            let va = self.next_ver();
+            let vb = self.next_ver();
+            cache.insert(first.to_owned(), (va, a));
+            cache.insert(second.to_owned(), (vb, b));
+        }
         Ok(result)
     }
 
@@ -517,14 +617,27 @@ impl Store {
         let hash = o.hash.as_deref().context("No image was captured")?;
         let path = self.root(t).join(format!("{hash}.png"));
         let bytes = fs::read(&path).context("Missing evidence file")?;
-        ensure!(
-            hash == format!("{:x}", Sha256::digest(&bytes)),
-            "Evidence content changed"
-        );
+        let verified_fast = self
+            .image_cache
+            .lock()
+            .unwrap()
+            .entries
+            .get(hash)
+            .is_some_and(|cached| *cached == bytes);
+        if !verified_fast {
+            ensure!(
+                hash == format!("{:x}", Sha256::digest(&bytes)),
+                "Evidence content changed"
+            );
+            self.image_cache
+                .lock()
+                .unwrap()
+                .insert(hash.to_owned(), bytes);
+        }
         Ok(path)
     }
 
-    pub fn put_image(&self, t: &Task, bytes: &[u8]) -> Result<String> {
+    pub fn put_image_path(&self, t: &Task, bytes: &[u8]) -> Result<(String, PathBuf)> {
         ensure!(
             bytes.starts_with(b"\x89PNG\r\n\x1a\n")
                 && bytes.len() > 32
@@ -532,10 +645,24 @@ impl Store {
             "Expected a PNG capture up to 8 MiB"
         );
         let hash = format!("{:x}", Sha256::digest(bytes));
-        let tmp = self.root(t).join(id());
-        fs::write(&tmp, bytes)?;
-        fs::rename(tmp, self.root(t).join(format!("{hash}.png")))?;
-        Ok(hash)
+        let path = self.root(t).join(format!("{hash}.png"));
+        let already_stored = fs::metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            && fs::read(&path).is_ok_and(|existing| existing == bytes);
+        if !already_stored {
+            let tmp = self.root(t).join(id());
+            fs::write(&tmp, bytes)?;
+            fs::rename(tmp, &path)?;
+        }
+        self.image_cache
+            .lock()
+            .unwrap()
+            .insert(hash.clone(), bytes.to_vec());
+        Ok((hash, path))
+    }
+
+    pub fn put_image(&self, t: &Task, bytes: &[u8]) -> Result<String> {
+        self.put_image_path(t, bytes).map(|(hash, _)| hash)
     }
 
     pub fn observe(&self, t: &Task, input: &Value) -> Result<Value> {
@@ -676,6 +803,11 @@ impl Store {
                 task.transfer(&to)?;
                 task.listener_key = None;
                 save(&db, &task)?;
+                let ver = self.next_ver();
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .insert(task.id.clone(), (ver, task.clone()));
                 links.remove(task_id);
                 for l in links.values_mut() {
                     l.offers.remove(task_id);
@@ -720,6 +852,11 @@ impl Store {
         };
         t.listener_key = Some(fingerprint(&claim));
         save(&db, &t)?;
+        let ver = self.next_ver();
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(t.id.clone(), (ver, t.clone()));
         for other in links.values_mut() {
             other.offers.remove(task_id);
         }
@@ -763,6 +900,8 @@ impl Store {
         self.connected(&mut links, task_id, input)?;
         t.listener_key = Some(id());
         save(&db, &t)?;
+        let ver = self.next_ver();
+        self.cache.lock().unwrap().insert(t.id.clone(), (ver, t));
         links.remove(task_id);
         Ok(json!({"status":"disconnected"}))
     }
@@ -782,6 +921,11 @@ impl Store {
         for work in std::iter::once(&mut t).chain(&mut routed) {
             if candidate::expire(work) {
                 save(&db, work)?;
+                let ver = self.next_ver();
+                self.cache
+                    .lock()
+                    .unwrap()
+                    .insert(work.id.clone(), (ver, work.clone()));
             }
         }
         let next = std::iter::once(&t).chain(&routed).find_map(|work| {
@@ -823,6 +967,11 @@ impl Store {
         let claim = link.claim_for(&work).context("Inactive host connection")?;
         let result = work.received(arg(input, "eventId")?, Some(&claim))?;
         save(&db, &work)?;
+        let ver = self.next_ver();
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(work.id.clone(), (ver, work));
         Ok(result)
     }
 }

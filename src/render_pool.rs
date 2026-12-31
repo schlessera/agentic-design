@@ -188,14 +188,23 @@ impl RenderPool {
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
-        let guard = self.daemon.lock().unwrap();
-        let needs_spawn = guard
-            .as_ref()
-            .is_none_or(|d| d.closed.load(Ordering::SeqCst));
-        drop(guard);
-        if needs_spawn {
-            let _ = self.spawn();
-        }
+        let existing = {
+            let guard = self.daemon.lock().unwrap();
+            guard
+                .as_ref()
+                .filter(|d| !d.closed.load(Ordering::SeqCst))
+                .cloned()
+        };
+        let daemon = match existing {
+            Some(d) => d,
+            None => match self.spawn() {
+                Ok(d) => d,
+                Err(_) => return,
+            },
+        };
+        // Send an async fire-and-forget ping immediately so Chromium launches
+        // and pre-fills its spare context pool right away.
+        let _ = daemon.write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string());
     }
 
     pub fn cancel(&self, attempt_key: &str) {

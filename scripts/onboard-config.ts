@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import {
   accessSync,
   constants,
@@ -12,14 +12,17 @@ import {
 import { tmpdir } from 'node:os'
 import { delimiter, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { chromium } from 'playwright'
 import metadata from '../package.json' with { type: 'json' }
 import { discover } from '../adapters/explorers/discover.ts'
 import { installed, plan } from './onboard-files.ts'
-import { runSync } from './network-transport.ts'
+import { commandTimer, runSync } from './network-transport.ts'
 import type { Selection, Targets } from './onboard-files.ts'
+
+const execFileAsync = promisify(execFile)
 
 export const version = metadata.version
 export const binary = process.env.DESIGN_BIN || 'design'
@@ -199,83 +202,183 @@ export function hasChromium() {
 
 type Check = { name: string; status: 'ok' | 'warn' | 'error'; detail: string }
 export async function diagnose(root: string, scope: Scope) {
+  const service = JSON.parse(process.env.DESIGN_SERVICE_STATUS || 'null')
+  const serviceRunning = !!service && service.releaseVersion === version && service.version === 1
+
+  // Launch independent slow probes concurrently (Chromium, task.list, MCP, discovery)
+  // while preserving the exact output order of `checks`.
+  const chromiumProbe: Promise<Check> = (async () => {
+    try {
+      const browser = await chromium.launch({ headless: true, timeout: 10000 })
+      try {
+        return { name: 'Chromium', detail: browser.version(), status: 'ok' }
+      } finally {
+        await browser.close()
+      }
+    } catch {
+      return {
+        name: 'Chromium',
+        detail: 'Run design setup and check the Playwright system libraries.',
+        status: 'error',
+      }
+    }
+  })()
+
+  const tasksProbe: Promise<{ counts: { t3: number; pi: number }; failed: boolean }> = serviceRunning
+    ? (async () => {
+        const counts = { t3: 0, pi: 0 }
+        try {
+          const done = commandTimer('design', 'task.list', 3)
+          let stdout: string
+          try {
+            stdout = (
+              await execFileAsync(binary, ['call', 'task.list', '{}'], {
+                timeout: 10000,
+                maxBuffer: 32 << 20,
+                encoding: 'utf8',
+              })
+            ).stdout
+            done()
+          } catch (error) {
+            done(error)
+            throw error
+          }
+          const tasks = JSON.parse(stdout)
+          for (const t of tasks)
+            if (t.connected && (scope === 'global' || t.checkout === root)) {
+              if (t.host === 't3') counts.t3++
+              if (t.host === 'pi') counts.pi++
+            }
+          return { counts, failed: false }
+        } catch {
+          return { counts, failed: true }
+        }
+      })()
+    : Promise.resolve({ counts: { t3: 0, pi: 0 }, failed: false })
+
+  // Listing tools exercises the installed worker without opening a task or
+  // starting a design service. Give the worker a disposable, empty profile.
+  const mcpProbe: Promise<Check> = (async () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'design-doctor-'))
+    const client = new Client({ name: 'agentic-design-doctor', version })
+    try {
+      const transport = new StdioClientTransport({
+        command: binary,
+        args: ['mcp'],
+        stderr: 'ignore',
+        env: { DESIGN_HOME: scratch, DESIGN_ROOT: runtime },
+      })
+      await client.connect(transport, { timeout: 10000 })
+      const tools = await client.listTools(undefined, { timeout: 10000 })
+      if (!tools.tools.some((t) => t.name === 'design_task_get')) throw new Error('Missing task tools')
+      return {
+        name: 'MCP',
+        detail: tools.tools.length + ' local tools responding. Host registration is managed separately.',
+        status: 'ok',
+      }
+    } catch {
+      return {
+        name: 'MCP',
+        detail: 'Cannot start the local stdio server. Check design runtime and the Node installation.',
+        status: 'error',
+      }
+    } finally {
+      try {
+        await client.close()
+      } finally {
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    }
+  })()
+
+  const checkoutProbe: Promise<Check | null> =
+    scope === 'project'
+      ? (async () => {
+          try {
+            const matches = await frameworks(root)
+            return {
+              name: 'Checkout',
+              detail:
+                matches.join(', ').replace(/\p{C}/gu, ' ') ||
+                'No supported UI detected. You can start a standalone design.',
+              status: matches.length ? 'ok' : 'warn',
+            }
+          } catch {
+            return {
+              name: 'Checkout',
+              detail: 'Could not inspect packages. Run design discover . for details.',
+              status: 'warn',
+            }
+          }
+        })()
+      : Promise.resolve(null)
+
   const checks: Check[] = []
   function note(name: string, detail: string, status: Check['status'] = 'ok') {
     checks.push({ name, detail, status })
   }
   note('Node.js', process.version + ' · ' + process.platform + ' ' + process.arch)
-  note(
-    'Git',
-    available('git') ? 'Available' : 'Install Git to work in a checkout.',
-    available('git') ? 'ok' : 'error',
-  )
+  const hasGit = available('git')
+  note('Git', hasGit ? 'Available' : 'Install Git to work in a checkout.', hasGit ? 'ok' : 'error')
   if (!available('python3')) note('Python', 'Install Python 3 for ZIP and session transfers.', 'warn')
-  try {
-    const browser = await chromium.launch({ headless: true, timeout: 10000 })
-    try {
-      note('Chromium', browser.version())
-    } finally {
-      await browser.close()
-    }
-  } catch {
-    note('Chromium', 'Run design setup and check the Playwright system libraries.', 'error')
-  }
-  if (scope === 'project') {
-    try {
-      const matches = await frameworks(root)
-      note(
-        'Checkout',
-        matches.join(', ').replace(/\p{C}/gu, ' ') ||
-          'No supported UI detected. You can start a standalone design.',
-        matches.length ? 'ok' : 'warn',
-      )
-    } catch {
-      note('Checkout', 'Could not inspect packages. Run design discover . for details.', 'warn')
-    }
-  }
+
   let selection: Selection | null = null
+  const onboardingChecks: Check[] = []
   const flag = scope === 'global' ? ' --global' : ''
   try {
     selection = installed(root, scope)
     if (selection) {
       const changes = plan(root, scope, selection, targets(selection, scope))
       if (changes.mandatory && selection.mode !== 'required')
-        note('Policy', 'An existing project mandate requires inspection and takes priority.', 'warn')
+        onboardingChecks.push({
+          name: 'Policy',
+          detail: 'An existing project mandate requires inspection and takes priority.',
+          status: 'warn',
+        })
       if (changes.files.length)
-        note('Onboarding', 'Changes available. Review design update' + flag + ' --dry-run.', 'warn')
+        onboardingChecks.push({
+          name: 'Onboarding',
+          detail: 'Changes available. Review design update' + flag + ' --dry-run.',
+          status: 'warn',
+        })
       else
-        note(
-          'Onboarding',
-          selection.agents.join(', ') + ' · ' + selection.skills.length + ' skills · ' + selection.mode,
-        )
-    } else note('Onboarding', 'Optional. Run design init' + flag + ' to install skills.', 'warn')
+        onboardingChecks.push({
+          name: 'Onboarding',
+          detail: selection.agents.join(', ') + ' · ' + selection.skills.length + ' skills · ' + selection.mode,
+          status: 'ok',
+        })
+    } else
+      onboardingChecks.push({
+        name: 'Onboarding',
+        detail: 'Optional. Run design init' + flag + ' to install skills.',
+        status: 'warn',
+      })
   } catch (e) {
-    note('Onboarding', e instanceof Error ? e.message : 'Check managed files.', 'error')
+    onboardingChecks.push({
+      name: 'Onboarding',
+      detail: e instanceof Error ? e.message : 'Check managed files.',
+      status: 'error',
+    })
   }
-  const service = JSON.parse(process.env.DESIGN_SERVICE_STATUS || 'null')
-  const counts: { t3: number; pi: number } = { t3: 0, pi: 0 }
+
+  const [chromiumCheck, checkoutCheck, tasksResult, mcpCheck] = await Promise.all([
+    chromiumProbe,
+    checkoutProbe,
+    tasksProbe,
+    mcpProbe,
+  ])
+
+  checks.push(chromiumCheck)
+  if (checkoutCheck) checks.push(checkoutCheck)
+  checks.push(...onboardingChecks)
+
+  const counts = tasksResult.counts
   if (!service) note('Service', 'Stopped. Starts on demand.')
-  else if (service.releaseVersion !== version || service.version !== 1)
+  else if (!serviceRunning)
     note('Service', 'Version mismatch. Finish active work, run design stop, then restart.', 'error')
   else {
     note('Service', 'Running ' + version)
-    try {
-      const tasks = JSON.parse(
-        runSync('design','task.list',3,() => execFileSync(binary, ['call', 'task.list', '{}'], {
-          stdio: 'pipe',
-          timeout: 10000,
-          maxBuffer: 32 << 20,
-          encoding: 'utf8',
-        })),
-      )
-      for (const t of tasks)
-        if (t.connected && (scope === 'global' || t.checkout === root)) {
-          if (t.host === 't3') counts.t3++
-          if (t.host === 'pi') counts.pi++
-        }
-    } catch {
-      note('Tasks', 'Cannot inspect current listener status.', 'warn')
-    }
+    if (tasksResult.failed) note('Tasks', 'Cannot inspect current listener status.', 'warn')
   }
   for (const host of ['t3', 'pi'] as const) {
     const chosen = selection?.feedback === host
@@ -292,29 +395,6 @@ export async function diagnose(root: string, scope: Scope) {
       : 'No active listener. ' + (ready ? 'Run design connect ' + host + '.' : how)
     note(agents[host], detail, chosen && !counts[host] ? 'warn' : 'ok')
   }
-  // Listing tools exercises the installed worker without opening a task or
-  // starting a design service. Give the worker a disposable, empty profile.
-  const scratch = mkdtempSync(join(tmpdir(), 'design-doctor-'))
-  const client = new Client({ name: 'agentic-design-doctor', version })
-  try {
-    const transport = new StdioClientTransport({
-      command: binary,
-      args: ['mcp'],
-      stderr: 'ignore',
-      env: { DESIGN_HOME: scratch, DESIGN_ROOT: runtime },
-    })
-    await client.connect(transport, { timeout: 10000 })
-    const tools = await client.listTools(undefined, { timeout: 10000 })
-    if (!tools.tools.some((t) => t.name === 'design_task_get')) throw new Error('Missing task tools')
-    note('MCP', tools.tools.length + ' local tools responding. Host registration is managed separately.')
-  } catch {
-    note('MCP', 'Cannot start the local stdio server. Check design runtime and the Node installation.', 'error')
-  } finally {
-    try {
-      await client.close()
-    } finally {
-      rmSync(scratch, { recursive: true, force: true })
-    }
-  }
+  checks.push(mcpCheck)
   return { version, root, scope, selection, checks, ok: !checks.some((c) => c.status === 'error') }
 }

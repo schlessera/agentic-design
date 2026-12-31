@@ -6,6 +6,7 @@ mod ci;
 mod client;
 mod container;
 mod delivery;
+mod discover;
 mod dispatch;
 mod freshness;
 mod hosts;
@@ -658,6 +659,11 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
                 drain_service(&home)?
             } else if op == "workspace.url" {
                 workspace_link(&start(&home)?, &home, model::arg(&input, "taskId")?, &input)?
+            } else if !matches!(op.as_str(), "task.bind" | "project.create") {
+                let service = start(&home)?;
+                let body = serde_json::to_vec(&input)?;
+                println!("{}", service.request_raw(op, &body)?);
+                return Ok(());
             } else {
                 let service = start(&home)?;
                 let mut reply = service.request(op, &input)?;

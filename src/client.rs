@@ -5,21 +5,297 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpStream},
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
+const MAX_RESPONSE_HEADERS: usize = 64 * 1024;
+const MAX_RESPONSE_BODY: usize = 64 * 1024 * 1024;
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Endpoint {
     port: u16,
     token: String,
+    #[serde(default)]
+    release_version: Option<String>,
+    #[serde(default)]
+    protocol: Option<u64>,
+    #[serde(skip)]
+    home: Option<PathBuf>,
+    #[serde(skip)]
+    probed: bool,
+    #[serde(skip)]
+    live: Mutex<Option<(u16, String)>>,
+}
+
+struct LoopbackResponse {
+    status: u16,
+    release: Option<String>,
+    protocol: Option<String>,
+    body: Vec<u8>,
+}
+
+enum LoopbackError {
+    Connect(io::Error),
+    Timeout,
+    Other(anyhow::Error),
+}
+
+fn map_io_error(error: io::Error) -> LoopbackError {
+    match error.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => LoopbackError::Timeout,
+        _ => LoopbackError::Other(error.into()),
+    }
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn read_chunk(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    deadline: Instant,
+    max_len: usize,
+) -> std::result::Result<usize, LoopbackError> {
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(LoopbackError::Timeout);
+        };
+        if remaining.is_zero() {
+            return Err(LoopbackError::Timeout);
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut tmp) {
+            Ok(0) => return Ok(0),
+            Ok(n) => {
+                if buf.len() + n > max_len {
+                    return Err(LoopbackError::Other(anyhow!(
+                        "Service response exceeded size limit"
+                    )));
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                return Ok(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_io_error(e)),
+        }
+    }
+}
+
+fn decode_chunked(
+    stream: &mut TcpStream,
+    mut buf: Vec<u8>,
+    deadline: Instant,
+) -> std::result::Result<Vec<u8>, LoopbackError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        while find_bytes(&buf[pos..], b"\r\n").is_none() {
+            if read_chunk(stream, &mut buf, deadline, MAX_RESPONSE_BODY + 64 * 1024)? == 0 {
+                return Err(LoopbackError::Other(anyhow!(
+                    "Truncated chunked response from service"
+                )));
+            }
+        }
+        let line_rel = find_bytes(&buf[pos..], b"\r\n").unwrap();
+        let line = std::str::from_utf8(&buf[pos..pos + line_rel])
+            .map_err(|e| LoopbackError::Other(e.into()))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| LoopbackError::Other(anyhow!("Invalid chunk size in service response")))?;
+        pos += line_rel + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        if out.len() + size > MAX_RESPONSE_BODY {
+            return Err(LoopbackError::Other(anyhow!(
+                "Service response exceeded size limit"
+            )));
+        }
+        while buf.len() - pos < size + 2 {
+            if read_chunk(stream, &mut buf, deadline, MAX_RESPONSE_BODY + 64 * 1024)? == 0 {
+                return Err(LoopbackError::Other(anyhow!(
+                    "Truncated chunk body from service"
+                )));
+            }
+        }
+        out.extend_from_slice(&buf[pos..pos + size]);
+        pos += size + 2;
+        if pos > 65536 {
+            buf.drain(..pos);
+            pos = 0;
+        }
+    }
+}
+
+fn send_loopback(
+    port: u16,
+    token: &str,
+    op: &str,
+    body: &[u8],
+    limit: Duration,
+) -> std::result::Result<LoopbackResponse, LoopbackError> {
+    let deadline = Instant::now() + limit;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, limit.min(Duration::from_secs(2))).map_err(
+        |e| match e.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionAborted => {
+                LoopbackError::Connect(e)
+            }
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => LoopbackError::Timeout,
+            _ => LoopbackError::Other(e.into()),
+        },
+    )?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(limit));
+    let _ = stream.set_read_timeout(Some(limit));
+
+    let request_id = logs::request_id().unwrap_or_else(model::id);
+    let mut req = Vec::with_capacity(256 + body.len());
+    let _ = write!(
+        &mut req,
+        "POST /api/{op} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nx-design-request-id: {request_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    req.extend_from_slice(body);
+    stream.write_all(&req).map_err(|e| match e.kind() {
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionAborted => {
+            LoopbackError::Connect(e)
+        }
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => LoopbackError::Timeout,
+        _ => LoopbackError::Other(e.into()),
+    })?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let header_end = loop {
+        if let Some(idx) = find_bytes(&raw, b"\r\n\r\n") {
+            break idx;
+        }
+        if raw.len() > MAX_RESPONSE_HEADERS {
+            return Err(LoopbackError::Other(anyhow!(
+                "Service response headers exceeded limit"
+            )));
+        }
+        if read_chunk(
+            &mut stream,
+            &mut raw,
+            deadline,
+            MAX_RESPONSE_BODY + MAX_RESPONSE_HEADERS,
+        )? == 0
+        {
+            return Err(LoopbackError::Other(anyhow!(
+                "Empty response from local service"
+            )));
+        }
+    };
+
+    let head =
+        std::str::from_utf8(&raw[..header_end]).map_err(|e| LoopbackError::Other(e.into()))?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| LoopbackError::Other(anyhow!("Missing HTTP status line")))?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| LoopbackError::Other(anyhow!("Invalid HTTP status line")))?;
+
+    let mut release = None;
+    let mut protocol = None;
+    let mut content_length = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("x-design-release") {
+            release = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("x-design-protocol") {
+            protocol = Some(value.to_owned());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+
+    let mut body_buf = raw.split_off(header_end + 4);
+    let body = if let Some(expected) = content_length {
+        if expected > MAX_RESPONSE_BODY {
+            return Err(LoopbackError::Other(anyhow!(
+                "Service response exceeded size limit"
+            )));
+        }
+        if body_buf.capacity() < expected {
+            body_buf.reserve(expected - body_buf.len());
+        }
+        while body_buf.len() < expected {
+            if read_chunk(&mut stream, &mut body_buf, deadline, MAX_RESPONSE_BODY)? == 0 {
+                break;
+            }
+        }
+        body_buf.truncate(expected);
+        body_buf
+    } else if chunked {
+        decode_chunked(&mut stream, body_buf, deadline)?
+    } else {
+        while read_chunk(&mut stream, &mut body_buf, deadline, MAX_RESPONSE_BODY)? > 0 {}
+        body_buf
+    };
+
+    Ok(LoopbackResponse {
+        status,
+        release,
+        protocol,
+        body,
+    })
+}
+
+fn map_loopback_error(op: &str, limit: Duration, error: LoopbackError) -> anyhow::Error {
+    match error {
+        // A build on a server can take longer than this request.
+        LoopbackError::Timeout => anyhow!(
+            "No answer to {op} after {} seconds. The service may still be working on it. Read the task before you try again.",
+            limit.as_secs()
+        ),
+        LoopbackError::Connect(e) => e.into(),
+        LoopbackError::Other(e) => e,
+    }
 }
 
 impl Endpoint {
-    pub fn request(&self, op: &str, input: &Value) -> Result<Value> {
+    fn read_file(home: &Path) -> Option<Self> {
+        let mut ep: Self =
+            serde_json::from_slice(&fs::read(home.join("service.json")).ok()?).ok()?;
+        ep.home = Some(home.to_path_buf());
+        Some(ep)
+    }
+
+    fn matches_local_version(&self) -> bool {
+        self.release_version.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && self.protocol == Some(SERVICE_PROTOCOL)
+    }
+
+    fn target(&self) -> (u16, String) {
+        if let Some((port, token)) = self.live.lock().unwrap().as_ref() {
+            return (*port, token.clone());
+        }
+        (self.port, self.token.clone())
+    }
+
+    pub fn request_raw(&self, op: &str, body: &[u8]) -> Result<String> {
         ensure!(
             op.chars().all(|c| c.is_ascii_alphabetic() || c == '.'),
             "Invalid operation"
@@ -29,39 +305,54 @@ impl Endpoint {
         } else {
             limits::request()
         };
-        let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .http_status_as_error(false)
-            .timeout_global(Some(limit))
-            .build()
-            .new_agent();
-        let mut reply = agent
-            .post(format!("http://127.0.0.1:{}/api/{op}", self.port))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .header(
-                "x-design-request-id",
-                logs::request_id().unwrap_or_else(model::id),
-            )
-            .send_json(input)
-            .map_err(|error| match error {
-                // A build on a server can take longer than this request.
-                ureq::Error::Timeout(_) => anyhow!(
-                    "No answer to {op} after {} seconds. The service may still be working on it. Read the task before you try again.",
-                    limit.as_secs()
-                ),
-                error => error.into(),
-            })?;
-        let value: Value = reply
-            .body_mut()
-            .with_config()
-            .limit(64 * 1024 * 1024)
-            .read_json()?;
-        ensure!(
-            reply.status().is_success(),
-            "{}",
-            value["error"].as_str().unwrap_or("Operation failed")
-        );
-        Ok(value)
+        let (port, token) = self.target();
+        let reply = match send_loopback(port, &token, op, body, limit) {
+            Ok(reply) => reply,
+            Err(LoopbackError::Connect(_))
+                if !self.probed && self.live.lock().unwrap().is_none() && self.home.is_some() =>
+            {
+                let fresh = start_verified(self.home.as_deref().unwrap())?;
+                let (next_port, next_token) = (fresh.port, fresh.token.clone());
+                *self.live.lock().unwrap() = Some((next_port, next_token.clone()));
+                send_loopback(next_port, &next_token, op, body, limit)
+                    .map_err(|error| map_loopback_error(op, limit, error))?
+            }
+            Err(error) => return Err(map_loopback_error(op, limit, error)),
+        };
+        if op != "service.status" {
+            if let Some(ref ver) = reply.release {
+                let proto = reply.protocol.as_deref().unwrap_or("unknown");
+                ensure!(
+                    ver == env!("CARGO_PKG_VERSION")
+                        && reply
+                            .protocol
+                            .as_deref()
+                            .is_none_or(|p| p == SERVICE_PROTOCOL.to_string()),
+                    "Running service version {ver} (protocol {proto}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
+                    env!("CARGO_PKG_VERSION")
+                );
+            } else if let Some(ref proto) = reply.protocol {
+                ensure!(
+                    proto == &SERVICE_PROTOCOL.to_string(),
+                    "Running service version unknown (protocol {proto}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
+                    env!("CARGO_PKG_VERSION")
+                );
+            }
+        }
+        if !(200..300).contains(&reply.status) {
+            let message = serde_json::from_slice::<Value>(&reply.body)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "Operation failed".to_owned());
+            anyhow::bail!("{message}");
+        }
+        Ok(String::from_utf8(reply.body)?)
+    }
+
+    pub fn request(&self, op: &str, input: &Value) -> Result<Value> {
+        let body = serde_json::to_vec(input)?;
+        let raw = self.request_raw(op, &body)?;
+        Ok(serde_json::from_str(&raw)?)
     }
 }
 
@@ -84,7 +375,8 @@ pub fn confirmed(action: &str) -> Result<bool> {
 }
 
 pub fn running(home: &Path) -> Option<(Endpoint, Value)> {
-    let ep: Endpoint = serde_json::from_slice(&fs::read(home.join("service.json")).ok()?).ok()?;
+    let mut ep = Endpoint::read_file(home)?;
+    ep.probed = true;
     let status = ep.request("service.status", &json!({})).ok()?;
     Some((ep, status))
 }
@@ -143,7 +435,7 @@ pub fn compatible_service(home: &Path) -> Result<Option<Endpoint>> {
     Ok(Some(ep))
 }
 
-pub fn start(home: &Path) -> Result<Endpoint> {
+fn start_verified(home: &Path) -> Result<Endpoint> {
     if let Some(ep) = compatible_service(home)? {
         return Ok(ep);
     }
@@ -170,6 +462,7 @@ pub fn start(home: &Path) -> Result<Endpoint> {
         .process_group(0)
         .spawn()?;
     let since = Instant::now();
+    let mut delay_ms = 5u64;
     loop {
         if let Some(ep) = compatible_service(home)? {
             return Ok(ep);
@@ -179,8 +472,18 @@ pub fn start(home: &Path) -> Result<Endpoint> {
             "Service failed to start. See {}",
             home.join("service.log").display()
         );
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        delay_ms = (delay_ms * 2).min(50);
     }
+}
+
+pub fn start(home: &Path) -> Result<Endpoint> {
+    if let Some(ep) = Endpoint::read_file(home)
+        && ep.matches_local_version()
+    {
+        return Ok(ep);
+    }
+    start_verified(home)
 }
 
 #[cfg(test)]
@@ -198,6 +501,53 @@ mod tests {
         }
         assert_eq!(drain_service(home.path())?["ready"], true);
         assert!(!home.path().join("service.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_client_handles_content_length_chunked_and_errors() -> Result<()> {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let server = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = match idx {
+                    0 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-design-release: {}\r\nx-design-protocol: {}\r\nContent-Length: 11\r\n\r\n{{\"ok\":true}}",
+                        env!("CARGO_PKG_VERSION"),
+                        SERVICE_PROTOCOL
+                    ),
+                    1 => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-design-release: {}\r\nx-design-protocol: {}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{{\"a\":\r\n6\r\n\"xyz\"}}\r\n0\r\n\r\n",
+                        env!("CARGO_PKG_VERSION"),
+                        SERVICE_PROTOCOL
+                    ),
+                    _ => format!(
+                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nx-design-release: {}\r\nx-design-protocol: {}\r\nContent-Length: 16\r\n\r\n{{\"error\":\"boom\"}}",
+                        env!("CARGO_PKG_VERSION"),
+                        SERVICE_PROTOCOL
+                    ),
+                };
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let ep = Endpoint {
+            port,
+            token: "tok".into(),
+            release_version: Some(env!("CARGO_PKG_VERSION").into()),
+            protocol: Some(SERVICE_PROTOCOL),
+            home: None,
+            probed: true,
+            live: Mutex::new(None),
+        };
+        assert_eq!(ep.request("task.get", &json!({}))?, json!({"ok": true}));
+        assert_eq!(ep.request("task.get", &json!({}))?, json!({"a": "xyz"}));
+        let err = ep.request("task.get", &json!({})).unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+        server.join().unwrap();
         Ok(())
     }
 }

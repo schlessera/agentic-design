@@ -14,7 +14,7 @@ const send = (msg: object) => sendRaw(JSON.stringify(msg) + '\n')
 process.stdout.on('error', () => void shutdown(0))
 
 const state: WarmState = {}
-const idleMs = 180_000
+const idleMs = 300_000
 let idleTimer: ReturnType<typeof setTimeout> | undefined
 let closing = false
 let busy = false
@@ -39,9 +39,10 @@ armIdle()
 
 type Request = {
   id: string
-  source: string
-  destination: string
-  story: string
+  op?: string
+  source?: string
+  destination?: string
+  story?: string
   options?: Options
   skipInstall?: boolean
   timings?: boolean
@@ -61,11 +62,18 @@ for await (const line of rl) {
   } catch {
     continue
   }
+  if (req.op === 'ping') {
+    if (idleTimer) clearTimeout(idleTimer)
+    send({ id: req.id, ok: true, result: { pong: true } })
+    if (!closing && !process.stdin.readableEnded) armIdle()
+    continue
+  }
   busy = true
   if (idleTimer) clearTimeout(idleTimer)
   startTimings(Boolean(req.timings))
   try {
-    const result = await build(req.source, req.destination, req.story, req.options ?? {}, {
+    if (state.vendorPending) await state.vendorPending
+    const result = await build(req.source!, req.destination!, req.story!, req.options ?? {}, {
       skipInstall: req.skipInstall,
       state,
       changes: req.changes,

@@ -124,8 +124,8 @@ function delay() {
   if (document.hidden) return server ? 60_000 : 15_000
   if (error.value || current?.worker?.online === false) return 4000
   if (current?.refresh?.status === 'building' || current?.implementation?.status === 'verifying' || current?.revisions.some(r=>r.status === 'building') ||
-      (current?.connected || current?.autoDelivery) && current.events.some(e=>e.status !== 'acted')) return 1200
-  return Math.min(8000,1200 * 2 ** Math.min(idle,3))
+      (current?.connected || current?.autoDelivery) && current.events.some(e=>e.status !== 'acted')) return 350
+  return Math.min(8000, 1200 * 2 ** Math.min(idle, 3))
 }
 
 function disconnect(reason = '') {

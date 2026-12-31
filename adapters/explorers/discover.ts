@@ -1,5 +1,5 @@
-import { readdir, readFile, realpath } from 'node:fs/promises'
-import { basename, join, relative } from 'node:path'
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export const starters = ['react', 'react-ui-sdk', 'vue', 'vue-ui-sdk', 'static'] as const
@@ -31,49 +31,268 @@ export type Package = {
 }
 const ignored = new Set(['node_modules','coverage','dist','build','target','storybook-static','histoire-dist','__snapshots__','vendor','cache','out'])
 const story = /\.(?:stories|story)\.(?:[mc]?[jt]sx?|vue|mdx)$/
-const component = /\.(?:[jt]sx|vue)$/
 const histoire = /^histoire\.config\.[cm]?[jt]s$/
 const tool = /^(react|react-dom|vue|storybook|histoire|@storybook\/(?:react|vue3)(?:-vite)?|@histoire\/plugin-(?:vue|react)|vite|typescript|vitest|jest|playwright|@playwright\/test)$/
-const instruction = /^(AGENTS\.md|CLAUDE\.md|CONTRIBUTING\.md|README\.md|CODEOWNERS|\.editorconfig)$/
+const instructions = new Set(['AGENTS.md','CLAUDE.md','CONTRIBUTING.md','README.md','CODEOWNERS','.editorconfig'])
+const moduleExts = new Set(['js','jsx','ts','tsx','mjs','mjsx','mts','mtsx','cjs','cjsx','cts','ctsx','vue','css','scss','less'])
+const testFile = /\.(test|spec)\.[mc]?[jt]sx?$/
+const testDot = /\.(?:test|spec)\./
+const explorerDev = /^(?:histoire|storybook)\b/
+const semver = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/
+const lockPriority = new Map<string,number>([
+  ['bun.lock', 0],
+  ['bun.lockb', 1],
+  ['pnpm-lock.yaml', 2],
+  ['yarn.lock', 3],
+  ['npm-shrinkwrap.json', 4],
+  ['package-lock.json', 5],
+])
+
+function hasPackagesObject(source: string): boolean {
+  let start = 0
+  while (start < source.length && source.charCodeAt(start) <= 32) start++
+  if (source.charCodeAt(start) !== 123) return false
+  let end = source.length - 1
+  while (end > start && source.charCodeAt(end) <= 32) end--
+  if (source.charCodeAt(end) !== 125) return false
+  let pos = source.indexOf('"packages"', start)
+  while (pos !== -1) {
+    let i = pos + 10
+    while (i < source.length && source.charCodeAt(i) <= 32) i++
+    if (source.charCodeAt(i) === 58) {
+      i++
+      while (i < source.length && source.charCodeAt(i) <= 32) i++
+      if (source.charCodeAt(i) === 123) return true
+    }
+    pos = source.indexOf('"packages"', pos + 10)
+  }
+  return false
+}
+
+// Fast ASCII collation table matching en-US String.prototype.localeCompare without
+// triggering cold ICU table initialization on ASCII filenames.
+const primaryWeight = new Uint8Array(128)
+{
+  for (let i = 0; i < 32; i++) primaryWeight[i] = i
+  const order = ' _-,;:!?.\'"()[]{}@*/\\&#%`^+<=>|~$0123456789'
+  let w = 32
+  for (let i = 0; i < order.length; i++) primaryWeight[order.charCodeAt(i)] = w++
+  for (let i = 0; i < 26; i++) {
+    primaryWeight[97 + i] = w
+    primaryWeight[65 + i] = w
+    w++
+  }
+  primaryWeight[127] = w
+}
+
+function compareNames(a: string, b: string): number {
+  const len = Math.min(a.length, b.length)
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i), cb = b.charCodeAt(i)
+    if (ca >= 128 || cb >= 128) return a.localeCompare(b)
+    const diff = primaryWeight[ca] - primaryWeight[cb]
+    if (diff !== 0) return diff
+  }
+  if (a.length !== b.length) {
+    const longer = a.length > b.length ? a : b
+    if (longer.charCodeAt(len) >= 128) return a.localeCompare(b)
+    return a.length - b.length
+  }
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i), cb = b.charCodeAt(i)
+    if (ca !== cb) return cb - ca
+  }
+  return 0
+}
+
+function extractObjectVersion(source: string, objStart: number): { version: string | undefined; truncated: boolean } {
+  let i = objStart + 1, depth = 1
+  const len = source.length
+  let version: string | undefined
+  while (i < len && depth > 0) {
+    const ch = source.charCodeAt(i)
+    if (ch === 34) {
+      const start = i + 1
+      let escaped = false
+      i++
+      while (i < len) {
+        const c = source.charCodeAt(i)
+        if (c === 92) { escaped = true; i += 2; continue }
+        if (c === 34) break
+        i++
+      }
+      const key = depth === 1 && !escaped ? source.slice(start, i) : ''
+      i++
+      if (depth === 1 && key === 'version') {
+        while (i < len && source.charCodeAt(i) <= 32) i++
+        if (source.charCodeAt(i) === 58) {
+          i++
+          while (i < len && source.charCodeAt(i) <= 32) i++
+          if (source.charCodeAt(i) === 34) {
+            const vStart = i + 1
+            let vEscaped = false
+            i++
+            while (i < len) {
+              const c = source.charCodeAt(i)
+              if (c === 92) { vEscaped = true; i += 2; continue }
+              if (c === 34) break
+              i++
+            }
+            const raw = source.slice(vStart, i)
+            if (!vEscaped) version = raw
+            else {
+              try { version = JSON.parse('"' + raw + '"') } catch { version = undefined }
+            }
+          } else {
+            version = undefined
+          }
+        }
+      }
+      continue
+    }
+    if (ch === 123 || ch === 91) depth++
+    else if (ch === 125 || ch === 93) depth--
+    i++
+  }
+  return { version, truncated: depth !== 0 }
+}
+
+function scanNpmToolEntries(source: string, name: string): { entries: Map<string, string | undefined>; ambiguous: boolean } {
+  const entries = new Map<string, string | undefined>()
+  const needle = 'node_modules/' + name + '"'
+  let pos = 0
+  while ((pos = source.indexOf(needle, pos)) !== -1) {
+    const prev = pos > 0 ? source.charCodeAt(pos - 1) : 0
+    if (prev === 34 || prev === 47) {
+      let kStart = prev === 34 ? pos : pos - 1
+      let hasEscape = false
+      if (prev === 47) {
+        while (kStart > 0) {
+          const c = source.charCodeAt(kStart - 1)
+          if (c === 34 || c === 10) break
+          if (c === 92) hasEscape = true
+          kStart--
+        }
+      }
+      if (hasEscape) return { entries, ambiguous: true }
+      if (kStart > 0 && source.charCodeAt(kStart - 1) === 34) {
+        const key = source.slice(kStart, pos + needle.length - 1)
+        let after = pos + needle.length
+        while (after < source.length && source.charCodeAt(after) <= 32) after++
+        if (source.charCodeAt(after) === 58) {
+          after++
+          while (after < source.length && source.charCodeAt(after) <= 32) after++
+          const next = source.charCodeAt(after)
+          if (next === 123) {
+            const extracted = extractObjectVersion(source, after)
+            if (extracted.truncated) return { entries, ambiguous: true }
+            entries.set(key, extracted.version)
+          } else if (next !== 110) { // not 'null'
+            entries.set(key, undefined)
+          }
+        }
+      }
+    }
+    pos += needle.length
+  }
+  return { entries, ambiguous: false }
+}
 
 // Lockfiles describe the resolution, while package.json only declares ranges.
 // Never load the target's installation or resolve a package manager plugin.
-type Lock = {file:string; version:(pkg:Package,name:string)=>unknown}
-async function lockfile(root:string,dir:string,file:string):Promise<Lock> {
-  const path = join(dir,file)
-  const lock:Lock = {file:relative(root,path),version:()=>undefined}
-  if (file==='bun.lockb') return lock
-  const source = await readFile(path,'utf8')
-  if (file==='yarn.lock' || file==='pnpm-lock.yaml') {
-    // Report only unambiguous exact resolutions in the common text formats.
-    const versions = new Map<string,Set<string>>()
-    const pattern = file==='yarn.lock'
-      ? /^["']?(@?[^@\s"']+)@[^\n]+:\s*\n\s+version:?\s+["']?([\w.+-]+)/gm
-      : /^  ["']?\/?(@?[^@\s"']+)@(\d+\.\d+\.\d+[\w.+-]*)[("':]/gm
-    for (const [,name,version] of source.matchAll(pattern)) {
-      if (!tool.test(name)) continue
-      if (!versions.has(name)) versions.set(name,new Set())
-      versions.get(name)!.add(version)
-    }
-    lock.version = (_,name) => versions.get(name)?.size===1 ? versions.get(name)?.values().next().value : undefined
-    return lock
-  }
-  try {
-    if (file==='bun.lock') {
-      // Bun emits JSON with trailing commas. Leave commas in strings intact.
-      const {packages} = JSON.parse(source.replace(/("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])/g,'$1'))
-      lock.version = (pkg,name) => {
-        const row = packages?.[pkg.name+'/'+name] ?? packages?.[name]
-        const ref = Array.isArray(row) ? row[0] : null
-        if (typeof ref==='string' && ref.startsWith(name+'@')) return ref.slice(name.length+1)
+type Lock = { file: string; version: (pkg: Package, name: string) => unknown }
+
+function createLock(dir: string, dirRel: string, file: string): Lock {
+  const relFile = dirRel ? dirRel + '/' + file : file
+  if (file === 'bun.lockb') return { file: relFile, version: () => undefined }
+
+  let resolver: ((pkg: Package, name: string) => unknown) | undefined
+  const init = (): (pkg: Package, name: string) => unknown => {
+    const source = readFileSync(join(dir, file), 'utf8')
+    if (file === 'yarn.lock' || file === 'pnpm-lock.yaml') {
+      // Report only unambiguous exact resolutions in the common text formats.
+      const versions = new Map<string, Set<string>>()
+      const pattern = file === 'yarn.lock'
+        ? /^["']?(@?[^@\s"']+)@[^\n]+:\s*\n\s+version:?\s+["']?([\w.+-]+)/gm
+        : /^  ["']?\/?(@?[^@\s"']+)@(\d+\.\d+\.\d+[\w.+-]*)[("':]/gm
+      for (const [, name, version] of source.matchAll(pattern)) {
+        if (!tool.test(name)) continue
+        let set = versions.get(name)
+        if (!set) versions.set(name, set = new Set())
+        set.add(version)
       }
-    } else {
-      const {packages,dependencies} = JSON.parse(source)
-      lock.version = (pkg,name) => (packages?.[join(relative(dir,join(root,pkg.path)),'node_modules',name)]
-        ?? packages?.['node_modules/'+name] ?? dependencies?.[name])?.version
+      return (_, name) => {
+        const set = versions.get(name)
+        return set?.size === 1 ? set.values().next().value : undefined
+      }
     }
-  } catch { /* An unreadable resolution is not an installed version. */ }
-  return lock
+    if (file === 'bun.lock') {
+      try {
+        // Bun emits JSON with trailing commas. Leave commas in strings intact.
+        const { packages } = JSON.parse(source.replace(/("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])/g, '$1'))
+        return (pkg, name) => {
+          const row = packages?.[pkg.name + '/' + name] ?? packages?.[name]
+          const ref = Array.isArray(row) ? row[0] : null
+          if (typeof ref === 'string' && ref.startsWith(name + '@')) return ref.slice(name.length + 1)
+        }
+      } catch {
+        return () => undefined
+      }
+    }
+
+    // package-lock.json / npm-shrinkwrap.json: targeted scan of only requested
+    // tool keys avoids full JSON.parse() on multi-megabyte lockfiles.
+    let parsedJson: { packages?: Record<string, { version?: unknown }>; dependencies?: Record<string, { version?: unknown }> } | null | undefined
+    const parseFull = () => {
+      if (parsedJson !== undefined) return parsedJson
+      try { parsedJson = JSON.parse(source) }
+      catch { parsedJson = null }
+      return parsedJson
+    }
+    const useTargetedScan = source.length >= 32768 && hasPackagesObject(source)
+    let hasDepsKey: boolean | undefined
+    const toolCache = new Map<string, Map<string, string | undefined>>()
+
+    const keyFor = (pkg: Package, name: string) => {
+      const pkgRel = pkg.path === '.' ? '' : pkg.path
+      const fromLock = !dirRel ? pkgRel : pkgRel === dirRel ? '' : pkgRel.slice(dirRel.length + 1)
+      return fromLock ? fromLock + '/node_modules/' + name : 'node_modules/' + name
+    }
+
+    const fullLookup = (pkg: Package, name: string) => {
+      const doc = parseFull()
+      if (!doc) return undefined
+      return (doc.packages?.[keyFor(pkg, name)] ?? doc.packages?.['node_modules/' + name] ?? doc.dependencies?.[name])?.version
+    }
+
+    if (!useTargetedScan) return fullLookup
+
+    return (pkg, name) => {
+      if (parsedJson !== undefined) return fullLookup(pkg, name)
+      let entries = toolCache.get(name)
+      if (!entries) {
+        const scanned = scanNpmToolEntries(source, name)
+        if (scanned.ambiguous) return fullLookup(pkg, name)
+        entries = scanned.entries
+        toolCache.set(name, entries)
+      }
+      const scoped = keyFor(pkg, name)
+      if (entries.has(scoped)) return entries.get(scoped)
+      const hoisted = 'node_modules/' + name
+      if (entries.has(hoisted)) return entries.get(hoisted)
+      hasDepsKey ??= source.includes('"dependencies"')
+      if (hasDepsKey) return fullLookup(pkg, name)
+      return undefined
+    }
+  }
+
+  return {
+    file: relFile,
+    version(pkg, name) {
+      resolver ??= init()
+      return resolver(pkg, name)
+    },
+  }
 }
 
 function publicEntries(exports: unknown): Pick<Package,'exports'|'excludedExports'> {
@@ -91,81 +310,160 @@ function publicEntries(exports: unknown): Pick<Package,'exports'|'excludedExport
 // Pure file discovery. Do not execute package managers, load Vite or follow
 // symlinks during pre-trust inspection. Keep package ownership explicit.
 export async function discover(checkout: string, indexModules = false) {
-  const root = await realpath(checkout)
+  const root = realpathSync(checkout)
   const packages: Package[] = []
-  async function visit(dir: string, owner?: Package, lock?:Lock) {
-    const entries = (await readdir(dir, { withFileTypes: true })).sort((a,b) => a.name.localeCompare(b.name))
-    const files = entries.filter(e => e.isFile()).map(e => e.name)
-    const hasPackage = files.includes('package.json')
-    const storybook = entries.some(e => e.isDirectory() && e.name === '.storybook')
-    const config = files.find(f => histoire.test(f))
-    const local = ['bun.lock','bun.lockb','pnpm-lock.yaml','yarn.lock','npm-shrinkwrap.json','package-lock.json'].find(f=>files.includes(f))
-    if (local) lock = await lockfile(root,dir,local)
+
+  function visit(dir: string, dirRel: string, ownerRel: string, owner?: Package, lock?: Lock) {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => compareNames(a.name, b.name))
+    let hasPackage = false
+    let hasIndexHtml = false
+    let storybook = false
+    let config: string | undefined
+    let local: string | undefined
+    let bestPrio = 99
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]
+      const name = e.name
+      if (e.isDirectory()) {
+        if (name === '.storybook') storybook = true
+      } else if (e.isFile()) {
+        if (name === 'package.json') hasPackage = true
+        else if (name === 'index.html') hasIndexHtml = true
+        if (!config && histoire.test(name)) config = name
+        const prio = lockPriority.get(name)
+        if (prio !== undefined && prio < bestPrio) {
+          bestPrio = prio
+          local = name
+        }
+      }
+    }
+
+    if (local) lock = createLock(dir, dirRel, local)
+
     // Explorer roots are selectable preview targets. For impact analysis only
     // manifests create package owners, matching the write-scope validator.
     if (dir === root || hasPackage || (!indexModules && (storybook || config))) {
-      const pkg = hasPackage ? JSON.parse(await readFile(join(dir,'package.json'),'utf8')) : {}
-      const runtime = {...pkg.dependencies,...pkg.optionalDependencies,...pkg.peerDependencies}
-      const deps = {...runtime,...pkg.devDependencies}
+      const pkg = hasPackage ? JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) : {}
+      const runtime = { ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies }
+      const deps = { ...runtime, ...pkg.devDependencies }
       const workspace = pkg.workspaces?.packages ?? pkg.workspaces
       const framework: Framework = deps.vue && !deps.react ? 'vue' : deps.react && !deps.vue ? 'react'
         : deps['@storybook/vue3-vite'] ? 'vue' : deps['@storybook/react-vite'] ? 'react'
-        : !hasPackage && files.includes('index.html') ? 'static' : 'unknown'
+        : !hasPackage && hasIndexHtml ? 'static' : 'unknown'
       const explorers: Explorer[] = []
       if (storybook) explorers.push('storybook')
       if (config) explorers.push('histoire')
       const publishesLibrary = pkg.main || pkg.module || pkg.exports
-      const application = files.includes('index.html') ||
-        (!publishesLibrary && !!pkg.scripts?.build && !!pkg.scripts?.dev && !/^(?:histoire|storybook)\b/.test(pkg.scripts.dev))
-      owner = {
-        path: relative(root,dir) || '.', name: typeof pkg.name === 'string' ? pkg.name : basename(dir),
-        framework, explorers, application, stories: [], components: [],
-        uiSdk: !!(deps['@ui-sdk/core'] || deps['@ui-sdk/react'] || deps['@ui-sdk/vue']), config,
-        manifest:hasPackage ? relative(root,join(dir,'package.json')) : undefined,
-        versions:Object.fromEntries(Object.entries(deps).filter(([key,value]) => tool.test(key) && typeof value === 'string')) as Record<string,string>,
-        lockfile:lock?.file, lockedVersions:{},
-        scripts:Object.keys(pkg.scripts ?? {}).sort(),
-        dependencies:Object.keys(runtime).sort(), development:Object.keys(pkg.devDependencies ?? {}).sort(),
-        ...publicEntries(pkg.exports), workspaces:Array.isArray(workspace) ? workspace.filter(x => typeof x === 'string') : [],
-        instructions:[], tests:[], modules:indexModules ? [] : undefined,
+      const application = hasIndexHtml ||
+        (!publishesLibrary && !!pkg.scripts?.build && !!pkg.scripts?.dev && !explorerDev.test(pkg.scripts.dev))
+      const versions: Record<string, string> = {}
+      let hasVersions = false
+      for (const key in deps) {
+        const value = deps[key]
+        if (tool.test(key) && typeof value === 'string') {
+          versions[key] = value
+          hasVersions = true
+        }
       }
-      for (const name of Object.keys(owner.versions)) {
-        const version = lock?.version(owner,name)
-        if (typeof version==='string' && /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(version)) owner.lockedVersions[name] = version
+      owner = {
+        path: dirRel || '.',
+        name: typeof pkg.name === 'string' ? pkg.name : basename(dir),
+        framework,
+        explorers,
+        application,
+        stories: [],
+        components: [],
+        uiSdk: !!(deps['@ui-sdk/core'] || deps['@ui-sdk/react'] || deps['@ui-sdk/vue']),
+        config,
+        manifest: hasPackage ? (dirRel ? dirRel + '/package.json' : 'package.json') : undefined,
+        versions,
+        lockfile: lock?.file,
+        lockedVersions: {},
+        scripts: Object.keys(pkg.scripts ?? {}).sort(),
+        dependencies: Object.keys(runtime).sort(),
+        development: Object.keys(pkg.devDependencies ?? {}).sort(),
+        ...publicEntries(pkg.exports),
+        workspaces: Array.isArray(workspace) ? workspace.filter((x: unknown) => typeof x === 'string') : [],
+        instructions: [],
+        tests: [],
+        modules: indexModules ? [] : undefined,
+      }
+      if (hasVersions && lock) {
+        for (const name in versions) {
+          const version = lock.version(owner, name)
+          if (typeof version === 'string' && semver.test(version)) owner.lockedVersions[name] = version
+        }
       }
       packages.push(owner)
+      ownerRel = ''
     } else if (owner) {
       if (storybook && !owner.explorers.includes('storybook')) owner.explorers.push('storybook')
       if (config && !owner.explorers.includes('histoire')) owner.explorers.push('histoire')
     }
+
     if (!owner) return
-    for (const entry of entries) {
-      const nested = join(dir,entry.name)
-      if (entry.isDirectory() && !entry.name.startsWith('.') && !ignored.has(entry.name)) {
-        await visit(nested,owner,lock)
-      } else if (entry.isDirectory() && entry.name==='.github') {
-        if ((await readdir(nested,{withFileTypes:true})).some(e=>e.isFile() && e.name==='CODEOWNERS'))
-          owner.instructions.push(relative(join(root,owner.path),join(nested,'CODEOWNERS')))
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      const name = entry.name
+      if (entry.isDirectory()) {
+        if (name.charCodeAt(0) !== 46) {
+          if (!ignored.has(name)) {
+            visit(
+              join(dir, name),
+              dirRel ? dirRel + '/' + name : name,
+              ownerRel ? ownerRel + '/' + name : name,
+              owner,
+              lock,
+            )
+          }
+        } else if (name === '.github') {
+          try {
+            if (lstatSync(join(dir, '.github', 'CODEOWNERS')).isFile()) {
+              owner.instructions.push(ownerRel ? ownerRel + '/.github/CODEOWNERS' : '.github/CODEOWNERS')
+            }
+          } catch { /* CODEOWNERS absent */ }
+        }
       } else if (entry.isFile()) {
-        const path = relative(join(root,owner.path),nested)
-        if (/\.(?:[mc]?[jt]sx?|vue|css|scss|less)$/.test(path)) owner.modules?.push(path)
-        if (instruction.test(entry.name)) owner.instructions.push(path)
-        if (/\.(test|spec)\.[mc]?[jt]sx?$/.test(entry.name)) owner.tests.push(path)
-        if (story.test(entry.name)) owner.stories.push(path)
-        else if (component.test(entry.name) && !/\.(?:test|spec)\./.test(entry.name)) owner.components.push(path)
+        const path = ownerRel ? ownerRel + '/' + name : name
+        if (instructions.has(name)) owner.instructions.push(path)
+        const lastDot = name.lastIndexOf('.')
+        if (lastDot !== -1) {
+          const ext = name.slice(lastDot + 1)
+          if (indexModules && moduleExts.has(ext)) owner.modules!.push(path)
+          const hasMultiDot = name.indexOf('.') !== lastDot
+          if (hasMultiDot) {
+            if (testFile.test(name)) owner.tests.push(path)
+            if (story.test(name)) owner.stories.push(path)
+            else if ((ext === 'tsx' || ext === 'jsx' || ext === 'vue') && !testDot.test(name)) owner.components.push(path)
+          } else if (ext === 'tsx' || ext === 'jsx' || ext === 'vue') {
+            owner.components.push(path)
+          }
+        }
       }
     }
   }
-  await visit(root)
+
+  visit(root, '', '')
+
   for (const pkg of packages) {
     if (pkg.framework === 'unknown') {
-      const files = pkg.components.concat(pkg.stories)
-      const vue = files.some(f => f.endsWith('.vue'))
-      const react = files.some(f => /\.[jt]sx$/.test(f))
+      let vue = false, react = false
+      for (const f of pkg.components) {
+        if (f.endsWith('.vue')) vue = true
+        else if (f.endsWith('.jsx') || f.endsWith('.tsx')) react = true
+      }
+      for (const f of pkg.stories) {
+        if (f.endsWith('.vue')) vue = true
+        else if (f.endsWith('.jsx') || f.endsWith('.tsx')) react = true
+      }
       if (vue !== react) pkg.framework = vue ? 'vue' : 'react'
       else if (!vue && pkg.application) pkg.framework = 'static'
     }
-    if (!pkg.explorers.length && pkg.components.length && ['vue','react'].includes(pkg.framework)) pkg.explorers.push('temporary')
+    if (!pkg.explorers.length && pkg.components.length && (pkg.framework === 'vue' || pkg.framework === 'react')) {
+      pkg.explorers.push('temporary')
+    }
     if (pkg.application) pkg.explorers.push('app')
   }
   return { packages, starters }
