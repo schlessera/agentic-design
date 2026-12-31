@@ -15,13 +15,18 @@ const CONFIRM_LOCK: &str = "Confirm a direction using design lock";
 pub(super) const OPERATIONS: &[Operation] = &[
     Operation::task("round.reserve", |r, task| {
         r.service.jobs.warmup();
-        rounds::reserve(
+        let res = rounds::reserve(
             r.store(),
             &task.id,
             arg(r.input, "eventId")?,
             r.claim(),
             r.input,
-        )
+        )?;
+        let slot_count = res["slots"].as_array().map_or(0, Vec::len);
+        if slot_count > 1 {
+            r.service.jobs.warmup_slots(r.store(), task, slot_count);
+        }
+        Ok(res)
     }),
     Operation::task("preview.build", build),
     Operation::task("job.cancel", cancel),

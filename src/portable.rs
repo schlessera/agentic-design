@@ -1,6 +1,7 @@
 //! Export only reviewed static previews to a paired workspace. Session ZIPs
 //! additionally contain feedback, evidence and source changes and stay private.
 use crate::logs::process::LoggedCommand;
+use crate::render_pool::RenderPool;
 use crate::status::{CaseStatus, EventStatus, RevisionStatus};
 use crate::{
     model::{Case, Event, Revision, Task, arg, id},
@@ -12,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    fs,
+    collections::{BTreeSet, HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -98,6 +101,937 @@ else:
         if session: z.writestr('checksums.json', json.dumps(hashes))
 "#;
 
+const ZIP_LIMIT: u64 = 512 * 1024 * 1024;
+const ZIP_FILE_LIMIT: u64 = 128 * 1024 * 1024;
+const ZIP_MAX_ENTRIES: usize = 20_000;
+const ZIP_MAX_DEPTH: usize = 64;
+const ZIP_MAX_NAME_LEN: usize = 2048;
+const ZIP_DOS_TIME: u16 = 0x0000;
+const ZIP_DOS_DATE: u16 = 0x0021; // 1980-01-01
+const ZIP_SMALL_FILE_LIMIT: u64 = 4 * 1024 * 1024;
+const ZIP_INMEM_ARCHIVE_LIMIT: u64 = 64 * 1024 * 1024;
+
+// Standard IEEE 802.3 CRC-32 slice-by-4 lookup table (reflected polynomial 0xEDB88320).
+const CRC32_TABLE: [[u32; 256]; 4] = {
+    let mut t = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 256 {
+        t[1][i] = (t[0][i] >> 8) ^ t[0][(t[0][i] & 0xFF) as usize];
+        t[2][i] = (t[1][i] >> 8) ^ t[0][(t[1][i] & 0xFF) as usize];
+        t[3][i] = (t[2][i] >> 8) ^ t[0][(t[2][i] & 0xFF) as usize];
+        i += 1;
+    }
+    t
+};
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    let (chunks, rem) = data.as_chunks::<4>();
+    for chunk in chunks {
+        let w = u32::from_le_bytes(*chunk) ^ crc;
+        crc = CRC32_TABLE[3][(w & 0xFF) as usize]
+            ^ CRC32_TABLE[2][((w >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLE[1][((w >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLE[0][((w >> 24) & 0xFF) as usize];
+    }
+    for &b in rem {
+        crc = CRC32_TABLE[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0, data)
+}
+
+fn check_zip_path(
+    name: &str,
+    length: u64,
+    total_size: &mut u64,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    *total_size = total_size.saturating_add(length);
+    let parts: Vec<&str> = name.split('/').collect();
+    let key = name.to_ascii_lowercase();
+    if parts.len() > ZIP_MAX_DEPTH
+        || name.len() > ZIP_MAX_NAME_LEN
+        || parts.iter().any(|p| matches!(*p, "" | "." | ".."))
+        || name.bytes().any(|b| b < 32 || b == b'\\' || b == b':')
+        || seen.contains(&key)
+    {
+        bail!("Unsafe or duplicate ZIP path '{name}'");
+    }
+    seen.insert(key);
+    if seen.len() > ZIP_MAX_ENTRIES || *total_size > ZIP_LIMIT || length > ZIP_FILE_LIMIT {
+        bail!("ZIP exceeds file count or size limits");
+    }
+    Ok(())
+}
+
+struct PackEntry {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    mode: u32,
+    dev: u64,
+    ino: u64,
+}
+
+struct CdRecord {
+    name: String,
+    crc: u32,
+    size: u32,
+    external_attr: u32,
+    local_offset: u32,
+}
+
+fn walk_zip_pack_dir(root: &Path, dir: &Path, entries: &mut Vec<PackEntry>) -> Result<Option<()>> {
+    let mut children: Vec<_> = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    children.sort_by_key(|e| e.file_name());
+    for entry in children {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            bail!("Links are unsupported in static bundles");
+        }
+        let Some(rel_str) = path.strip_prefix(root)?.to_str() else {
+            return Ok(None);
+        };
+        if !rel_str.is_ascii() {
+            return Ok(None);
+        }
+        if ft.is_dir() {
+            if walk_zip_pack_dir(root, &path, entries)?.is_none() {
+                return Ok(None);
+            }
+        } else if ft.is_file() {
+            let name = rel_str.to_owned();
+            entries.push(PackEntry {
+                path,
+                name,
+                size: meta.len(),
+                mode: (meta.mode() & 0xFFFF) | 0o100000,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            });
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some(()))
+}
+
+fn write_local_header<W: Write>(
+    writer: &mut W,
+    name: &[u8],
+    crc: u32,
+    size: u32,
+) -> std::io::Result<()> {
+    let mut hdr = [0u8; 30];
+    hdr[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+    hdr[4..6].copy_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+    hdr[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags
+    hdr[8..10].copy_from_slice(&0u16.to_le_bytes()); // method: ZIP_STORED
+    hdr[10..12].copy_from_slice(&ZIP_DOS_TIME.to_le_bytes());
+    hdr[12..14].copy_from_slice(&ZIP_DOS_DATE.to_le_bytes());
+    hdr[14..18].copy_from_slice(&crc.to_le_bytes());
+    hdr[18..22].copy_from_slice(&size.to_le_bytes());
+    hdr[22..26].copy_from_slice(&size.to_le_bytes());
+    hdr[26..28].copy_from_slice(&(name.len() as u16).to_le_bytes());
+    hdr[28..30].copy_from_slice(&0u16.to_le_bytes()); // extra len
+    writer.write_all(&hdr)?;
+    writer.write_all(name)
+}
+
+fn write_cd_and_eocd<W: Write>(
+    writer: &mut W,
+    records: &[CdRecord],
+    cd_offset: u32,
+) -> std::io::Result<()> {
+    let mut cd_size: u64 = 0;
+    for rec in records {
+        let name = rec.name.as_bytes();
+        let mut hdr = [0u8; 46];
+        hdr[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+        hdr[4..6].copy_from_slice(&((3u16 << 8) | 20u16).to_le_bytes()); // UNIX, 2.0
+        hdr[6..8].copy_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        hdr[8..10].copy_from_slice(&0u16.to_le_bytes()); // flags
+        hdr[10..12].copy_from_slice(&0u16.to_le_bytes()); // method: ZIP_STORED
+        hdr[12..14].copy_from_slice(&ZIP_DOS_TIME.to_le_bytes());
+        hdr[14..16].copy_from_slice(&ZIP_DOS_DATE.to_le_bytes());
+        hdr[16..20].copy_from_slice(&rec.crc.to_le_bytes());
+        hdr[20..24].copy_from_slice(&rec.size.to_le_bytes());
+        hdr[24..28].copy_from_slice(&rec.size.to_le_bytes());
+        hdr[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        hdr[30..32].copy_from_slice(&0u16.to_le_bytes()); // extra len
+        hdr[32..34].copy_from_slice(&0u16.to_le_bytes()); // comment len
+        hdr[34..36].copy_from_slice(&0u16.to_le_bytes()); // disk start
+        hdr[36..38].copy_from_slice(&0u16.to_le_bytes()); // internal attr
+        hdr[38..42].copy_from_slice(&rec.external_attr.to_le_bytes());
+        hdr[42..46].copy_from_slice(&rec.local_offset.to_le_bytes());
+        writer.write_all(&hdr)?;
+        writer.write_all(name)?;
+        cd_size += 46 + name.len() as u64;
+    }
+    let count = records.len() as u16;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd[4..6].copy_from_slice(&0u16.to_le_bytes());
+    eocd[6..8].copy_from_slice(&0u16.to_le_bytes());
+    eocd[8..10].copy_from_slice(&count.to_le_bytes());
+    eocd[10..12].copy_from_slice(&count.to_le_bytes());
+    eocd[12..16].copy_from_slice(&(cd_size as u32).to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+    eocd[20..22].copy_from_slice(&0u16.to_le_bytes());
+    writer.write_all(&eocd)
+}
+
+fn zip_pack_native(dir: &Path, archive: &Path, session: bool) -> Result<Option<()>> {
+    let mut entries = Vec::new();
+    if walk_zip_pack_dir(dir, dir, &mut entries)?.is_none() {
+        return Ok(None);
+    }
+    // Sort by path components matching Python's `sorted(root.rglob('*'))`.
+    entries.sort_by(|a, b| a.name.split('/').cmp(b.name.split('/')));
+    let mut total_size = 0u64;
+    let mut seen = HashSet::with_capacity(entries.len());
+    for entry in &entries {
+        check_zip_path(&entry.name, entry.size, &mut total_size, &mut seen)?;
+    }
+
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(archive)?;
+    let write_res = zip_pack_write(file, &entries, session);
+    if write_res.is_err() {
+        let _ = fs::remove_file(archive);
+    }
+    write_res?;
+    Ok(Some(()))
+}
+
+type EntryDigest = (u32, Option<String>);
+
+fn zip_pack_write(file: File, entries: &[PackEntry], session: bool) -> Result<()> {
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut records = Vec::with_capacity(entries.len() + usize::from(session));
+    let mut hashes: HashMap<String, String> = HashMap::new();
+    // Multi-revision session exports hardlink identical preview/vendor files across
+    // revisions. Deduplicating CRC-32 and SHA-256 by (dev, ino, size) preserves exact
+    // ZIP payloads and checksums while skipping redundant hashing work.
+    let mut digest_cache: HashMap<(u64, u64, u64), EntryDigest> = HashMap::new();
+    let mut offset: u64 = 0;
+    let mut written_data: u64 = 0;
+    let mut reusable_buf = Vec::new();
+    let mut stream_buf = [0u8; 65536];
+
+    let use_parallel = entries.len() >= 16;
+    let mut idx = 0;
+    while idx < entries.len() {
+        if use_parallel && entries[idx].size <= ZIP_SMALL_FILE_LIMIT {
+            // Collect a bounded batch (<= 32 files and <= 16 MiB) of small files
+            // so reading, CRC-32, and SHA-256 run in parallel without unbounded RAM.
+            let batch_start = idx;
+            let mut batch_bytes = 0u64;
+            while idx < entries.len()
+                && idx - batch_start < 32
+                && entries[idx].size <= ZIP_SMALL_FILE_LIMIT
+                && (idx == batch_start || batch_bytes + entries[idx].size <= 16 * 1024 * 1024)
+            {
+                batch_bytes += entries[idx].size;
+                idx += 1;
+            }
+            let batch = &entries[batch_start..idx];
+            // Check which entries already have a cached digest or duplicate an earlier
+            // hardlinked file in the same batch so each unique inode is hashed once.
+            let mut seen_in_batch: HashSet<(u64, u64, u64)> = HashSet::with_capacity(batch.len());
+            let batch_plan: Vec<(&PackEntry, Option<EntryDigest>, bool)> = batch
+                .iter()
+                .map(|e| {
+                    let key = (e.dev, e.ino, e.size);
+                    let need_digest = session && e.name != "checksums.json";
+                    if let Some((crc, dig)) = digest_cache.get(&key)
+                        && (!need_digest || dig.is_some())
+                    {
+                        (e, Some((*crc, dig.clone())), false)
+                    } else {
+                        let first = seen_in_batch.insert(key);
+                        (e, None, first)
+                    }
+                })
+                .collect();
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 4)
+                .min(batch.len());
+            type SmallEntryResult = Result<(Vec<u8>, Option<EntryDigest>)>;
+            let mut prepared: Vec<SmallEntryResult> = Vec::with_capacity(batch.len());
+            if workers > 1 && batch.len() >= 4 {
+                let chunk_size = batch_plan.len().div_ceil(workers);
+                let chunk_results: Vec<Vec<SmallEntryResult>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch_plan
+                        .chunks(chunk_size)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                chunk
+                                    .iter()
+                                    .map(|(e, cached, compute)| {
+                                        read_and_maybe_digest_small(
+                                            e,
+                                            session,
+                                            cached.as_ref(),
+                                            *compute,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("zip pack worker panicked"))
+                        .collect()
+                });
+                for chunk in chunk_results {
+                    prepared.extend(chunk);
+                }
+            } else {
+                for (e, cached, compute) in &batch_plan {
+                    prepared.push(read_and_maybe_digest_small(
+                        e,
+                        session,
+                        cached.as_ref(),
+                        *compute,
+                    ));
+                }
+            }
+            for (entry, res) in batch.iter().zip(prepared) {
+                let (data, computed) = res?;
+                let actual_len = data.len() as u64;
+                written_data = written_data.saturating_add(actual_len);
+                ensure!(
+                    actual_len <= ZIP_FILE_LIMIT && written_data <= ZIP_LIMIT,
+                    "ZIP exceeds file count or size limits"
+                );
+                let key = (entry.dev, entry.ino, entry.size);
+                let need_digest = session && entry.name != "checksums.json";
+                let (crc, digest) = if let Some((c, d)) = computed {
+                    if actual_len == entry.size {
+                        digest_cache.insert(key, (c, d.clone()));
+                    }
+                    (c, d)
+                } else if actual_len == entry.size
+                    && let Some((c, d)) = digest_cache.get(&key)
+                    && (!need_digest || d.is_some())
+                {
+                    (*c, d.clone())
+                } else {
+                    let c = crc32(&data);
+                    let d = need_digest.then(|| hash(&data));
+                    if actual_len == entry.size {
+                        digest_cache.insert(key, (c, d.clone()));
+                    }
+                    (c, d)
+                };
+                let local_offset = u32::try_from(offset).context("ZIP exceeds 4 GiB")?;
+                write_local_header(&mut writer, entry.name.as_bytes(), crc, actual_len as u32)?;
+                writer.write_all(&data)?;
+                offset += 30 + entry.name.len() as u64 + actual_len;
+                records.push(CdRecord {
+                    name: entry.name.clone(),
+                    crc,
+                    size: actual_len as u32,
+                    external_attr: entry.mode << 16,
+                    local_offset,
+                });
+                if need_digest && let Some(hex_digest) = digest {
+                    hashes.insert(entry.name.clone(), hex_digest);
+                }
+            }
+        } else {
+            let entry = &entries[idx];
+            idx += 1;
+            let local_offset = u32::try_from(offset).context("ZIP exceeds 4 GiB")?;
+            let key = (entry.dev, entry.ino, entry.size);
+            let need_digest = session && entry.name != "checksums.json";
+            if entry.size <= ZIP_SMALL_FILE_LIMIT {
+                reusable_buf.clear();
+                File::open(&entry.path)?.read_to_end(&mut reusable_buf)?;
+                let actual_len = reusable_buf.len() as u64;
+                written_data = written_data.saturating_add(actual_len);
+                ensure!(
+                    actual_len <= ZIP_FILE_LIMIT && written_data <= ZIP_LIMIT,
+                    "ZIP exceeds file count or size limits"
+                );
+                let (crc, digest) = if actual_len == entry.size
+                    && let Some((c, d)) = digest_cache.get(&key)
+                    && (!need_digest || d.is_some())
+                {
+                    (*c, d.clone())
+                } else {
+                    let c = crc32(&reusable_buf);
+                    let d = need_digest.then(|| hash(&reusable_buf));
+                    if actual_len == entry.size {
+                        digest_cache.insert(key, (c, d.clone()));
+                    }
+                    (c, d)
+                };
+                if need_digest && let Some(hex_digest) = digest {
+                    hashes.insert(entry.name.clone(), hex_digest);
+                }
+                write_local_header(&mut writer, entry.name.as_bytes(), crc, actual_len as u32)?;
+                writer.write_all(&reusable_buf)?;
+                offset += 30 + entry.name.len() as u64 + actual_len;
+                records.push(CdRecord {
+                    name: entry.name.clone(),
+                    crc,
+                    size: actual_len as u32,
+                    external_attr: entry.mode << 16,
+                    local_offset,
+                });
+            } else {
+                // Stream large files in 64 KiB chunks and patch the Local File Header CRC/sizes.
+                let cached = digest_cache
+                    .get(&key)
+                    .filter(|(_, d)| !need_digest || d.is_some())
+                    .cloned();
+                let had_cached = cached.is_some();
+                write_local_header(&mut writer, entry.name.as_bytes(), 0, 0)?;
+                let mut src = File::open(&entry.path)?;
+                let mut crc = 0u32;
+                let mut hasher = (cached.is_none() && need_digest).then(Sha256::new);
+                let mut actual_len = 0u64;
+                loop {
+                    let n = src.read(&mut stream_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = &stream_buf[..n];
+                    actual_len = actual_len.saturating_add(n as u64);
+                    written_data = written_data.saturating_add(n as u64);
+                    ensure!(
+                        actual_len <= ZIP_FILE_LIMIT && written_data <= ZIP_LIMIT,
+                        "ZIP exceeds file count or size limits"
+                    );
+                    if cached.is_none() {
+                        crc = crc32_update(crc, chunk);
+                        if let Some(h) = hasher.as_mut() {
+                            h.update(chunk);
+                        }
+                    }
+                    writer.write_all(chunk)?;
+                }
+                let (crc, digest) =
+                    if let Some((c, d)) = cached.filter(|_| actual_len == entry.size) {
+                        (c, d)
+                    } else if !had_cached {
+                        let d = hasher.map(|h| format!("{:x}", h.finalize()));
+                        if actual_len == entry.size {
+                            digest_cache.insert(key, (crc, d.clone()));
+                        }
+                        (crc, d)
+                    } else {
+                        // File size changed while streaming against a cached digest; recompute from disk.
+                        let mut recompute_src = File::open(&entry.path)?;
+                        let mut rc = 0u32;
+                        let mut rh = need_digest.then(Sha256::new);
+                        let mut remaining = actual_len;
+                        while remaining > 0 {
+                            let want = remaining.min(stream_buf.len() as u64) as usize;
+                            recompute_src.read_exact(&mut stream_buf[..want])?;
+                            let chunk = &stream_buf[..want];
+                            rc = crc32_update(rc, chunk);
+                            if let Some(h) = rh.as_mut() {
+                                h.update(chunk);
+                            }
+                            remaining -= want as u64;
+                        }
+                        (rc, rh.map(|h| format!("{:x}", h.finalize())))
+                    };
+                let end_offset = offset + 30 + entry.name.len() as u64 + actual_len;
+                writer.flush()?;
+                let raw_file = writer.get_mut();
+                raw_file.seek(SeekFrom::Start(offset + 14))?;
+                let mut patch = [0u8; 12];
+                patch[0..4].copy_from_slice(&crc.to_le_bytes());
+                patch[4..8].copy_from_slice(&(actual_len as u32).to_le_bytes());
+                patch[8..12].copy_from_slice(&(actual_len as u32).to_le_bytes());
+                raw_file.write_all(&patch)?;
+                raw_file.seek(SeekFrom::Start(end_offset))?;
+                offset = end_offset;
+                if need_digest && let Some(hex_digest) = digest {
+                    hashes.insert(entry.name.clone(), hex_digest);
+                }
+                records.push(CdRecord {
+                    name: entry.name.clone(),
+                    crc,
+                    size: actual_len as u32,
+                    external_attr: entry.mode << 16,
+                    local_offset,
+                });
+            }
+        }
+    }
+
+    if session {
+        let json_bytes = serde_json::to_vec(&hashes)?;
+        let crc = crc32(&json_bytes);
+        let size = u32::try_from(json_bytes.len()).context("checksums.json too large")?;
+        let local_offset = u32::try_from(offset).context("ZIP exceeds 4 GiB")?;
+        write_local_header(&mut writer, b"checksums.json", crc, size)?;
+        writer.write_all(&json_bytes)?;
+        offset += 30 + "checksums.json".len() as u64 + u64::from(size);
+        records.push(CdRecord {
+            name: "checksums.json".into(),
+            crc,
+            size,
+            external_attr: 0o100644u32 << 16,
+            local_offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(offset).context("ZIP exceeds 4 GiB")?;
+    write_cd_and_eocd(&mut writer, &records, cd_offset)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn read_and_maybe_digest_small(
+    entry: &PackEntry,
+    session: bool,
+    cached: Option<&EntryDigest>,
+    compute: bool,
+) -> Result<(Vec<u8>, Option<EntryDigest>)> {
+    let data = fs::read(&entry.path)?;
+    if let Some((crc, digest)) = cached
+        && data.len() as u64 == entry.size
+    {
+        return Ok((data, Some((*crc, digest.clone()))));
+    }
+    if !compute && data.len() as u64 == entry.size {
+        return Ok((data, None));
+    }
+    let crc = crc32(&data);
+    let digest = (session && entry.name != "checksums.json").then(|| hash(&data));
+    Ok((data, Some((crc, digest))))
+}
+
+struct UnpackEntry {
+    name: String,
+    is_dir: bool,
+    crc: u32,
+    size: u32,
+    external_attr: u32,
+    local_offset: u32,
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+}
+
+fn find_eocd(tail: &[u8], tail_start: u64) -> Option<(u64, u16, u32, u32)> {
+    if tail.len() < 22 {
+        return None;
+    }
+    let max_pos = tail.len() - 22;
+    for pos in (0..=max_pos).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = usize::from(read_u16_le(tail, pos + 20));
+            if pos + 22 + comment_len == tail.len() {
+                // Fall back to Python for ZIP64 archives.
+                if pos >= 20 && &tail[pos - 20..pos - 16] == b"PK\x06\x07" {
+                    return None;
+                }
+                let disk_num = read_u16_le(tail, pos + 4);
+                let cd_disk = read_u16_le(tail, pos + 6);
+                let disk_entries = read_u16_le(tail, pos + 8);
+                let total_entries = read_u16_le(tail, pos + 10);
+                let cd_size = read_u32_le(tail, pos + 12);
+                let cd_offset = read_u32_le(tail, pos + 16);
+                if disk_num != 0
+                    || cd_disk != 0
+                    || disk_entries != total_entries
+                    || total_entries == 0xFFFF
+                    || cd_size == 0xFFFF_FFFF
+                    || cd_offset == 0xFFFF_FFFF
+                {
+                    return None;
+                }
+                let eocd_offset = tail_start + pos as u64;
+                if u64::from(cd_offset) + u64::from(cd_size) > eocd_offset {
+                    return None;
+                }
+                return Some((eocd_offset, total_entries, cd_size, cd_offset));
+            }
+        }
+    }
+    None
+}
+
+fn zip_unpack_native(dir: &Path, archive: &Path, session: bool) -> Result<Option<Vec<String>>> {
+    let meta = fs::metadata(archive)?;
+    ensure!(meta.len() <= ZIP_LIMIT, "ZIP exceeds 512 MiB");
+    let archive_len = meta.len();
+    if archive_len < 22 {
+        return Ok(None);
+    }
+
+    let inmem = if archive_len <= ZIP_INMEM_ARCHIVE_LIMIT {
+        Some(fs::read(archive)?)
+    } else {
+        None
+    };
+    let file_handle = if inmem.is_none() {
+        Some(File::open(archive)?)
+    } else {
+        None
+    };
+
+    let tail_len = archive_len.min(22 + 65535) as usize;
+    let tail_start = archive_len - tail_len as u64;
+    let tail_owned;
+    let tail: &[u8] = if let Some(buf) = inmem.as_deref() {
+        &buf[tail_start as usize..]
+    } else {
+        let mut t = vec![0u8; tail_len];
+        file_handle
+            .as_ref()
+            .unwrap()
+            .read_exact_at(&mut t, tail_start)?;
+        tail_owned = t;
+        &tail_owned
+    };
+
+    let Some((_eocd_offset, total_entries, cd_size, cd_offset)) = find_eocd(tail, tail_start)
+    else {
+        return Ok(None);
+    };
+
+    let cd_owned;
+    let cd: &[u8] = if let Some(buf) = inmem.as_deref() {
+        &buf[cd_offset as usize..(cd_offset as usize + cd_size as usize)]
+    } else {
+        let mut c = vec![0u8; cd_size as usize];
+        file_handle
+            .as_ref()
+            .unwrap()
+            .read_exact_at(&mut c, u64::from(cd_offset))?;
+        cd_owned = c;
+        &cd_owned
+    };
+
+    // Preflight EVERY Central Directory entry BEFORE creating `dir`!
+    let mut entries = Vec::with_capacity(usize::from(total_entries));
+    let mut seen = HashSet::with_capacity(usize::from(total_entries));
+    let mut total_size = 0u64;
+    let mut pos = 0usize;
+    let mut needs_python = false;
+    for _ in 0..total_entries {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return Ok(None);
+        }
+        let flags = read_u16_le(cd, pos + 8);
+        let method = read_u16_le(cd, pos + 10);
+        let crc = read_u32_le(cd, pos + 16);
+        let comp_size = read_u32_le(cd, pos + 20);
+        let uncomp_size = read_u32_le(cd, pos + 24);
+        let name_len = usize::from(read_u16_le(cd, pos + 28));
+        let extra_len = usize::from(read_u16_le(cd, pos + 30));
+        let comment_len = usize::from(read_u16_le(cd, pos + 32));
+        let external_attr = read_u32_le(cd, pos + 38);
+        let local_offset = read_u32_le(cd, pos + 42);
+        if pos + 46 + name_len + extra_len + comment_len > cd.len() {
+            return Ok(None);
+        }
+        let raw_name = &cd[pos + 46..pos + 46 + name_len];
+        pos += 46 + name_len + extra_len + comment_len;
+
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
+            return Ok(None);
+        }
+        if !raw_name.is_ascii() {
+            return Ok(None);
+        }
+        let name = std::str::from_utf8(raw_name).unwrap();
+        // Match Python's `orig_filename != filename` check on embedded NUL bytes.
+        if let Some(nul) = name.find('\0') {
+            let truncated = &name[..nul];
+            let check_name = truncated.strip_suffix('/').unwrap_or(truncated);
+            check_zip_path(
+                check_name,
+                u64::from(uncomp_size),
+                &mut total_size,
+                &mut seen,
+            )?;
+            bail!("Unsupported ZIP entry '{truncated}'");
+        }
+        let is_dir = name.ends_with('/');
+        let check_name = if is_dir {
+            &name[..name.len() - 1]
+        } else {
+            name
+        };
+        check_zip_path(
+            check_name,
+            u64::from(uncomp_size),
+            &mut total_size,
+            &mut seen,
+        )?;
+
+        let file_type = (external_attr >> 16) & 0o170000;
+        if (flags & 1) != 0
+            || !matches!(method, 0 | 8)
+            || !matches!(file_type, 0 | 0o100000 | 0o040000)
+        {
+            bail!("Unsupported ZIP entry '{name}'");
+        }
+        if method == 8 || (flags & 0x08) != 0 || comp_size != uncomp_size {
+            needs_python = true;
+        }
+        entries.push(UnpackEntry {
+            name: name.to_owned(),
+            is_dir,
+            crc,
+            size: uncomp_size,
+            external_attr,
+            local_offset,
+        });
+    }
+    if pos != cd.len() || needs_python {
+        return Ok(None);
+    }
+
+    // All entries are validated, pure-ASCII, and ZIP_STORED. Create `dir` and extract.
+    fs::create_dir(dir)?;
+    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut hashes: HashMap<String, String> = HashMap::new();
+    let mut excluded: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(buf) = inmem.as_deref() {
+        let mut plan: Vec<(&UnpackEntry, usize, usize, PathBuf)> =
+            Vec::with_capacity(entries.len());
+        for entry in &entries {
+            if entry.is_dir {
+                continue;
+            }
+            if !session {
+                let parts: Vec<&str> = entry.name.split('/').collect();
+                if let Some(private) = parts.iter().find(|&&s| {
+                    matches!(s, ".git" | ".env" | "node_modules") || s.starts_with(".env.")
+                }) {
+                    excluded.insert((*private).to_owned());
+                    continue;
+                }
+                if parts.contains(&"__MACOSX") || parts.last() == Some(&".DS_Store") {
+                    continue;
+                }
+            }
+            let lfh_off = u64::from(entry.local_offset);
+            ensure!(lfh_off + 30 <= archive_len, "Corrupt ZIP local file header");
+            let lfh = &buf[lfh_off as usize..lfh_off as usize + 30];
+            ensure!(&lfh[0..4] == b"PK\x03\x04", "Corrupt ZIP local file header");
+            let lfh_name_len = usize::from(read_u16_le(lfh, 26));
+            let lfh_extra_len = usize::from(read_u16_le(lfh, 28));
+            let data_off = lfh_off + 30 + lfh_name_len as u64 + lfh_extra_len as u64;
+            let data_end = data_off + u64::from(entry.size);
+            ensure!(data_end <= archive_len, "Corrupt ZIP entry bounds");
+            let lfh_name = &buf[lfh_off as usize + 30..lfh_off as usize + 30 + lfh_name_len];
+            ensure!(
+                lfh_name == entry.name.as_bytes(),
+                "ZIP local header filename mismatch"
+            );
+            let dest_path = dir.join(&entry.name);
+            if let Some(parent) = dest_path.parent()
+                && parent != dir
+                && created_dirs.insert(parent.to_path_buf())
+            {
+                fs::create_dir_all(parent)?;
+            }
+            plan.push((entry, data_off as usize, data_end as usize, dest_path));
+        }
+
+        let extract_one = |(entry, data_off, data_end, dest_path): &(
+            &UnpackEntry,
+            usize,
+            usize,
+            PathBuf,
+        )|
+         -> Result<Option<(String, String)>> {
+            let payload = &buf[*data_off..*data_end];
+            ensure!(
+                crc32(payload) == entry.crc,
+                "Bad CRC-32 for file '{}'",
+                entry.name
+            );
+            let mut dest = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)?;
+            dest.write_all(payload)?;
+            drop(dest);
+            if session && ((entry.external_attr >> 16) & 0o111) != 0 {
+                fs::set_permissions(dest_path, fs::Permissions::from_mode(0o700))?;
+            }
+            if session && entry.name != "checksums.json" {
+                Ok(Some((entry.name.clone(), hash(payload))))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(plan.len());
+        if workers > 1 && plan.len() >= 16 {
+            let chunk_size = plan.len().div_ceil(workers);
+            type UnpackChunkResult = Result<Vec<(String, String)>>;
+            let chunk_results: Vec<UnpackChunkResult> = std::thread::scope(|scope| {
+                let handles: Vec<_> = plan
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let extract_one = &extract_one;
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            for item in chunk {
+                                if let Some(pair) = extract_one(item)? {
+                                    local.push(pair);
+                                }
+                            }
+                            Ok(local)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("zip unpack worker panicked"))
+                    .collect()
+            });
+            for chunk in chunk_results {
+                for (name, digest) in chunk? {
+                    hashes.insert(name, digest);
+                }
+            }
+        } else {
+            for item in &plan {
+                if let Some((name, digest)) = extract_one(item)? {
+                    hashes.insert(name, digest);
+                }
+            }
+        }
+    } else {
+        let fh = file_handle.as_ref().unwrap();
+        let mut stream_buf = [0u8; 65536];
+        for entry in &entries {
+            if entry.is_dir {
+                continue;
+            }
+            if !session {
+                let parts: Vec<&str> = entry.name.split('/').collect();
+                if let Some(private) = parts.iter().find(|&&s| {
+                    matches!(s, ".git" | ".env" | "node_modules") || s.starts_with(".env.")
+                }) {
+                    excluded.insert((*private).to_owned());
+                    continue;
+                }
+                if parts.contains(&"__MACOSX") || parts.last() == Some(&".DS_Store") {
+                    continue;
+                }
+            }
+            let lfh_off = u64::from(entry.local_offset);
+            ensure!(lfh_off + 30 <= archive_len, "Corrupt ZIP local file header");
+            let mut lfh = [0u8; 30];
+            fh.read_exact_at(&mut lfh, lfh_off)?;
+            ensure!(&lfh[0..4] == b"PK\x03\x04", "Corrupt ZIP local file header");
+            let lfh_name_len = usize::from(read_u16_le(&lfh, 26));
+            let lfh_extra_len = usize::from(read_u16_le(&lfh, 28));
+            let data_off = lfh_off + 30 + lfh_name_len as u64 + lfh_extra_len as u64;
+            let data_end = data_off + u64::from(entry.size);
+            ensure!(data_end <= archive_len, "Corrupt ZIP entry bounds");
+
+            let mut lfh_name = vec![0u8; lfh_name_len];
+            fh.read_exact_at(&mut lfh_name, lfh_off + 30)?;
+            ensure!(
+                lfh_name == entry.name.as_bytes(),
+                "ZIP local header filename mismatch"
+            );
+
+            let dest_path = dir.join(&entry.name);
+            if let Some(parent) = dest_path.parent()
+                && parent != dir
+                && created_dirs.insert(parent.to_path_buf())
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let mut dest = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest_path)?;
+            let mut rem = u64::from(entry.size);
+            let mut cursor = data_off;
+            let mut crc = 0u32;
+            let mut hasher = (session && entry.name != "checksums.json").then(Sha256::new);
+            while rem > 0 {
+                let n = rem.min(stream_buf.len() as u64) as usize;
+                fh.read_exact_at(&mut stream_buf[..n], cursor)?;
+                let chunk = &stream_buf[..n];
+                crc = crc32_update(crc, chunk);
+                if let Some(h) = hasher.as_mut() {
+                    h.update(chunk);
+                }
+                dest.write_all(chunk)?;
+                cursor += n as u64;
+                rem -= n as u64;
+            }
+            ensure!(crc == entry.crc, "Bad CRC-32 for file '{}'", entry.name);
+            if let Some(h) = hasher {
+                hashes.insert(entry.name.clone(), format!("{:x}", h.finalize()));
+            }
+            drop(dest);
+            if session && ((entry.external_attr >> 16) & 0o111) != 0 {
+                fs::set_permissions(&dest_path, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+    }
+
+    if session {
+        let raw = fs::read(dir.join("checksums.json")).context("Session checksum mismatch")?;
+        let expected: HashMap<String, String> =
+            serde_json::from_slice(&raw).context("Session checksum mismatch")?;
+        ensure!(expected == hashes, "Session checksum mismatch");
+    }
+
+    Ok(Some(
+        excluded
+            .into_iter()
+            .map(|name| format!("{name} was excluded from the preview."))
+            .collect(),
+    ))
+}
+
 fn run(action: &str, command: &mut Command) -> Result<Vec<u8>> {
     let output = command.logged_output(action)?;
     ensure!(
@@ -109,6 +1043,14 @@ fn run(action: &str, command: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn zip(op: &str, dir: &Path, file: &Path) -> Result<Vec<String>> {
+    let session = op.starts_with("session");
+    if op.ends_with("unpack") {
+        if let Some(warnings) = zip_unpack_native(dir, file, session)? {
+            return Ok(warnings);
+        }
+    } else if zip_pack_native(dir, file, session)?.is_some() {
+        return Ok(vec![]);
+    }
     let output = run(
         "zip",
         Command::new("python3")
@@ -122,6 +1064,13 @@ fn zip(op: &str, dir: &Path, file: &Path) -> Result<Vec<String>> {
     } else {
         Ok(serde_json::from_slice(&output)?)
     }
+}
+
+fn render_with_pool(pool: Option<&RenderPool>, request: &Value) -> Result<Value> {
+    if let Some(pool) = pool {
+        return pool.portable(request);
+    }
+    render(request)
 }
 
 fn render(request: &Value) -> Result<Value> {
@@ -360,7 +1309,23 @@ fn project_source(store: &Store, task: &Task, input: &Value, output: &Path) -> R
     ]))
 }
 
-pub fn export_artifact(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
+pub fn export_artifact_with_pool(
+    store: &Store,
+    pool: &RenderPool,
+    task: &Task,
+    input: &Value,
+    private: bool,
+) -> Result<Value> {
+    export_artifact_inner(store, Some(pool), task, input, private)
+}
+
+fn export_artifact_inner(
+    store: &Store,
+    pool: Option<&RenderPool>,
+    task: &Task,
+    input: &Value,
+    private: bool,
+) -> Result<Value> {
     let format = arg(input, "format")?;
     let filename = match format {
         "png" => "design.png",
@@ -383,12 +1348,15 @@ pub fn export_artifact(store: &Store, task: &Task, input: &Value, private: bool)
         let root = copy.path().join("site");
         source::copy_tree(Path::new(arg(&selected[0], "site")?), &root)?;
         selected[0]["site"] = json!(root);
-        let warnings = render(&json!({"format":format,"tiles":selected}))?;
+        let warnings = render_with_pool(pool, &json!({"format":format,"tiles":selected}))?;
         zip("pack", &root, &output)?;
         warnings
     } else {
         let selected = tiles(store, task, input, private)?;
-        render(&json!({"format":format,"tiles":selected,"output":output}))?
+        render_with_pool(
+            pool,
+            &json!({"format":format,"tiles":selected,"output":output}),
+        )?
     };
     let key = id();
     let downloads = store.home.join("downloads");
@@ -462,6 +1430,97 @@ fn options(value: &Value) -> Value {
 
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn dir_has_non_dir(dir: &Path) -> Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.is_dir() {
+            if dir_has_non_dir(&entry.path())? {
+                return Ok(true);
+            }
+        } else {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn files_differ(a: &Path, b: &Path) -> Result<bool> {
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut ba = [0u8; 65536];
+    let mut bb = [0u8; 65536];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(true);
+        }
+        if na == 0 {
+            return Ok(false);
+        }
+    }
+}
+
+/// Fast pure-Rust equivalent of `git diff --quiet --no-index`: returns `true` iff
+/// any file/symlink differs in presence, type, owner-execute bit, or bytes.
+/// Empty directories on only one side are ignored, matching Git and `source::diff`.
+fn trees_differ(base: &Path, candidate: &Path) -> Result<bool> {
+    let mut names = BTreeSet::new();
+    for dir in [base, candidate] {
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(dir)? {
+                names.insert(entry?.file_name());
+            }
+        }
+    }
+    for name in names {
+        let a_path = base.join(&name);
+        let b_path = candidate.join(&name);
+        let a = fs::symlink_metadata(&a_path).ok();
+        let b = fs::symlink_metadata(&b_path).ok();
+        match (a, b) {
+            (Some(ma), Some(mb)) => {
+                if ma.is_dir() && mb.is_dir() {
+                    if trees_differ(&a_path, &b_path)? {
+                        return Ok(true);
+                    }
+                } else if ma.is_dir() || mb.is_dir() {
+                    return Ok(true);
+                } else if ma.is_symlink() && mb.is_symlink() {
+                    if fs::read_link(&a_path)? != fs::read_link(&b_path)? {
+                        return Ok(true);
+                    }
+                } else if ma.is_file() && mb.is_file() {
+                    if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                        continue;
+                    }
+                    if ma.len() != mb.len()
+                        || (ma.mode() & 0o100) != (mb.mode() & 0o100)
+                        || files_differ(&a_path, &b_path)?
+                    {
+                        return Ok(true);
+                    }
+                } else {
+                    return Ok(true);
+                }
+            }
+            (Some(m), None) => {
+                if !m.is_dir() || dir_has_non_dir(&a_path)? {
+                    return Ok(true);
+                }
+            }
+            (None, Some(m)) => {
+                if !m.is_dir() || dir_has_non_dir(&b_path)? {
+                    return Ok(true);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(false)
 }
 
 pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
@@ -577,14 +1636,20 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
             task.head
         ));
     }
-    for (n, r) in data.revisions.iter_mut().enumerate() {
+    struct ExportRevJob {
+        folder: PathBuf,
+        source_from: Option<(PathBuf, bool, usize)>,
+        site_from: Option<PathBuf>,
+    }
+    let mut rev_jobs = Vec::with_capacity(data.revisions.len());
+    for (n, r) in data.revisions.iter().enumerate() {
         ensure!(
             r.status != RevisionStatus::Building,
             "Wait for builds to finish or cancel them before exporting"
         );
         let folder = dir.join(n.to_string());
         fs::create_dir(&folder)?;
-        if n > 0 {
+        let source_from = if n > 0 {
             let mut from =
                 if r.editable() || r.status == RevisionStatus::Superseded && r.preview.is_none() {
                     store.working_copy(task, r)
@@ -599,32 +1664,65 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
             {
                 from = store.snapshot(task, task.revision(parent)?);
             }
+            let seal = r.working_copy.as_ref().is_some_and(|c| c.scope.is_some())
+                && from == store.working_copy(task, r)
+                && from.is_dir();
+            Some((from, seal, n))
+        } else {
+            None
+        };
+        let site_from = if r.preview.is_some() {
+            Some(site(store, r)?)
+        } else {
+            None
+        };
+        rev_jobs.push(ExportRevJob {
+            folder,
+            source_from,
+            site_from,
+        });
+    }
+    let run_export_job = |job: &ExportRevJob| -> Result<()> {
+        if let Some((from, seal, n)) = &job.source_from {
             // Capture an editable draft separately from its failed build. An
             // untouched reservation needs only the base, with no patch.
             let temp = tempfile::tempdir_in(&store.home)?;
             let candidate = temp.path().join("source");
-            if r.working_copy.as_ref().is_some_and(|c| c.scope.is_some())
-                && from == store.working_copy(task, r)
-                && from.is_dir()
-            {
-                store.seal(task, r, &candidate)?;
+            if *seal {
+                store.seal(task, &data.revisions[*n], &candidate)?;
             } else {
-                source::copy_tree(&from, &candidate)?;
+                source::copy_tree(from, &candidate)?;
             }
-            let status = Command::new("git")
-                .args(["diff", "--quiet", "--no-index", "--"])
-                .arg(&base)
-                .arg(&candidate)
-                .logged_status("diff-quiet")?;
-            match status.code() {
-                Some(0) => (),
-                Some(1) => source::diff(&base, &candidate, &folder.join("changes.patch"))?,
-                _ => bail!("Cannot compare the source for {}", r.label),
+            if trees_differ(&base, &candidate)? {
+                source::diff(&base, &candidate, &job.folder.join("changes.patch"))?;
             }
         }
-        if r.preview.is_some() {
-            source::copy_tree(&site(store, r)?, &folder.join("site"))?;
+        if let Some(site_src) = &job.site_from {
+            let site_dst = job.folder.join("site");
+            if link_site(site_src, &site_dst).is_err() {
+                let _ = fs::remove_dir_all(&site_dst);
+                source::copy_tree(site_src, &site_dst)?;
+            }
         }
+        Ok(())
+    };
+    if rev_jobs.len() > 2 {
+        std::thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = rev_jobs
+                .iter()
+                .map(|job| scope.spawn(|| run_export_job(job)))
+                .collect();
+            for handle in handles {
+                handle.join().expect("export revision worker panicked")?;
+            }
+            Ok(())
+        })?;
+    } else {
+        for job in &rev_jobs {
+            run_export_job(job)?;
+        }
+    }
+    for r in &mut data.revisions {
         let mut previous = HashMap::new();
         for obs in &mut r.observations {
             // Older evidence stays historical. It must not be accepted for a
@@ -640,7 +1738,10 @@ pub fn export_session(store: &Store, task: &Task) -> Result<Value> {
             if let Some(digest) = &obs.hash {
                 ensure!(hex(digest, 64), "Invalid evidence hash");
                 let path = store.image(task, obs)?;
-                fs::copy(path, evidence.join(format!("{digest}.png")))?;
+                let dst = evidence.join(format!("{digest}.png"));
+                if !dst.exists() {
+                    fs::hard_link(&path, &dst).or_else(|_| fs::copy(&path, &dst).map(|_| ()))?;
+                }
             }
         }
         r.attempt = None;
@@ -905,39 +2006,52 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
         task.execution = crate::policy::execution(&task.checkout, &task.execution)?.into();
         task.automation =
             crate::policy::resolve(&store.home, &task.checkout, &json!({"policy":"verified"}))?;
+        enum RestoreKind {
+            None,
+            Copy {
+                dir: PathBuf,
+            },
+            Snapshot {
+                dir: PathBuf,
+                original: Option<PathBuf>,
+            },
+        }
+        struct ImportRevJob {
+            site_copy: Option<(PathBuf, PathBuf)>,
+            patch: PathBuf,
+            restore: RestoreKind,
+        }
+        let mut base_jobs = Vec::with_capacity(bases);
+        let mut candidate_jobs = Vec::with_capacity(task.revisions.len().saturating_sub(bases));
         for (n, r) in task.revisions.iter_mut().enumerate() {
             let folder = dir.join(n.to_string());
-            if r.preview.is_some() {
+            let site_copy = if r.preview.is_some() {
                 let (key, site) = job(store, dirs)?;
-                source::copy_tree(&folder.join("site"), &site)?;
                 r.attempt = Some(key);
+                Some((folder.join("site"), site))
             } else {
                 ensure!(
                     r.editable() || r.status == RevisionStatus::Superseded,
                     "Missing static preview"
                 );
-            }
-            if n > 0 {
-                let patch = folder.join("changes.patch");
+                None
+            };
+            let restore = if n > 0 {
                 if n < bases || r.editable() || r.attempt.is_none() {
-                    let copy = root.join(&r.id);
-                    fs::create_dir(&copy)?;
-                    restore_source(&base, &patch, &copy.join("source"))?;
+                    RestoreKind::Copy {
+                        dir: root.join(&r.id),
+                    }
                 } else {
                     let snapshot = root.join(r.attempt.as_ref().context("Missing imported build")?);
-                    fs::create_dir(&snapshot)?;
-                    let candidate = snapshot.join("snapshot");
-                    restore_source(&base, &patch, &candidate)?;
-                    // ZIP deltas are all relative to today's checkout, but
-                    // replay and delivery need this revision's original diff.
                     let original = r.base_id.as_ref().map(|id| root.join(id).join("source"));
-                    source::diff(
-                        original.as_ref().unwrap_or(&base),
-                        &candidate,
-                        &snapshot.join("changes.patch"),
-                    )?;
+                    RestoreKind::Snapshot {
+                        dir: snapshot,
+                        original,
+                    }
                 }
-            }
+            } else {
+                RestoreKind::None
+            };
             let mut previous = HashMap::new();
             for obs in &mut r.observations {
                 obs.attempt = if obs.attempt.is_empty() {
@@ -958,7 +2072,67 @@ pub fn import_session(store: &Store, input: &Value) -> Result<Task> {
                     fs::write(root.join(name), bytes)?;
                 }
             }
+            let item = ImportRevJob {
+                site_copy,
+                patch: folder.join("changes.patch"),
+                restore,
+            };
+            if n < bases {
+                base_jobs.push(item);
+            } else {
+                candidate_jobs.push(item);
+            }
         }
+        let run_import_job = |item: &ImportRevJob| -> Result<()> {
+            if let Some((from_site, to_site)) = &item.site_copy {
+                source::copy_tree(from_site, to_site)?;
+            }
+            match &item.restore {
+                RestoreKind::None => {}
+                RestoreKind::Copy { dir: copy } => {
+                    fs::create_dir(copy)?;
+                    restore_source(&base, &item.patch, &copy.join("source"))?;
+                }
+                RestoreKind::Snapshot {
+                    dir: snapshot,
+                    original,
+                } => {
+                    fs::create_dir(snapshot)?;
+                    let candidate = snapshot.join("snapshot");
+                    restore_source(&base, &item.patch, &candidate)?;
+                    // ZIP deltas are all relative to today's checkout, but
+                    // replay and delivery need this revision's original diff.
+                    source::diff(
+                        original.as_ref().unwrap_or(&base),
+                        &candidate,
+                        &snapshot.join("changes.patch"),
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        let run_phase = |items: &[ImportRevJob]| -> Result<()> {
+            if items.len() > 1 {
+                std::thread::scope(|scope| -> Result<()> {
+                    let handles: Vec<_> = items
+                        .iter()
+                        .map(|item| scope.spawn(|| run_import_job(item)))
+                        .collect();
+                    for handle in handles {
+                        handle.join().expect("import revision worker panicked")?;
+                    }
+                    Ok(())
+                })
+            } else {
+                for item in items {
+                    run_import_job(item)?;
+                }
+                Ok(())
+            }
+        };
+        // Restore historical baselines first because candidates may diff against them.
+        run_phase(&base_jobs)?;
+        run_phase(&candidate_jobs)?;
         Ok(())
     })
 }
@@ -983,7 +2157,11 @@ fn link_site(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn import_archive(store: &Store, input: &Value) -> Result<Task> {
+pub fn import_archive_with_pool(store: &Store, pool: &RenderPool, input: &Value) -> Result<Task> {
+    import_archive_inner(store, Some(pool), input)
+}
+
+fn import_archive_inner(store: &Store, pool: Option<&RenderPool>, input: &Value) -> Result<Task> {
     let path = &imported(input)?;
     let html = path
         .extension()
@@ -1031,7 +2209,7 @@ pub fn import_archive(store: &Store, input: &Value) -> Result<Task> {
         let preview = tempfile::tempdir_in(&store.home)?;
         let prepared = preview.path().join("site");
         source::copy_tree(&published, &prepared)?;
-        let mut pages = render(&json!({"format":"inspect","output":prepared}))?;
+        let mut pages = render_with_pool(pool, &json!({"format":"inspect","output":prepared}))?;
         let mut first = true;
         for page in pages.as_array_mut().context("Expected archive pages")? {
             let name = arg(page, "path")?.to_owned();
@@ -1088,4 +2266,314 @@ fn imported(input: &Value) -> Result<PathBuf> {
         "Expected an archive up to 512 MiB"
     );
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn crc32_matches_ieee_standard_check_vector() {
+        assert_eq!(crc32(b""), 0x0000_0000);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        // Verify incremental update across arbitrary chunk splits matches single-shot.
+        let payload = b"The quick brown fox jumps over the lazy dog 0123456789!";
+        let full = crc32(payload);
+        let inc = crc32_update(crc32_update(0, &payload[..13]), &payload[13..]);
+        assert_eq!(full, inc);
+    }
+
+    #[test]
+    fn native_zip_roundtrip_and_executable_bit_preservation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("nested/dir"))?;
+        fs::write(src.join("index.html"), b"<h1>Hello</h1>")?;
+        fs::write(src.join("empty.txt"), b"")?;
+        let script = src.join("nested/dir/run.sh");
+        fs::write(&script, b"#!/bin/sh\necho ok\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let data = src.join("nested/data.bin");
+        fs::write(&data, (0u8..=255).collect::<Vec<_>>())?;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o644))?;
+
+        let archive = tmp.path().join("session.zip");
+        assert!(zip_pack_native(&src, &archive, true)?.is_some());
+        // Must refuse to overwrite an existing archive (matching Python 'x').
+        assert!(zip_pack_native(&src, &archive, true).is_err());
+
+        let dst = tmp.path().join("dst");
+        let warnings = zip_unpack_native(&dst, &archive, true)?.expect("native unpack");
+        assert!(warnings.is_empty());
+        assert_eq!(fs::read(dst.join("index.html"))?, b"<h1>Hello</h1>");
+        assert_eq!(fs::read(dst.join("empty.txt"))?, b"");
+        assert_eq!(
+            fs::read(dst.join("nested/dir/run.sh"))?,
+            b"#!/bin/sh\necho ok\n"
+        );
+        assert_eq!(
+            fs::read(dst.join("nested/data.bin"))?,
+            (0u8..=255).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            fs::metadata(dst.join("nested/dir/run.sh"))?.mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::metadata(dst.join("nested/data.bin"))?.mode() & 0o111, 0);
+        assert!(dst.join("checksums.json").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn native_zip_parallel_batch_pack_and_python_interop() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("many");
+        fs::create_dir_all(src.join("assets"))?;
+        for i in 0..24 {
+            fs::write(
+                src.join(format!("assets/file_{i:02}.txt")),
+                format!("payload number {i}\n").repeat(64),
+            )?;
+        }
+        let exec = src.join("bin.sh");
+        fs::write(&exec, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&exec, fs::Permissions::from_mode(0o755))?;
+
+        let archive = tmp.path().join("many.zip");
+        assert!(zip_pack_native(&src, &archive, true)?.is_some());
+
+        // Verify python3 zipfile reads our native archive, passes testzip() (CRC-32),
+        // sees Unix executable mode bits, and verifies checksums.json.
+        let py_out = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import hashlib, json, stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as z:
+    assert z.testzip() is None, 'CRC check failed'
+    info = z.getinfo('bin.sh')
+    assert stat.S_IFMT(info.external_attr >> 16) == stat.S_IFREG
+    assert (info.external_attr >> 16) & 0o111 != 0
+    sums = json.loads(z.read('checksums.json'))
+    assert len(sums) == 25
+    for name, expected in sums.items():
+        assert hashlib.sha256(z.read(name)).hexdigest() == expected
+print('ok')
+"#,
+            ])
+            .arg(&archive)
+            .output()?;
+        assert!(
+            py_out.status.success(),
+            "python3 interop failed: {}",
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&py_out.stdout).trim(), "ok");
+
+        // Unpack back natively and verify files.
+        let dst = tmp.path().join("unpacked");
+        assert!(zip_unpack_native(&dst, &archive, true)?.is_some());
+        assert_eq!(fs::metadata(dst.join("bin.sh"))?.mode() & 0o777, 0o700);
+        assert_eq!(
+            fs::read_to_string(dst.join("assets/file_23.txt"))?,
+            "payload number 23\n".repeat(64)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_zip_rejects_symlinks_traversal_duplicates_and_bad_checksums() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+
+        // 1. Pack rejects symlinks without creating archive.
+        let src = tmp.path().join("with_link");
+        fs::create_dir(&src)?;
+        fs::write(src.join("ok.txt"), b"ok")?;
+        symlink(src.join("ok.txt"), src.join("bad_link"))?;
+        let link_zip = tmp.path().join("link.zip");
+        let err = zip_pack_native(&src, &link_zip, false).unwrap_err();
+        assert!(err.to_string().contains("Links are unsupported"));
+        assert!(!link_zip.exists());
+
+        // 2. Unpack rejects symlink entry in ZIP without creating target dir.
+        let sym_zip = tmp.path().join("sym.zip");
+        let status = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as z:
+    info = zipfile.ZipInfo('link')
+    info.external_attr = 0o120777 << 16
+    z.writestr(info, '../outside')
+"#,
+            ])
+            .arg(&sym_zip)
+            .status()?;
+        assert!(status.success());
+        let sym_dst = tmp.path().join("sym_dst");
+        let err = zip_unpack_native(&sym_dst, &sym_zip, false).unwrap_err();
+        assert!(err.to_string().contains("Unsupported ZIP entry"));
+        assert!(!sym_dst.exists());
+
+        // 3. Unpack rejects traversal & case-insensitive duplicates before creating dir.
+        for (label, script) in [
+            ("traversal", "z.writestr('../escape', 'x')"),
+            (
+                "duplicate",
+                "z.writestr('Index.html', 'a'); z.writestr('index.html', 'b')",
+            ),
+        ] {
+            let bad_zip = tmp.path().join(format!("{label}.zip"));
+            let status = Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    &format!("import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w') as z:\n    {script}\n"),
+                ])
+                .arg(&bad_zip)
+                .status()?;
+            assert!(status.success());
+            let dst = tmp.path().join(format!("{label}_dst"));
+            let err = zip_unpack_native(&dst, &bad_zip, false).unwrap_err();
+            assert!(err.to_string().contains("Unsafe or duplicate ZIP path"));
+            assert!(!dst.exists());
+        }
+
+        // 4. Session checksum mismatch is rejected.
+        let good_src = tmp.path().join("good_session");
+        fs::create_dir(&good_src)?;
+        fs::write(good_src.join("session.json"), b"{\"ok\":true}")?;
+        let good_zip = tmp.path().join("good.zip");
+        zip_pack_native(&good_src, &good_zip, true)?;
+        let tampered_zip = tmp.path().join("tampered.zip");
+        let status = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], 'w') as dst:
+    for name in src.namelist():
+        dst.writestr(name, src.read(name) + (b' ' if name == 'session.json' else b''))
+"#,
+            ])
+            .arg(&good_zip)
+            .arg(&tampered_zip)
+            .status()?;
+        assert!(status.success());
+        let tampered_dst = tmp.path().join("tampered_dst");
+        let err = zip_unpack_native(&tampered_dst, &tampered_zip, true).unwrap_err();
+        assert!(err.to_string().contains("Session checksum mismatch"));
+        Ok(())
+    }
+
+    #[test]
+    fn native_zip_excludes_private_files_and_falls_back_for_deflated_and_unicode() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("site");
+        fs::create_dir_all(src.join(".git"))?;
+        fs::create_dir_all(src.join("node_modules/pkg"))?;
+        fs::create_dir_all(src.join("__MACOSX"))?;
+        fs::write(src.join("index.html"), b"<p>ok</p>")?;
+        fs::write(src.join(".git/config"), b"secret")?;
+        fs::write(src.join(".env.local"), b"TOKEN=1")?;
+        fs::write(src.join("node_modules/pkg/index.js"), b"x")?;
+        fs::write(src.join("__MACOSX/._index.html"), b"mac")?;
+        fs::write(src.join(".DS_Store"), b"ds")?;
+
+        let stored_zip = tmp.path().join("stored.zip");
+        assert!(zip_pack_native(&src, &stored_zip, false)?.is_some());
+        let dst = tmp.path().join("preview");
+        let warnings = zip_unpack_native(&dst, &stored_zip, false)?.expect("native unpack");
+        assert_eq!(
+            warnings,
+            vec![
+                ".env.local was excluded from the preview.",
+                ".git was excluded from the preview.",
+                "node_modules was excluded from the preview.",
+            ]
+        );
+        assert!(dst.join("index.html").is_file());
+        assert!(!dst.join(".git").exists());
+        assert!(!dst.join(".env.local").exists());
+        assert!(!dst.join("node_modules").exists());
+        assert!(!dst.join("__MACOSX").exists());
+        assert!(!dst.join(".DS_Store").exists());
+
+        // Deflated ZIP falls back to python3 transparently via zip().
+        let deflated_zip = tmp.path().join("deflated.zip");
+        let status = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w', compression=zipfile.ZIP_DEFLATED) as z:
+    z.writestr('hello.txt', 'compressed content' * 100)
+"#,
+            ])
+            .arg(&deflated_zip)
+            .status()?;
+        assert!(status.success());
+        let def_dst = tmp.path().join("def_dst");
+        assert!(zip_unpack_native(&def_dst, &deflated_zip, false)?.is_none());
+        assert!(!def_dst.exists());
+        let w = zip("unpack", &def_dst, &deflated_zip)?;
+        assert!(w.is_empty());
+        assert_eq!(
+            fs::read_to_string(def_dst.join("hello.txt"))?,
+            "compressed content".repeat(100)
+        );
+
+        // Non-ASCII filename falls back to python3 cleanly for both pack and unpack.
+        let uni_src = tmp.path().join("uni_src");
+        fs::create_dir(&uni_src)?;
+        fs::write(uni_src.join("café.txt"), b"coffee")?;
+        let uni_zip = tmp.path().join("uni.zip");
+        assert!(zip_pack_native(&uni_src, &uni_zip, false)?.is_none());
+        assert!(!uni_zip.exists());
+        zip("pack", &uni_src, &uni_zip)?;
+        let uni_dst = tmp.path().join("uni_dst");
+        zip("unpack", &uni_dst, &uni_zip)?;
+        assert_eq!(fs::read(uni_dst.join("café.txt"))?, b"coffee");
+        Ok(())
+    }
+
+    #[test]
+    fn native_zip_streams_files_over_4_mib_and_trees_differ_matches_git() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("big_src");
+        fs::create_dir(&src)?;
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024 + 137))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        fs::write(src.join("blob.bin"), &payload)?;
+        let archive = tmp.path().join("big.zip");
+        assert!(zip_pack_native(&src, &archive, true)?.is_some());
+
+        let dst = tmp.path().join("big_dst");
+        assert!(zip_unpack_native(&dst, &archive, true)?.is_some());
+        assert_eq!(fs::read(dst.join("blob.bin"))?, payload);
+
+        // Verify trees_differ ignores empty directories and detects content/mode changes.
+        let a = tmp.path().join("tree_a");
+        let b = tmp.path().join("tree_b");
+        fs::create_dir_all(a.join("empty_only_a"))?;
+        fs::create_dir_all(&b)?;
+        fs::write(a.join("f.txt"), b"same")?;
+        fs::write(b.join("f.txt"), b"same")?;
+        assert!(!trees_differ(&a, &b)?);
+        fs::set_permissions(b.join("f.txt"), fs::Permissions::from_mode(0o755))?;
+        assert!(trees_differ(&a, &b)?);
+        fs::set_permissions(b.join("f.txt"), fs::Permissions::from_mode(0o644))?;
+        fs::set_permissions(a.join("f.txt"), fs::Permissions::from_mode(0o644))?;
+        assert!(!trees_differ(&a, &b)?);
+        fs::write(b.join("f.txt"), b"diff")?;
+        assert!(trees_differ(&a, &b)?);
+        Ok(())
+    }
 }

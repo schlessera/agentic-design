@@ -327,6 +327,28 @@ impl RenderPool {
         let val = result?;
         Ok(val["url"].as_str().unwrap_or(url).to_owned())
     }
+
+    pub fn portable(&self, request: &Value) -> Result<Value> {
+        let started = Instant::now();
+        let payload = json!({
+            "op": "portable",
+            "request": request,
+        });
+        let result = self.call(payload, limits::capture(), None);
+        crate::logs::record(
+            "shell.exit",
+            json!({
+                "source": "core",
+                "command": "node",
+                "action": "portable",
+                "execution": "native",
+                "durationMs": crate::logs::millis(started),
+                "outcome": if result.is_ok() { "ok" } else { "error" },
+                "exitCode": if result.is_ok() { 0 } else { 1 },
+            }),
+        );
+        result
+    }
 }
 
 fn record_capture_log(started: Instant, task_id: &str, revision_id: &str, ok: bool) {

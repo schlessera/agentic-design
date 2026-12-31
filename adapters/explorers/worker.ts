@@ -2,7 +2,7 @@
 // Keeps Vite, Storybook, and Histoire modules warm in V8 across revisions of
 // the same workspace while writing each build into an isolated site directory.
 import { createInterface } from 'node:readline'
-import { build } from './build.ts'
+import { build, preload } from './build.ts'
 import { drainTimings, startTimings } from './commands.ts'
 import { cleanupWarmState, installStdoutGuard, type FileChanges, type WarmState } from './fast.ts'
 import type { Options } from './catalog.ts'
@@ -44,6 +44,7 @@ type Request = {
   destination?: string
   story?: string
   options?: Options
+  cacheDir?: string
   skipInstall?: boolean
   timings?: boolean
   changes?: FileChanges
@@ -68,6 +69,26 @@ for await (const line of rl) {
     if (!closing && !process.stdin.readableEnded) armIdle()
     continue
   }
+  if (req.op === 'preload') {
+    busy = true
+    if (idleTimer) clearTimeout(idleTimer)
+    startTimings(false)
+    let warm = false
+    try {
+      if (req.source) {
+        warm = await preload(req.source, req.options ?? {}, { state, cacheDir: req.cacheDir })
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.stack ?? error.message : String(error)
+      process.stderr.write(message + '\n')
+    } finally {
+      send({ id: req.id, ok: true, result: { warm } })
+      busy = false
+      if (closing || process.stdin.readableEnded) void shutdown(0)
+      else armIdle()
+    }
+    continue
+  }
   busy = true
   if (idleTimer) clearTimeout(idleTimer)
   startTimings(Boolean(req.timings))
@@ -75,6 +96,7 @@ for await (const line of rl) {
     if (state.vendorPending) await state.vendorPending
     const result = await build(req.source!, req.destination!, req.story!, req.options ?? {}, {
       skipInstall: req.skipInstall,
+      cacheDir: req.cacheDir,
       state,
       changes: req.changes,
     })

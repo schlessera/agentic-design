@@ -17,7 +17,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -25,7 +25,7 @@ use std::{
 pub struct Jobs {
     running: Mutex<HashMap<String, (u32, bool)>>,
     renders: crate::render_pool::RenderPool,
-    builds: crate::build_pool::BuildPool,
+    builds: Arc<crate::build_pool::BuildPool>,
 }
 
 enum Step<'a> {
@@ -52,6 +52,53 @@ fn stop(group: u32) {
 impl Jobs {
     pub fn warmup(&self) {
         self.renders.warmup();
+    }
+
+    pub fn render_pool(&self) -> &crate::render_pool::RenderPool {
+        &self.renders
+    }
+
+    pub fn warmup_slots(&self, store: &Store, task: &Task, count: usize) {
+        if count <= 1 || task.execution == "container" || task.revisions.is_empty() {
+            return;
+        }
+        let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
+            .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
+        if adapter != "adapters/explorers/build.ts" {
+            return;
+        }
+        let home = store.home.clone();
+        let snapshot = store.snapshot(task, &task.revisions[0]);
+        let task = task.clone();
+        let builds = self.builds.clone();
+        self.builds.spawn_warmup(move || {
+            if !snapshot.is_dir() {
+                return;
+            }
+            if !task.standalone
+                && !matches!(crate::offload::target(&home, &task.checkout), Ok(None))
+            {
+                return;
+            }
+            if crate::policy::execution(&task.checkout, &task.execution).ok() != Some("native")
+                || crate::policy::execution(&snapshot, "native").ok() != Some("native")
+            {
+                return;
+            }
+            let scope = crate::packages::plan(&task, &snapshot);
+            let Ok(options) = build_options(&task, &snapshot, scope.as_ref()) else {
+                return;
+            };
+            builds.warmup_slots(
+                &home,
+                &task.checkout,
+                &snapshot,
+                scope.as_ref(),
+                &task.story,
+                &options,
+                count,
+            );
+        });
     }
 
     pub fn shutdown(&self) {
@@ -517,30 +564,7 @@ impl Jobs {
                 );
             }
         }
-        let mut options = Value::Object(t.options.as_object().cloned().unwrap_or_default());
-        for name in [
-            "writeScope",
-            "workspaceFilters",
-            "staticPackage",
-            "previewSettings",
-        ] {
-            options.as_object_mut().unwrap().remove(name);
-        }
-        let settings = crate::packages::preview(&snapshot)?;
-        if !settings.is_null() {
-            options["previewSettings"] = settings;
-        }
-        if scope
-            .as_ref()
-            .is_some_and(|s| s.kind == crate::scope::Kind::Static)
-        {
-            options["staticPackage"] = json!(true);
-        }
-        if let Some(s) = &scope
-            && !s.filters.is_empty()
-        {
-            options["workspaceFilters"] = json!(s.filters);
-        }
+        let options = build_options(t, &snapshot, scope.as_ref())?;
         let site = folder.join("site");
         let adapter = std::env::var("DESIGN_STORYBOOK_ADAPTER")
             .unwrap_or_else(|_| "adapters/explorers/build.ts".into());
@@ -1076,6 +1100,31 @@ fn previous_render<'a>(
         .find(|obs| {
             &obs.id == id && obs.kind == "render" && obs.hash.is_some() && &obs.context == context
         })
+}
+
+fn build_options(t: &Task, snapshot: &Path, scope: Option<&crate::scope::Scope>) -> Result<Value> {
+    let mut options = Value::Object(t.options.as_object().cloned().unwrap_or_default());
+    for name in [
+        "writeScope",
+        "workspaceFilters",
+        "staticPackage",
+        "previewSettings",
+    ] {
+        options.as_object_mut().unwrap().remove(name);
+    }
+    let settings = crate::packages::preview(snapshot)?;
+    if !settings.is_null() {
+        options["previewSettings"] = settings;
+    }
+    if scope.is_some_and(|s| s.kind == crate::scope::Kind::Static) {
+        options["staticPackage"] = json!(true);
+    }
+    if let Some(s) = scope
+        && !s.filters.is_empty()
+    {
+        options["workspaceFilters"] = json!(s.filters);
+    }
+    Ok(options)
 }
 
 fn route(path: &str) -> Result<&str> {

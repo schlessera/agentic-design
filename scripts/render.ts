@@ -534,6 +534,7 @@ async function daemon() {
         const context = await slot.browser.newContext({
           viewport: { width: 390, height: 640 },
           serviceWorkers: 'block',
+          acceptDownloads: false,
           reducedMotion: 'reduce',
         })
         try {
@@ -729,12 +730,24 @@ async function daemon() {
     else activeSlots--
   }
 
+  type RunPortable = (browsers: Browser[], request: unknown, hooks?: {
+    acquireBlank?: (width: number, height: number, theme: 'light' | 'dark' | undefined, touch: boolean) => Promise<Spare | undefined>
+    deferClose?: (ctx: BrowserContext, slot?: BrowserSlot) => void
+    register?: (ctx: BrowserContext, slot?: BrowserSlot) => void
+    unregister?: (ctx: BrowserContext, slot?: BrowserSlot) => void
+  }) => Promise<unknown>
+  // Warm up portable.ts import asynchronously in the background so the first
+  // artifact.export / archive.import pays zero TypeScript-strip import latency.
+  let runPortablePromise: Promise<RunPortable> | undefined = import('./portable.ts')
+    .then(mod => mod.runPortable as RunPortable)
+  runPortablePromise.catch(() => { runPortablePromise = undefined })
+
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
   rl.on('close', () => void shutdown())
 
   for await (const line of rl) {
     if (!line.trim()) continue
-    let req: { id: string; op: string; targetId?: string; url?: string; destination?: string; folder?: string; settings?: Settings; jobs?: Job[]; inspect?: boolean }
+    let req: { id: string; op: string; targetId?: string; url?: string; destination?: string; folder?: string; settings?: Settings; jobs?: Job[]; inspect?: boolean; request?: { tiles?: unknown[]; format?: string } }
     try { req = JSON.parse(line) } catch { continue }
     if (req.op === 'cancel' && req.targetId) {
       canceled.add(req.targetId)
@@ -747,6 +760,8 @@ async function daemon() {
       continue
     }
     if (req.op === 'batch') {
+      ensureScaled()
+    } else if (req.op === 'portable' && ((req.request?.tiles?.length ?? 0) > 1 || req.request?.format === 'inspect')) {
       ensureScaled()
     }
     const id = req.id
@@ -777,6 +792,15 @@ async function daemon() {
           result = await batch(primary, req.folder!, req.jobs!, track)
         } else if (req.op === 'render') {
           result = await render(primary, req.url!, req.destination!, req.settings ?? {}, req.inspect, track)
+        } else if (req.op === 'portable') {
+          runPortablePromise ??= import('./portable.ts').then(mod => mod.runPortable as RunPortable)
+          const runPortable = await runPortablePromise
+          result = await runPortable(slots.map(s => s.browser), req.request, {
+            acquireBlank,
+            deferClose,
+            register: track.register,
+            unregister: track.unregister,
+          })
         } else {
           throw new Error('Unknown render operation: ' + req.op)
         }
