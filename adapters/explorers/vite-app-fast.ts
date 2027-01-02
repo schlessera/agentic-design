@@ -2,10 +2,10 @@
 // Kept free of Storybook/Histoire dependencies so worker boot and AppBuildWorker
 // thread startup pay minimal V8 strip-types and parse overhead.
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { copyFile, link, mkdir, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { basename, dirname, join, relative } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve as resolvePath } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { recordBuildTiming, runBuildCommandAsync } from './commands.ts'
@@ -40,6 +40,12 @@ export type VendorCacheEntry = {
   assetFiles?: string[]
 }
 
+export type RolldownAppPlan = {
+  base: string
+  framework: 'none' | 'react' | 'vue'
+  configKey: string
+}
+
 export type WarmState = {
   prepared?: boolean
   discovery?: DiscoveryCache
@@ -53,6 +59,12 @@ export type WarmState = {
   viteMod?: any
   viteEntry?: string
   viteConfig?: CachedViteConfig
+  rolldownMod?: any
+  rolldownEntry?: string
+  pluginVueMod?: any
+  pluginVueEntry?: string
+  rolldownPlan?: RolldownAppPlan
+  rolldownDisabledKey?: string
   vendor?: VendorCacheEntry
   vendorDisabledKey?: string
   vendorPending?: Promise<void>
@@ -134,6 +146,7 @@ export function executable(root: string, base: string, name: string) {
 }
 
 let baseRequireCache: ReturnType<typeof createRequire>['cache'] | undefined
+const vueCompilerSfcByDir = new Map<string, { parseCache?: Map<string, unknown>; invalidateTypeCache?: (file: string) => void }>()
 
 // Vue compiles `defineProps<Props>()` from the imported type, then keeps both
 // the parsed component and that type for the life of the process. A one-shot
@@ -141,20 +154,25 @@ let baseRequireCache: ReturnType<typeof createRequire>['cache'] | undefined
 export function forgetVueTypes(dirs: string[], files: string[]) {
   if (!files.length) return
   baseRequireCache ??= createRequire(import.meta.url).cache
-  let hasCompilerSfc = false
-  for (const key in baseRequireCache) {
-    if (key.includes('compiler-sfc')) {
-      hasCompilerSfc = true
-      break
+  let hasCompilerSfc = vueCompilerSfcByDir.size > 0
+  if (!hasCompilerSfc) {
+    for (const key in baseRequireCache) {
+      if (key.includes('compiler-sfc')) {
+        hasCompilerSfc = true
+        break
+      }
     }
   }
   if (!hasCompilerSfc) return
   for (const dir of new Set(dirs)) {
-    let compiler: { parseCache?: Map<string, unknown>; invalidateTypeCache?: (file: string) => void } | undefined
-    try {
-      const load = createRequire(join(dir, 'package.json'))
-      compiler = load.cache[load.resolve('vue/compiler-sfc')]?.exports
-    } catch {} // Not a Vue project.
+    let compiler = vueCompilerSfcByDir.get(dir)
+    if (!compiler) {
+      try {
+        const load = createRequire(join(dir, 'package.json'))
+        compiler = load.cache[load.resolve('vue/compiler-sfc')]?.exports
+        if (compiler) vueCompilerSfcByDir.set(dir, compiler)
+      } catch {} // Not a Vue project.
+    }
     compiler?.parseCache?.clear()
     for (const file of files) compiler?.invalidateTypeCache?.(file)
   }
@@ -256,9 +274,413 @@ const JS_RESERVED = new Set([
 const VALID_IDENT = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u
 const NON_JS_ASSET_EXT = /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|wasm|json|txt|md|html|vue|svelte)$/i
 const JS_FILE_EXT = /\.(?:[cm]?js|jsx|ts|tsx)$/i
+const STATIC_ASSET_EXT = /\.(?:svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|ogg|mp3|wav|flac|aac)$/i
+const UNSUPPORTED_EXT = /\.(?:scss|sass|less|styl|stylus|pcss|postcss|wasm|svelte|mdx)$/i
 const VENDOR_INVALIDATING = /(?:^|\/)(?:package\.json|package-lock\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock|vite\.config\.[^/]+|tsconfig[^/]*\.json|jsconfig\.json)$/
+const ROLLDOWN_INVALIDATING = /(?:^|\/)(?:postcss\.config\.[^/]+|\.postcssrc(?:\.[^/]+)?|tailwind\.config\.[^/]+|\.env(?:\.[^/]+)?|public\/)/
+const VITE_CONFIG_FILES = [
+  'vite.config.js', 'vite.config.mjs', 'vite.config.ts',
+  'vite.config.mts', 'vite.config.cjs', 'vite.config.cts',
+]
+const UNSAFE_PROJECT_FILES = [
+  'postcss.config.js', 'postcss.config.cjs', 'postcss.config.mjs', 'postcss.config.ts', 'postcss.config.cts', 'postcss.config.mts',
+  '.postcssrc', '.postcssrc.json', '.postcssrc.js', '.postcssrc.cjs', '.postcssrc.mjs', '.postcssrc.yaml', '.postcssrc.yml',
+  'tailwind.config.js', 'tailwind.config.cjs', 'tailwind.config.mjs', 'tailwind.config.ts', 'tailwind.config.cts', 'tailwind.config.mts',
+  '.env', '.env.local', '.env.production', '.env.production.local',
+]
+const ASSET_MIME: Record<string, string> = {
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.otf': 'font/otf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.ogg': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+}
 const MAX_CACHED_VENDORS = 48
 const VENDOR_KEY_NAMESPACE = 'vendor-v5'
+const ROLLDOWN_BAILOUT = Symbol('rolldown-bailout')
+const viteVersionCache = new Map<string, string>()
+const loadedConfigContent = new Map<string, { src: string; seq: number }>()
+
+class RolldownBailoutError extends Error {
+  readonly [ROLLDOWN_BAILOUT] = true
+  constructor(reason: string) {
+    super(reason)
+  }
+}
+
+function isRolldownBailout(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if ((err as any)[ROLLDOWN_BAILOUT]) return true
+  const errors = (err as any).errors
+  if (Array.isArray(errors) && errors.some(isRolldownBailout)) return true
+  const cause = (err as any).cause
+  if (cause && isRolldownBailout(cause)) return true
+  const msg = (err as any).message
+  if (typeof msg === 'string' && msg.includes('__DESIGN_ROLLDOWN_BAILOUT__')) return true
+  return false
+}
+
+function bailoutRolldown(reason: string): never {
+  throw new RolldownBailoutError('__DESIGN_ROLLDOWN_BAILOUT__:' + reason)
+}
+
+function getViteVersion(viteEntry: string): string {
+  const cached = viteVersionCache.get(viteEntry)
+  if (cached !== undefined) return cached
+  try {
+    // viteEntry is <dir>/node_modules/vite/dist/node/index.js
+    const pkgPath = join(dirname(dirname(dirname(viteEntry))), 'package.json')
+    const version = String(JSON.parse(readFileSync(pkgPath, 'utf8'))?.version ?? '')
+    viteVersionCache.set(viteEntry, version)
+    return version
+  } catch {
+    return ''
+  }
+}
+
+function findViteConfigFile(base: string): string | undefined {
+  for (const name of VITE_CONFIG_FILES) {
+    const p = join(base, name)
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
+
+function stripJsComments(src: string): string {
+  return src.replace(
+    /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    m => (m.startsWith('//') || m.startsWith('/*') ? ' ' : m),
+  )
+}
+
+// Fast native ESM config loader: avoids Vite's slow rolldown config bundling
+// (40-60ms cold + defeats NODE_COMPILE_CACHE) for self-contained ESM configs.
+async function loadViteConfigFast(
+  viteMod: any,
+  base: string,
+): Promise<Record<string, any>> {
+  const cfgFile = findViteConfigFile(base)
+  if (!cfgFile) return {}
+  const isMjs = cfgFile.endsWith('.mjs') || cfgFile.endsWith('.mts')
+  const isJsOrTs = cfgFile.endsWith('.js') || cfgFile.endsWith('.ts')
+  if (isMjs || isJsOrTs) {
+    try {
+      let isEsm = isMjs
+      if (!isEsm) {
+        const pkgPath = join(base, 'package.json')
+        if (existsSync(pkgPath)) {
+          isEsm = JSON.parse(readFileSync(pkgPath, 'utf8'))?.type === 'module'
+        }
+      }
+      if (isEsm) {
+        const info = statSync(cfgFile)
+        if (info.size < 16384) {
+          const src = readFileSync(cfgFile, 'utf8')
+          if (
+            !/(?:from|import)\s*['"]\.\.?\//.test(src) &&
+            !/\b(?:require|__dirname|__filename|module\.exports|exports\.)\b/.test(src)
+          ) {
+            const prev = loadedConfigContent.get(cfgFile)
+            let seq = prev?.seq ?? 0
+            if (prev && prev.src !== src) seq++
+            const baseUrl = pathToFileURL(cfgFile).href
+            const url = seq === 0 ? baseUrl : `${baseUrl}?v=${seq}`
+            const mod = await import(url)
+            loadedConfigContent.set(cfgFile, { src, seq })
+            const raw = mod?.default ?? mod
+            const cfg = typeof raw === 'function'
+              ? await raw({ command: 'build', mode: 'production', isSsrBuild: false, isPreview: false })
+              : raw
+            if (cfg && typeof cfg === 'object') return cfg
+          }
+        }
+      }
+    } catch {
+      // Fall through to Vite's loader (handles non-erasable TS, CJS interop, etc.)
+    }
+  }
+  if (typeof viteMod.loadConfigFromFile === 'function') {
+    const loaded = await viteMod.loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, base)
+    return loaded?.config ?? {}
+  }
+  return {}
+}
+
+// Strictly recognizes standard zero-option React/Vue/vanilla Vite configs
+// eligible for direct Rolldown bundling without importing Vite.
+function inspectRolldownApp(root: string, base: string): RolldownAppPlan | undefined {
+  const dirs = root === base ? [base] : [base, root]
+  for (const dir of dirs) {
+    for (const file of UNSAFE_PROJECT_FILES) {
+      if (existsSync(join(dir, file))) return undefined
+    }
+  }
+  const publicDir = join(base, 'public')
+  if (existsSync(publicDir)) {
+    try {
+      if (readdirSync(publicDir).length > 0) return undefined
+    } catch {
+      return undefined
+    }
+  }
+  const pkgPath = join(base, 'package.json')
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+      if (pkg?.postcss) return undefined
+    } catch {
+      return undefined
+    }
+  }
+  const tsPath = join(base, 'tsconfig.json')
+  if (existsSync(tsPath)) {
+    try {
+      const rawTs = stripJsComments(readFileSync(tsPath, 'utf8')).replace(/,\s*([}\]])/g, '$1')
+      const tsCfg = JSON.parse(rawTs)
+      if (tsCfg?.extends) return undefined
+      const co = tsCfg?.compilerOptions
+      if (co && (
+        co.paths || co.baseUrl || co.jsxImportSource || co.jsxFactory ||
+        co.jsxFragmentFactory || co.experimentalDecorators || co.emitDecoratorMetadata ||
+        (co.jsx && co.jsx !== 'react-jsx' && co.jsx !== 'preserve')
+      )) {
+        return undefined
+      }
+    } catch {
+      return undefined
+    }
+  }
+
+  const cfgFile = findViteConfigFile(base)
+  if (!cfgFile) return { base, framework: 'none', configKey: 'none' }
+  if (cfgFile.endsWith('.cjs') || cfgFile.endsWith('.cts')) return undefined
+
+  let src: string
+  try {
+    const info = statSync(cfgFile)
+    if (info.size > 4096) return undefined
+    src = readFileSync(cfgFile, 'utf8')
+  } catch {
+    return undefined
+  }
+  const stripped = stripJsComments(src).trim()
+  const exportIdx = stripped.indexOf('export default')
+  if (exportIdx < 0) return undefined
+
+  const head = stripped.slice(0, exportIdx).trim()
+  const tail = stripped.slice(exportIdx + 'export default'.length).trim().replace(/;+\s*$/, '').trim()
+
+  let defineConfigIdent: string | undefined
+  let reactIdent: string | undefined
+  let vueIdent: string | undefined
+
+  if (head) {
+    const importRe = /^import\s+(?:(\{\s*defineConfig(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*\})\s+from\s+['"]vite['"]|([A-Za-z_$][\w$]*)\s+from\s+['"](@vitejs\/plugin-(?:react|react-swc|vue))['"])\s*;?\s*/
+    let rem = head
+    while (rem.length > 0) {
+      const m = importRe.exec(rem)
+      if (!m) return undefined
+      if (m[1]) {
+        defineConfigIdent = m[2] ?? 'defineConfig'
+      } else if (m[3] && m[4]) {
+        if (m[4] === '@vitejs/plugin-vue') vueIdent = m[3]
+        else reactIdent = m[3]
+      }
+      rem = rem.slice(m[0].length)
+    }
+  }
+
+  let body = tail
+  if (defineConfigIdent && body.startsWith(defineConfigIdent)) {
+    const wrapped = new RegExp(`^${defineConfigIdent}\\s*\\(([\\s\\S]*)\\)$`).exec(body)
+    if (!wrapped) return undefined
+    body = wrapped[1].trim()
+  }
+  if (!body.startsWith('{') || !body.endsWith('}')) return undefined
+  const inner = body.slice(1, -1).trim().replace(/,\s*$/, '').trim()
+  if (!inner) return { base, framework: 'none', configKey: stripped }
+
+  const pluginsMatch = /^plugins\s*:\s*\[([\s\S]*)\]$/.exec(inner)
+  if (!pluginsMatch) return undefined
+  const pluginList = pluginsMatch[1].trim().replace(/,\s*$/, '').trim()
+  if (!pluginList) return { base, framework: 'none', configKey: stripped }
+
+  const callMatch = /^([A-Za-z_$][\w$]*)\s*\(\s*\)$/.exec(pluginList)
+  if (!callMatch) return undefined
+  const callee = callMatch[1]
+  if (callee === reactIdent) return { base, framework: 'react', configKey: stripped }
+  if (callee === vueIdent) return { base, framework: 'vue', configKey: stripped }
+  return undefined
+}
+
+type ParsedSimpleHtml = {
+  raw: string
+  entryFile: string
+  scriptTagMatch: string
+}
+
+function parseSimpleIndexHtml(base: string): ParsedSimpleHtml | undefined {
+  const htmlPath = join(base, 'index.html')
+  if (!existsSync(htmlPath)) return undefined
+  let raw: string
+  try {
+    raw = readFileSync(htmlPath, 'utf8')
+  } catch {
+    return undefined
+  }
+  // Env placeholders or inline <style> blocks need Vite's HTML/CSS pipeline.
+  if (/%[A-Z0-9_]+%/.test(raw) || /<style\b/i.test(raw)) return undefined
+
+  // Any local <link href=...> or <img/source src=...> needs Vite's HTML asset rewriting.
+  const isExternalRef = (ref: string) => /^(?:https?:|\/\/|data:|#|mailto:|tel:)/i.test(ref.trim())
+  for (const m of raw.matchAll(/<link\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const ref = m[1] ?? m[2] ?? m[3] ?? ''
+    if (ref && !isExternalRef(ref)) return undefined
+  }
+  for (const m of raw.matchAll(/<(?:img|source|video|audio)\b[^>]*\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+    const ref = m[1] ?? m[2] ?? m[3] ?? ''
+    if (ref && !isExternalRef(ref)) return undefined
+  }
+
+  let entryMatch: { tag: string; src: string } | undefined
+  for (const m of raw.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    const attrs = m[1] ?? ''
+    const content = m[2] ?? ''
+    const isModule = /\btype\s*=\s*(?:"module"|'module'|module(?:\s|$))/i.test(attrs)
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs)
+    const srcVal = srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '') : undefined
+    if (isModule) {
+      if (!srcVal || content.trim().length > 0 || isExternalRef(srcVal) || srcVal.includes('?') || entryMatch) {
+        return undefined
+      }
+      entryMatch = { tag: m[0], src: srcVal }
+    } else if (srcVal && !isExternalRef(srcVal)) {
+      return undefined
+    }
+  }
+  if (!entryMatch) return undefined
+
+  const relEntry = entryMatch.src.replace(/^\/+/, '')
+  const entryFile = resolvePath(base, relEntry)
+  if (!entryFile.startsWith(base) || !JS_FILE_EXT.test(entryFile) || !existsSync(entryFile)) {
+    return undefined
+  }
+  return { raw, entryFile, scriptTagMatch: entryMatch.tag }
+}
+
+function hasUnsupportedCssFeatures(css: string): boolean {
+  return /(?:^|[\s;{}])@import\b/i.test(css) || /\burl\(\s*['"]?(?!data:|https?:|#|\/\/)/i.test(css)
+}
+
+function rewriteSimpleHtml(
+  raw: string,
+  scriptTagMatch: string,
+  normPrefix: string,
+  entryFileName: string,
+  cssFileName: string | undefined,
+  vendorEntry: VendorCacheEntry | undefined,
+  vendorPrefix: string,
+): string {
+  const replacementScript = `<script type="module" crossorigin src="${normPrefix}${entryFileName}"></script>`
+  let html = raw.replace(scriptTagMatch, replacementScript)
+
+  if (vendorEntry) {
+    const preloadFiles = vendorEntry.preloadFiles ?? vendorEntry.files
+    if (preloadFiles.length) {
+      const preloadTags = preloadFiles
+        .map(file => `<link rel="modulepreload" href="${vendorPrefix}${file}">`)
+        .join('\n')
+      if (/<head\b[^>]*>/i.test(html)) {
+        html = html.replace(/<head\b[^>]*>/i, m => `${m}\n${preloadTags}`)
+      } else if (/^<!doctype\b[^>]*>/i.test(html)) {
+        html = html.replace(/^<!doctype\b[^>]*>/i, m => `${m}\n${preloadTags}`)
+      } else {
+        html = preloadTags + '\n' + html
+      }
+    }
+  }
+
+  if (cssFileName) {
+    const cssTag = `<link rel="stylesheet" crossorigin href="${normPrefix}${cssFileName}">`
+    if (/<\/head>/i.test(html)) {
+      html = html.replace(/<\/head>/i, `${cssTag}\n</head>`)
+    } else {
+      html = html.replace(replacementScript, `${cssTag}\n${replacementScript}`)
+    }
+  }
+  return html
+}
+
+const vueCompilerByBase = new Map<string, any>()
+
+function createWrappedVuePlugin(pluginVueMod: any, base: string, prefix: string) {
+  const factory = pluginVueMod?.default ?? pluginVueMod
+  const cachedCompiler = vueCompilerByBase.get(base)
+  const vuePlugin = cachedCompiler ? factory({ compiler: cachedCompiler }) : factory()
+  const fakeConfig = {
+    root: base,
+    isProduction: true,
+    command: 'build',
+    base: prefix,
+    css: { devSourcemap: false },
+    build: { sourcemap: false, ssr: false },
+    server: { fs: { strict: false } },
+    define: {
+      __VUE_OPTIONS_API__: true,
+      __VUE_PROD_DEVTOOLS__: false,
+      __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: false,
+    },
+    logger: { warn() {}, error() {}, info() {} },
+  }
+  vuePlugin.configResolved?.(fakeConfig)
+  if (!cachedCompiler && vuePlugin.api?.options?.compiler) {
+    vueCompilerByBase.set(base, vuePlugin.api.options.compiler)
+  }
+  const fakeEnv = { config: fakeConfig, name: 'client' }
+  for (const hook of ['resolveId', 'load', 'transform'] as const) {
+    const h = vuePlugin[hook]
+    if (!h) continue
+    const wrap = (fn: any) => function (this: any, ...args: any[]) {
+      if (!this.environment) this.environment = fakeEnv
+      return fn.apply(this, args)
+    }
+    if (typeof h === 'function') vuePlugin[hook] = wrap(h)
+    else if (typeof h?.handler === 'function') h.handler = wrap(h.handler)
+  }
+  return vuePlugin
+}
+
+function normalizeRolldownDefines(
+  capturedDefine: Record<string, any> | undefined,
+  extraDefine: Record<string, string> = {},
+): Record<string, string> {
+  const out: Record<string, string> = {
+    'process.env.NODE_ENV': '"production"',
+    ...extraDefine,
+  }
+  if (capturedDefine) {
+    for (const [k, v] of Object.entries(capturedDefine)) {
+      if (typeof v === 'string') out[k] = v
+      else if (typeof v === 'boolean' || typeof v === 'number') out[k] = String(v)
+    }
+  }
+  return out
+}
 
 export function sharedWorkspaceVendorDir(root: string, cacheDir?: string): string {
   if (cacheDir) return join(cacheDir, 'vendor')
@@ -512,22 +934,10 @@ async function evictVendorCache(vendorRoot: string, keep: string) {
   } catch {}
 }
 
-async function prebundleVendor(
-  viteMod: any,
+function buildVendorInputs(
   base: string,
-  baseCfg: Record<string, any>,
-  capturedDefine: Record<string, any> | undefined,
-  vendorRoot: string,
-  key: string,
   observed: Map<string, ObservedBareDep>,
-  state: WarmState,
-): Promise<void> {
-  const existing = loadVendorFromDisk(vendorRoot, key)
-  if (existing) {
-    state.vendor = existing
-    return
-  }
-
+): { inputMap: Record<string, string>; virtualEntries: Map<string, string>; specToFile: Record<string, string> } {
   const req = createRequire(join(base, 'package.json'))
   const inputMap: Record<string, string> = {}
   const virtualEntries = new Map<string, string>()
@@ -559,20 +969,161 @@ async function prebundleVendor(
       specToFile[spec] = chunkName + '.js'
     }
   }
+  return { inputMap, virtualEntries, specToFile }
+}
 
+async function finalizeVendorBundle(
+  outputs: any[],
+  tmpDir: string,
+  finalDir: string,
+  vendorRoot: string,
+  key: string,
+  specToFile: Record<string, string>,
+  state: WarmState,
+): Promise<void> {
+  const allChunks = outputs.every((r: any) => Array.isArray(r?.output) && r.output.every((o: any) => o.type === 'chunk'))
+  if (!allChunks) {
+    // A dependency emitted CSS/WASM/assets; skip vendor externalization to preserve asset ordering.
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    state.vendorDisabledKey = key
+    return
+  }
+  const files = (await readdir(tmpDir)).filter(f => f.endsWith('.js')).sort()
+  if (!files.length) {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    state.vendorDisabledKey = key
+    return
+  }
+  const { preloadFiles, staticDeps } = extractVendorStaticGraph(outputs, files)
+  await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({ specToFile, files, preloadFiles, staticDeps }))
+  await writeFile(join(tmpDir, '.ready'), 'ok')
+  try {
+    await rename(tmpDir, finalDir)
+  } catch {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+  }
+  const loaded = loadVendorFromDisk(vendorRoot, key)
+  if (loaded) state.vendor = loaded
+  void evictVendorCache(vendorRoot, key)
+}
+
+async function prebundleVendorWithRolldown(
+  rolldownMod: any,
+  base: string,
+  define: Record<string, string>,
+  vendorRoot: string,
+  key: string,
+  observed: Map<string, ObservedBareDep>,
+  state: WarmState,
+): Promise<void> {
+  const existing = loadVendorFromDisk(vendorRoot, key)
+  if (existing) {
+    state.vendor = existing
+    return
+  }
+  const { inputMap, virtualEntries, specToFile } = buildVendorInputs(base, observed)
+  if (!Object.keys(inputMap).length) {
+    state.vendorDisabledKey = key
+    return
+  }
+  await mkdir(vendorRoot, { recursive: true, mode: 0o700 })
+  const tmpDir = join(vendorRoot, '.tmp-' + randomBytes(6).toString('hex'))
+  const finalDir = join(vendorRoot, key)
+  const virtualPlugin = {
+    name: 'design-vendor-virtual',
+    resolveId: {
+      filter: { id: /^\0design-vendor:/ },
+      handler(id: string) { return virtualEntries.has(id) ? id : null },
+    },
+    load: {
+      filter: { id: /^\0design-vendor:/ },
+      handler(id: string) { return virtualEntries.get(id) ?? null },
+    },
+  }
+  let bundle: any
+  try {
+    bundle = await rolldownMod.rolldown({
+      input: inputMap,
+      cwd: base,
+      platform: 'browser',
+      onwarn() {},
+      preserveEntrySignatures: 'allow-extension',
+      treeshake: true,
+      transform: { define },
+      plugins: virtualEntries.size ? [virtualPlugin] : [],
+    })
+    const res = await bundle.write({
+      dir: tmpDir,
+      format: 'es',
+      minify: true,
+      entryFileNames: '[name].js',
+      chunkFileNames: 'chunk-[name]-[hash].js',
+      assetFileNames: 'asset-[name]-[hash][extname]',
+    })
+    await finalizeVendorBundle([res], tmpDir, finalDir, vendorRoot, key, specToFile, state)
+  } catch {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    state.vendorDisabledKey = key
+  } finally {
+    await bundle?.close?.().catch(() => {})
+  }
+}
+
+async function prebundleVendor(
+  viteMod: any,
+  base: string,
+  baseCfg: Record<string, any>,
+  capturedDefine: Record<string, any> | undefined,
+  vendorRoot: string,
+  key: string,
+  observed: Map<string, ObservedBareDep>,
+  state: WarmState,
+): Promise<void> {
+  const existing = loadVendorFromDisk(vendorRoot, key)
+  if (existing) {
+    state.vendor = existing
+    return
+  }
+
+  const { inputMap, virtualEntries, specToFile } = buildVendorInputs(base, observed)
   if (!Object.keys(inputMap).length) {
     state.vendorDisabledKey = key
     return
   }
 
+  // Prefer direct Rolldown when available and no custom resolve aliases exist;
+  // skips Vite's 40+ plugin setup while preserving `minify: true`.
+  if (viteMod.rolldownVersion && !baseCfg?.resolve) {
+    const rolldownEntry = findInModules([base], 'rolldown/dist/index.mjs')
+    if (rolldownEntry) {
+      try {
+        const rolldownMod = state.rolldownEntry === rolldownEntry && state.rolldownMod
+          ? state.rolldownMod
+          : await import(pathToFileURL(rolldownEntry).href).then(mod => {
+              state.rolldownMod = mod
+              state.rolldownEntry = rolldownEntry
+              return mod
+            })
+        const define = normalizeRolldownDefines(capturedDefine ?? baseCfg?.define)
+        await prebundleVendorWithRolldown(rolldownMod, base, define, vendorRoot, key, observed, state)
+        return
+      } catch {
+        // Fall back to viteMod.build below.
+      }
+    }
+  }
+
   await mkdir(vendorRoot, { recursive: true, mode: 0o700 })
   const tmpDir = join(vendorRoot, '.tmp-' + randomBytes(6).toString('hex'))
   const finalDir = join(vendorRoot, key)
-  const bundlerKey = viteMod.rolldownVersion ? 'rolldownOptions' : 'rollupOptions'
+  const isRolldownPre = Boolean(viteMod.rolldownVersion)
+  const bundlerKey = isRolldownPre ? 'rolldownOptions' : 'rollupOptions'
+  const resolveVirtual = (id: string) => (virtualEntries.has(id) ? id : null)
+  const loadVirtual = (id: string) => virtualEntries.get(id) ?? null
   const virtualPlugin = {
     name: 'design-vendor-virtual',
-    resolveId(id: string) { return virtualEntries.has(id) ? id : null },
-    load(id: string) { return virtualEntries.get(id) ?? null },
+    resolveId: isRolldownPre ? { filter: { id: /^\0design-vendor:/ }, handler: resolveVirtual } : resolveVirtual,
+    load: isRolldownPre ? { filter: { id: /^\0design-vendor:/ }, handler: loadVirtual } : loadVirtual,
   }
 
   const prevNodeEnv = process.env.NODE_ENV
@@ -610,30 +1161,7 @@ async function prebundleVendor(
       },
     })
     const outputs = Array.isArray(res) ? res : [res]
-    const allChunks = outputs.every((r: any) => Array.isArray(r?.output) && r.output.every((o: any) => o.type === 'chunk'))
-    if (!allChunks) {
-      // A dependency emitted CSS/WASM/assets; skip vendor externalization to preserve asset ordering.
-      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
-      state.vendorDisabledKey = key
-      return
-    }
-    const files = (await readdir(tmpDir)).filter(f => f.endsWith('.js')).sort()
-    if (!files.length) {
-      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
-      state.vendorDisabledKey = key
-      return
-    }
-    const { preloadFiles, staticDeps } = extractVendorStaticGraph(outputs, files)
-    await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({ specToFile, files, preloadFiles, staticDeps }))
-    await writeFile(join(tmpDir, '.ready'), 'ok')
-    try {
-      await rename(tmpDir, finalDir)
-    } catch {
-      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
-    }
-    const loaded = loadVendorFromDisk(vendorRoot, key)
-    if (loaded) state.vendor = loaded
-    void evictVendorCache(vendorRoot, key)
+    await finalizeVendorBundle(outputs, tmpDir, finalDir, vendorRoot, key, specToFile, state)
   } catch {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     state.vendorDisabledKey = key
@@ -641,6 +1169,380 @@ async function prebundleVendor(
     if (prevNodeEnv === undefined) delete process.env.NODE_ENV
     else process.env.NODE_ENV = prevNodeEnv
   }
+}
+
+async function ensureRolldownModules(
+  root: string,
+  base: string,
+  framework: 'none' | 'react' | 'vue',
+  state?: WarmState,
+): Promise<{ rolldownMod: any; pluginVueMod?: any } | undefined> {
+  const rolldownEntry = state?.rolldownEntry && existsSync(state.rolldownEntry)
+    ? state.rolldownEntry
+    : findInModules([base, root], 'rolldown/dist/index.mjs')
+  if (!rolldownEntry) return undefined
+
+  const pluginVueEntry = framework === 'vue'
+    ? (state?.pluginVueEntry && existsSync(state.pluginVueEntry)
+        ? state.pluginVueEntry
+        : findInModules([base, root], '@vitejs/plugin-vue/dist/index.mjs'))
+    : undefined
+  if (framework === 'vue' && !pluginVueEntry) return undefined
+
+  const loadRd = state?.rolldownEntry === rolldownEntry && state.rolldownMod
+    ? Promise.resolve(state.rolldownMod)
+    : import(pathToFileURL(rolldownEntry).href).then(mod => {
+        if (typeof mod?.rolldown !== 'function') return undefined
+        if (state) {
+          state.rolldownMod = mod
+          state.rolldownEntry = rolldownEntry
+        }
+        return mod
+      })
+
+  const loadVue = pluginVueEntry
+    ? (state?.pluginVueEntry === pluginVueEntry && state.pluginVueMod
+        ? Promise.resolve(state.pluginVueMod)
+        : import(pathToFileURL(pluginVueEntry).href).then(mod => {
+            if (state) {
+              state.pluginVueMod = mod
+              state.pluginVueEntry = pluginVueEntry
+            }
+            return mod
+          }))
+    : Promise.resolve(undefined)
+
+  const [rolldownMod, pluginVueMod] = await Promise.all([loadRd, loadVue])
+  if (!rolldownMod || (framework === 'vue' && !pluginVueMod)) return undefined
+  return { rolldownMod, pluginVueMod }
+}
+
+async function tryRunRolldownAppBuild(
+  viteEntry: string,
+  root: string,
+  base: string,
+  destination: string,
+  prefix: string,
+  configOrDepsChanged: boolean,
+  opts: { state?: WarmState; cacheDir?: string; skipPrebundle?: boolean },
+): Promise<boolean> {
+  const { state, cacheDir, skipPrebundle } = opts
+  let plan: RolldownAppPlan | undefined
+  if (!configOrDepsChanged && state?.rolldownPlan && state.rolldownPlan.base === base) {
+    plan = state.rolldownPlan
+  } else {
+    plan = inspectRolldownApp(root, base)
+    if (state) state.rolldownPlan = plan
+  }
+  if (!plan) return false
+
+  const html = parseSimpleIndexHtml(base)
+  if (!html) return false
+
+  const allowVendor = Boolean(state)
+  const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, cacheDir) : undefined
+  const viteVersion = getViteVersion(viteEntry)
+  const vendorKey = allowVendor
+    ? (!configOrDepsChanged && state!.vendor ? state!.vendor.key : computeVendorKey(VENDOR_KEY_NAMESPACE, root, base, viteVersion))
+    : undefined
+
+  if (state && vendorKey && state.rolldownDisabledKey === vendorKey) return false
+
+  const mods = await ensureRolldownModules(root, base, plan.framework, state)
+  if (!mods) return false
+
+  let vendorEntry: VendorCacheEntry | undefined
+  if (allowVendor && vendorRoot && vendorKey && state!.vendorDisabledKey !== vendorKey) {
+    vendorEntry = state!.vendor?.key === vendorKey ? state!.vendor : loadVendorFromDisk(vendorRoot, vendorKey)
+    if (vendorEntry) state!.vendor = vendorEntry
+  }
+
+  const normPrefix = prefix.endsWith('/') ? prefix : prefix + '/'
+  const vendorPrefix = normPrefix + '__vendor/'
+  const shouldObserve = Boolean(!vendorEntry && allowVendor && !skipPrebundle && vendorRoot && vendorKey && state!.vendorDisabledKey !== vendorKey)
+  const observed = new Map<string, ObservedBareDep>()
+  const cssIdToPath = new Map<string, string>()
+  const assetIdToPath = new Map<string, string>()
+  const cssSeen = new Set<string>()
+  const cssChunks: string[] = []
+  const plugins: any[] = []
+
+  if (vendorEntry) {
+    plugins.push({
+      name: 'design-vendor-external',
+      resolveId: {
+        filter: { id: /^[^./\0]/ },
+        handler(source: string, importer?: string) {
+          if (!importer || importer.startsWith('\0')) return null
+          if (source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
+          const bySpec = vendorEntry!.specToFile[source]
+          return bySpec ? { id: vendorPrefix + bySpec, external: true } : null
+        },
+      },
+    })
+  } else if (shouldObserve) {
+    plugins.push({
+      name: 'design-vendor-observe',
+      resolveId: {
+        filter: { id: /^[^./#\0]/ },
+        handler(this: any, source: string, importer?: string, options?: any) {
+          if (!importer || importer.startsWith('\0') || importer.includes('/node_modules/') || importer.includes('\\node_modules\\')) return null
+          if (observed.has(source)) return null
+          if (/^[./#\0]|^[a-zA-Z]:[\\/]|^(?:virtual:|data:|https?:|node:)/.test(source)) return null
+          if (source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
+          return this.resolve(source, importer, { ...options, skipSelf: true }).then((resolved: any) => {
+            if (!resolved || resolved.external || !resolved.id || resolved.id.includes('?') || resolved.id.startsWith('\0')) return null
+            if (!JS_FILE_EXT.test(resolved.id)) return null
+            try {
+              const real = realpathSync(resolved.id)
+              if (!real.includes('/node_modules/') && !real.includes('\\node_modules\\')) return null
+              observed.set(source, { id: resolved.id, real, isEsm: false })
+            } catch {}
+            return null
+          })
+        },
+      },
+      buildEnd(this: any) {
+        for (const [, entry] of observed) {
+          const info = this.getModuleInfo(entry.id)
+          if (info && Array.isArray(info.exports) && info.exports.length > 0) {
+            entry.isEsm = true
+          }
+        }
+      },
+    })
+  }
+
+  plugins.push({
+    name: 'design-rolldown-assets',
+    resolveId: {
+      filter: {
+        id: /\?|\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|wasm|svelte|mdx|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|ogg|mp3|wav|flac|aac)$/i,
+      },
+      handler(this: any, source: string, importer?: string) {
+        if (source.startsWith('\0')) return null
+        if (source.includes('?')) {
+          if (plan!.framework === 'vue' && /[?&]vue\b/.test(source)) {
+            if (
+              /[?&](?:module|src=|type=custom)\b/.test(source) ||
+              /[?&]lang\.(?!css\b|js\b|ts\b|jsx\b|tsx\b|html\b)/.test(source)
+            ) {
+              bailoutRolldown('vue-query:' + source)
+            }
+            return null
+          }
+          bailoutRolldown('query:' + source)
+        }
+        if (UNSUPPORTED_EXT.test(source) || /\.module\.css$/i.test(source)) {
+          bailoutRolldown('ext:' + source)
+        }
+        const isCss = /\.css$/i.test(source)
+        const isAsset = !isCss && STATIC_ASSET_EXT.test(source)
+        if (!isCss && !isAsset) return null
+
+        const finish = (resolvedPath: string | undefined) => {
+          if (!resolvedPath || !existsSync(resolvedPath)) return null
+          if (isCss) {
+            const vid = '\0design-css:' + resolvedPath.replace(/\.css$/i, '.js')
+            cssIdToPath.set(vid, resolvedPath)
+            return { id: vid, moduleSideEffects: true }
+          }
+          const vid = '\0design-asset:' + resolvedPath + '.js'
+          assetIdToPath.set(vid, resolvedPath)
+          return { id: vid, moduleSideEffects: false }
+        }
+
+        if (source.startsWith('.')) {
+          if (!importer || importer.startsWith('\0')) bailoutRolldown('rel-no-importer:' + source)
+          return finish(resolvePath(dirname(importer), source))
+        }
+        if (source.startsWith('/')) {
+          return finish(existsSync(source) ? source : join(base, source.slice(1)))
+        }
+        return this.resolve(source, importer, { skipSelf: true }).then((res: any) => {
+          if (!res || res.external || !res.id || res.id.startsWith('\0')) return null
+          return finish(res.id)
+        })
+      },
+    },
+    load: {
+      filter: { id: /^\0design-(?:css|asset):/ },
+      handler(this: any, id: string) {
+        const cssPath = cssIdToPath.get(id)
+        if (cssPath) {
+          const cssText = readFileSync(cssPath, 'utf8')
+          if (hasUnsupportedCssFeatures(cssText)) bailoutRolldown('css-feature:' + cssPath)
+          if (!cssSeen.has(cssPath)) {
+            cssSeen.add(cssPath)
+            cssChunks.push(cssText)
+          }
+          return { code: '', moduleType: 'js' }
+        }
+        const assetPath = assetIdToPath.get(id)
+        if (assetPath) {
+          const buf = readFileSync(assetPath)
+          const ext = extname(assetPath).toLowerCase()
+          if (buf.length < 4096) {
+            const mime = ASSET_MIME[ext] ?? 'application/octet-stream'
+            return {
+              code: `export default ${JSON.stringify(`data:${mime};base64,${buf.toString('base64')}`)};\n`,
+              moduleType: 'js',
+            }
+          }
+          const hash = createHash('sha256').update(buf).digest('base64url').slice(0, 8)
+          const stem = basename(assetPath, extname(assetPath))
+          const fileName = `assets/${stem}-${hash}${ext}`
+          this.emitFile({ type: 'asset', fileName, source: buf })
+          return {
+            code: `export default ${JSON.stringify(normPrefix + fileName)};\n`,
+            moduleType: 'js',
+          }
+        }
+        return null
+      },
+    },
+    transform: {
+      filter: { id: { exclude: [/^\0/, /[\\/]node_modules[\\/]/] }, code: 'import.meta.' },
+      handler(code: string, id: string) {
+        if (
+          /\bimport\.meta\.(?:glob|hot|url)\b/.test(code) ||
+          /\bimport\.meta\.env(?!\.(?:MODE|BASE_URL|PROD|DEV|SSR)\b)/.test(code)
+        ) {
+          bailoutRolldown('import-meta:' + id)
+        }
+        return null
+      },
+    },
+    generateBundle(this: any, _options: any, bundleObj: Record<string, any>) {
+      let entryFileName: string | undefined
+      for (const item of Object.values(bundleObj)) {
+        if (item && item.type === 'chunk' && item.isEntry) {
+          entryFileName = item.fileName
+          break
+        }
+      }
+      if (!entryFileName) bailoutRolldown('missing-entry-chunk')
+      let cssFileName: string | undefined
+      if (cssChunks.length > 0) {
+        const combinedCss = cssChunks.join('\n')
+        const cssHash = createHash('sha256').update(combinedCss).digest('base64url').slice(0, 8)
+        cssFileName = `assets/style-${cssHash}.css`
+        this.emitFile({ type: 'asset', fileName: cssFileName, source: combinedCss })
+      }
+      const finalHtml = rewriteSimpleHtml(
+        html.raw,
+        html.scriptTagMatch,
+        normPrefix,
+        entryFileName,
+        cssFileName,
+        vendorEntry,
+        vendorPrefix,
+      )
+      this.emitFile({ type: 'asset', fileName: 'index.html', source: finalHtml })
+    },
+  })
+
+  if (plan.framework === 'vue') {
+    plugins.push(createWrappedVuePlugin(mods.pluginVueMod, base, normPrefix))
+    plugins.push({
+      name: 'design-vue-style-collect',
+      transform: {
+        filter: { id: /[?&]type=style\b.*lang\.css|lang\.css.*[?&]type=style\b/ },
+        handler(code: string, id: string) {
+          if (hasUnsupportedCssFeatures(code)) bailoutRolldown('vue-css-feature:' + id)
+          cssChunks.push(code)
+          return { code: '', moduleType: 'js' }
+        },
+      },
+    })
+  }
+
+  const extraDefine: Record<string, string> = {
+    'import.meta.env.MODE': '"production"',
+    'import.meta.env.BASE_URL': JSON.stringify(normPrefix),
+    'import.meta.env.PROD': 'true',
+    'import.meta.env.DEV': 'false',
+    'import.meta.env.SSR': 'false',
+    ...(plan.framework === 'vue' ? {
+      __VUE_OPTIONS_API__: 'true',
+      __VUE_PROD_DEVTOOLS__: 'false',
+      __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+    } : {}),
+  }
+  const define = normalizeRolldownDefines(undefined, extraDefine)
+
+  const existingEntries = existsSync(destination) ? readdirSync(destination) : []
+  const isEmptyDest = existingEntries.length === 0
+  if (!isEmptyDest) {
+    await Promise.all(existingEntries.map(name => rm(join(destination, name), { recursive: true, force: true })))
+  }
+
+  const vendorTask = vendorEntry ? copyVendorFiles(vendorEntry, destination) : undefined
+  let bundle: any
+  try {
+    bundle = await mods.rolldownMod.rolldown({
+      input: html.entryFile,
+      cwd: base,
+      platform: 'browser',
+      onwarn() {},
+      treeshake: true,
+      transform: {
+        define,
+        ...(plan.framework === 'react'
+          ? { jsx: { runtime: 'automatic' } }
+          : plan.framework === 'none'
+            ? { jsx: { runtime: 'classic' } }
+            : {}),
+      },
+      plugins,
+    })
+    const writeTask = bundle.write({
+      dir: destination,
+      format: 'es',
+      minify: false,
+      entryFileNames: 'assets/index-[hash].js',
+      chunkFileNames: 'assets/[name]-[hash].js',
+      assetFileNames: 'assets/[name]-[hash][extname]',
+    })
+    if (vendorTask) await Promise.all([writeTask, vendorTask])
+    else await writeTask
+  } catch (err: any) {
+    if (vendorTask) await vendorTask.catch(() => {})
+    const vuePluginInternalErr =
+      plan.framework === 'vue' &&
+      err instanceof Error &&
+      typeof err.stack === 'string' &&
+      err.stack.includes('@vitejs/plugin-vue') &&
+      (err.name === 'TypeError' || err.message.includes('Cannot read properties'))
+    if (isRolldownBailout(err) || vuePluginInternalErr) {
+      if (state && vendorKey) state.rolldownDisabledKey = vendorKey
+      return false
+    }
+    throw err
+  } finally {
+    await bundle?.close?.().catch(() => {})
+  }
+
+  if (shouldObserve && observed.size > 0 && state && vendorRoot && vendorKey) {
+    const vendorDefine = normalizeRolldownDefines(
+      undefined,
+      plan.framework === 'vue'
+        ? {
+            __VUE_OPTIONS_API__: 'true',
+            __VUE_PROD_DEVTOOLS__: 'false',
+            __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+          }
+        : {},
+    )
+    const pending = prebundleVendorWithRolldown(
+      mods.rolldownMod, base, vendorDefine, vendorRoot, vendorKey, observed, state,
+    ).catch(() => {}).finally(() => {
+      if (state.vendorPending === pending) state.vendorPending = undefined
+    })
+    state.vendorPending = pending
+  }
+
+  return true
 }
 
 export async function preloadViteAppState(
@@ -654,8 +1556,8 @@ export async function preloadViteAppState(
   try {
     if (typeof viteMod.loadConfigFromFile === 'function') {
       if (!state.viteConfig || state.viteConfig.base !== base || state.viteConfig.viteEntry !== viteEntry) {
-        const loaded = await viteMod.loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, base)
-        state.viteConfig = { base, viteEntry, config: loaded?.config ?? {} }
+        const cfg = await loadViteConfigFast(viteMod, base)
+        state.viteConfig = { base, viteEntry, config: cfg }
       }
       if (!state.viteConfig.config?.build?.lib) {
         const vendorRoot = sharedWorkspaceVendorDir(root, cacheDir)
@@ -665,6 +1567,41 @@ export async function preloadViteAppState(
       }
     }
   } catch {}
+}
+
+export async function preloadViteAppEntry(
+  viteEntry: string,
+  root: string,
+  base: string,
+  state: WarmState,
+  cacheDir?: string,
+): Promise<boolean> {
+  try {
+    const plan = inspectRolldownApp(root, base)
+    if (plan && parseSimpleIndexHtml(base)) {
+      const mods = await ensureRolldownModules(root, base, plan.framework, state)
+      if (mods) {
+        state.rolldownPlan = plan
+        const vendorRoot = sharedWorkspaceVendorDir(root, cacheDir)
+        const vendorKey = computeVendorKey(VENDOR_KEY_NAMESPACE, root, base, getViteVersion(viteEntry))
+        const loaded = loadVendorFromDisk(vendorRoot, vendorKey)
+        if (loaded) state.vendor = loaded
+        return Boolean(state.vendor)
+      }
+    }
+    const viteMod = state.viteEntry === viteEntry && state.viteMod
+      ? state.viteMod
+      : await import(pathToFileURL(viteEntry).href).then(mod => {
+          state.viteMod = mod
+          state.viteEntry = viteEntry
+          return mod
+        }).catch(() => undefined)
+    if (!viteMod) return false
+    await preloadViteAppState(viteMod, viteEntry, root, base, state, cacheDir)
+    return Boolean(state.viteConfig && state.vendor)
+  } catch {
+    return false
+  }
 }
 
 export async function runViteAppBuild(
@@ -694,8 +1631,7 @@ export async function runViteAppBuild(
     if (!configOrDepsChanged && state?.viteConfig && state.viteConfig.base === base && state.viteConfig.viteEntry === viteEntry) {
       baseCfg = state.viteConfig.config
     } else {
-      const loaded = await viteMod.loadConfigFromFile({ command: 'build', mode: 'production' }, undefined, base)
-      const cfg: Record<string, any> = loaded?.config ?? {}
+      const cfg = await loadViteConfigFast(viteMod, base)
       baseCfg = cfg
       if (state) state.viteConfig = { base, viteEntry, config: cfg }
     }
@@ -785,6 +1721,7 @@ export async function runViteAppBuild(
   if (shouldObserve) {
     const observeResolveId = async function (this: any, source: string, importer?: string, options?: any) {
       if (!importer || importer.startsWith('\0') || importer.includes('/node_modules/') || importer.includes('\\node_modules\\')) return null
+      if (observed.has(source)) return null
       if (/^[./#\0]|^[a-zA-Z]:[\\/]|^(?:virtual:|data:|https?:|node:)/.test(source)) return null
       if (source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true })
@@ -842,12 +1779,68 @@ export async function runViteAppBuild(
   }
 }
 
+export async function runViteAppEntry(
+  viteEntry: string,
+  root: string,
+  base: string,
+  destination: string,
+  prefix: string,
+  edited: string[],
+  opts: { state?: WarmState; cacheDir?: string; changes?: FileChanges; skipPrebundle?: boolean; chdirInFallback?: boolean } = {},
+): Promise<void> {
+  const { state, cacheDir, changes, skipPrebundle } = opts
+  if (state?.vendorPending) await state.vendorPending
+  forgetVueTypes([base], edited)
+
+  const changedFiles = changes ? [...changes.changed, ...changes.deleted].map(f => f.replaceAll('\\', '/')) : []
+  const configOrDepsChanged = !changes || changes.all ||
+    changedFiles.some(f => VENDOR_INVALIDATING.test(f))
+  const rolldownEnvChanged = configOrDepsChanged || changedFiles.some(f => ROLLDOWN_INVALIDATING.test(f))
+  if (configOrDepsChanged) {
+    vueCompilerSfcByDir.delete(base)
+    vueCompilerByBase.delete(base)
+    if (state) {
+      state.vendor = undefined
+      state.vendorDisabledKey = undefined
+    }
+  }
+  if (rolldownEnvChanged && state) {
+    state.rolldownPlan = undefined
+    state.rolldownDisabledKey = undefined
+  }
+
+  const builtDirect = await tryRunRolldownAppBuild(viteEntry, root, base, destination, prefix, rolldownEnvChanged, {
+    state,
+    cacheDir,
+    skipPrebundle,
+  })
+  if (builtDirect) return
+
+  let viteMod = state?.viteEntry === viteEntry ? state.viteMod : undefined
+  if (!viteMod) {
+    viteMod = await import(pathToFileURL(viteEntry).href)
+    if (typeof viteMod.build !== 'function') throw new Error('Vite module missing build()')
+    if (state) {
+      state.viteMod = viteMod
+      state.viteEntry = viteEntry
+    }
+  }
+  const shouldChdir = opts.chdirInFallback
+  const prevCwd = shouldChdir ? process.cwd() : undefined
+  if (shouldChdir && prevCwd !== base) process.chdir(base)
+  try {
+    await runViteAppBuild(viteMod, viteEntry, root, base, destination, prefix, edited, opts)
+  } finally {
+    if (shouldChdir && prevCwd && prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
+  }
+}
+
 export async function buildViteAppFast(
   root: string,
   base: string,
   destination: string,
   prefix: string,
-  options: { state?: WarmState; isolateThread?: boolean; changes?: FileChanges; cacheDir?: string } = {},
+  options: { state?: WarmState; isolateThread?: boolean; appWorker?: AppBuildWorker; changes?: FileChanges; cacheDir?: string } = {},
 ): Promise<void> {
   const edited = editedFiles(root, options.changes)
   const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
@@ -865,39 +1858,27 @@ export async function buildViteAppFast(
   let exitCode: number | null = 0
   try {
     if (options.isolateThread) {
-      let worker: AppBuildWorker | undefined = options.state?.appWorker
-      let ephemeral = false
+      let worker: AppBuildWorker | undefined = options.appWorker ?? options.state?.appWorker
+      let ownedEphemeral = false
+      const skipPrebundle = !options.state
       if (!worker || !worker.isAlive()) {
         worker = new AppBuildWorker()
         if (options.state) options.state.appWorker = worker
-        else ephemeral = true
+        else ownedEphemeral = true
       }
       try {
-        await worker.build(viteEntry, root, base, destination, prefix, edited, options.cacheDir, options.changes, ephemeral)
+        await worker.build(viteEntry, root, base, destination, prefix, edited, options.cacheDir, options.changes, skipPrebundle)
       } finally {
-        if (ephemeral) await worker.close()
+        if (ownedEphemeral) await worker.close()
       }
     } else {
       await withStdoutToStderr(async () => {
-        let viteMod = options.state?.viteEntry === viteEntry ? options.state.viteMod : undefined
-        if (!viteMod) {
-          viteMod = await import(pathToFileURL(viteEntry).href)
-          if (options.state) {
-            options.state.viteMod = viteMod
-            options.state.viteEntry = viteEntry
-          }
-        }
-        const prevCwd = process.cwd()
-        if (prevCwd !== base) process.chdir(base)
-        try {
-          await runViteAppBuild(viteMod, viteEntry, root, base, destination, prefix, edited, {
-            state: options.state,
-            cacheDir: options.cacheDir,
-            changes: options.changes,
-          })
-        } finally {
-          if (prevCwd !== base && existsSync(prevCwd)) process.chdir(prevCwd)
-        }
+        await runViteAppEntry(viteEntry, root, base, destination, prefix, edited, {
+          state: options.state,
+          cacheDir: options.cacheDir,
+          changes: options.changes,
+          chdirInFallback: true,
+        })
       })
     }
   } catch (error) {

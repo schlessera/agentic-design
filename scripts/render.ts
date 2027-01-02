@@ -31,6 +31,7 @@ export const LAUNCH_ARGS = [
   '--disable-hang-monitor',
   '--disable-popup-blocking',
   '--disable-prompt-on-repost',
+  '--disable-frame-rate-limit',
   '--host-resolver-rules=MAP *.localhost 127.0.0.1',
   '--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,PaintHolding,Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
 ]
@@ -64,7 +65,16 @@ const CONTROL_ENTRIES: [string, string][] = [
 const CONTROL_NAMES = CONTROL_ENTRIES.map(([name]) => name)
 const CONTROL_SELECTORS = CONTROL_ENTRIES.map(([, selector]) => selector)
 
-type Spare = { context: BrowserContext; page: Page; cdp: CDPSession; pageEnabled: boolean; frameId?: string; slot?: BrowserSlot }
+type Spare = {
+  context: BrowserContext
+  page: Page
+  cdp: CDPSession
+  pageEnabled: boolean
+  readyHarness?: boolean
+  readyBinding?: boolean
+  frameId?: string
+  slot?: BrowserSlot
+}
 
 type BrowserSlot = {
   browser: Browser
@@ -82,8 +92,20 @@ type RenderHooks = {
   unregister: (ctx: BrowserContext, slot?: BrowserSlot) => void
   aborted: () => boolean
   acquireBlank?: (width: number, height: number, theme: 'light' | 'dark' | undefined, touch: boolean) => Promise<Spare | undefined>
-  pickBrowser?: () => BrowserSlot
+  pickBrowser?: (pixels?: number) => { slot: BrowserSlot; release: () => void }
   deferClose?: (ctx: BrowserContext, slot?: BrowserSlot) => void
+}
+
+type CheckResult = { status?: number; err?: boolean; flags?: boolean[]; foundations?: Foundations; replayError?: string }
+
+let nextReadyId = 1
+
+function formatCdpException(details?: { text?: string; exception?: { description?: string; value?: unknown } }): string {
+  const raw = details?.exception?.description
+    ?? (details?.exception?.value !== undefined ? String(details.exception.value) : undefined)
+    ?? details?.text
+    ?? 'Evaluation failed'
+  return raw.split('\n')[0].replace(/^Error:\s*/, '')
 }
 
 async function navigateCdp(context: BrowserContext, cdp: CDPSession, href: string, timeoutMs = 15000): Promise<void> {
@@ -252,6 +274,113 @@ const FAST_CHECK_FN = `async function(opts) {
   return { status, err, flags, foundations };
 }`
 
+const READY_HARNESS_SCRIPT = `(() => {
+  if (window !== window.top) return;
+  const MC = globalThis.MessageChannel;
+  const stringify = JSON.stringify;
+  const defaultSelectors = ${JSON.stringify(CONTROL_SELECTORS)};
+  let started = false;
+  const trigger = () => {
+    const opts = globalThis.__dcOpts;
+    if (!opts || started) return;
+    started = true;
+    if (opts.wantControls && !opts.selectors) opts.selectors = defaultSelectors;
+    const emit = payload => {
+      const fn = globalThis.__designReady;
+      if (typeof fn === 'function') fn(stringify(payload));
+    };
+    const run = () => {
+      const check = ${FAST_CHECK_FN};
+      Promise.resolve(check(opts)).then(
+        value => emit({ id: opts.id, ok: true, value }),
+        err => emit({ id: opts.id, ok: false, error: err instanceof Error ? err.message : String(err) }),
+      );
+    };
+    if (typeof MC === 'function') {
+      const ch = new MC();
+      ch.port1.onmessage = run;
+      ch.port2.postMessage(0);
+    } else {
+      setTimeout(run, 0);
+    }
+  };
+  const arm = () => {
+    if (started || !globalThis.__dcOpts) return;
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', trigger, { once: true });
+      if (document.readyState !== 'loading') trigger();
+    } else {
+      trigger();
+    }
+  };
+  globalThis.__dcArm = arm;
+  arm();
+})();`
+
+async function navigateAndCheckReady(
+  context: BrowserContext,
+  cdp: CDPSession,
+  href: string,
+  opts: Record<string, unknown>,
+  setupOps: Promise<unknown>[],
+  cdpErrors: string[],
+  navTimeoutMs = 15000,
+): Promise<{ ok: true; value: CheckResult } | { ok: false; error: string }> {
+  const id = nextReadyId++
+  let onBinding: ((ev: { name: string; payload: string }) => void) | undefined
+  let onException: ((ev: { exceptionDetails?: { text?: string; exception?: { description?: string; value?: unknown } } }) => void) | undefined
+  let onDcl: (() => void) | undefined
+  let onClose: (() => void) | undefined
+  let navTimer: ReturnType<typeof setTimeout> | undefined
+  let readyTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const ready = new Promise<{ ok: true; value: CheckResult } | { ok: false; error: string }>((resolve, reject) => {
+      onException = ev => {
+        cdpErrors.push(formatCdpException(ev.exceptionDetails))
+      }
+      onBinding = ev => {
+        if (ev.name !== '__designReady') return
+        try {
+          const msg = JSON.parse(ev.payload)
+          if (msg && msg.id === id) {
+            if (msg.ok) resolve({ ok: true, value: msg.value as CheckResult })
+            else resolve({ ok: false, error: String(msg.error ?? 'Evaluation failed') })
+          }
+        } catch {}
+      }
+      onDcl = () => {
+        if (navTimer) { clearTimeout(navTimer); navTimer = undefined }
+        if (!readyTimer) {
+          readyTimer = setTimeout(() => resolve({ ok: false, error: 'Timed out waiting for preview' }), navTimeoutMs + 5000)
+        }
+      }
+      onClose = () => reject(new Error('Capture canceled'))
+      navTimer = setTimeout(() => reject(new Error('Timed out waiting for navigation')), navTimeoutMs)
+      cdp.on('Runtime.exceptionThrown', onException)
+      cdp.on('Runtime.bindingCalled', onBinding)
+      cdp.on('Page.domContentEventFired', onDcl)
+      context.on('close', onClose)
+    })
+    ready.catch(() => {})
+    const optsScript = `globalThis.__dcOpts=${JSON.stringify({ ...opts, id })};globalThis.__dcArm?.();`
+    const navRes = await Promise.all([
+      ...setupOps,
+      cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: optsScript }),
+      cdp.send('Page.navigate', { url: href }),
+    ])
+    const nav = navRes[navRes.length - 1] as { errorText?: string }
+    if (nav.errorText) throw new Error('Preview did not load (' + nav.errorText + ')')
+    return await ready
+  } finally {
+    if (navTimer) clearTimeout(navTimer)
+    if (readyTimer) clearTimeout(readyTimer)
+    if (onBinding) cdp.off('Runtime.bindingCalled', onBinding)
+    if (onException) cdp.off('Runtime.exceptionThrown', onException)
+    if (onDcl) cdp.off('Page.domContentEventFired', onDcl)
+    if (onClose) context.off('close', onClose)
+  }
+}
+
 const REPLAY_POST_FN = `async function(opts) {
   const result = await window.__agenticReplay(opts.replay);
   if (result !== true) return { replayError: String(result) };
@@ -335,13 +464,19 @@ async function render(
   }
   const touch = settings.touch === true
   const blank = await track?.acquireBlank?.(width, height, theme, touch)
-  const slot = blank?.slot ?? track?.pickBrowser?.()
+  const picked = blank ? undefined : track?.pickBrowser?.(width * height)
+  const slot = blank?.slot ?? picked?.slot
   const targetBrowser = slot?.browser ?? browser
-  const context = blank?.context ?? await targetBrowser.newContext({
-    viewport: {width, height}, colorScheme:theme, hasTouch:touch,
-    serviceWorkers:'block', reducedMotion:'reduce',
-  })
-  track?.register(context, slot, width * height)
+  let context: BrowserContext
+  try {
+    context = blank?.context ?? await targetBrowser.newContext({
+      viewport: {width, height}, colorScheme:theme, hasTouch:touch,
+      serviceWorkers:'block', reducedMotion:'reduce',
+    })
+    track?.register(context, slot, width * height)
+  } finally {
+    picked?.release()
+  }
   let cdp: CDPSession | undefined
   let onReplayPaused: ((event: { requestId: string }) => void) | undefined
   try {
@@ -350,6 +485,7 @@ async function render(
     const session = blank?.cdp ?? await context.newCDPSession(page)
     cdp = session
     const errors: string[] = []
+    const cdpErrors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     let cachedFeatures: string[] | undefined
     let sbError = false
@@ -383,57 +519,85 @@ async function render(
       return ops
     }
     const setup = emulateOps()
-    if (!blank?.pageEnabled) setup.push(cdp.send('Page.enable'))
-    // CDP executes commands in FIFO order on the session, so emulation
-    // and navigation can be pipelined without extra round-trip waits.
-    if (setup.length) {
-      await Promise.all([...setup, navigateCdp(context, cdp, url.href)])
-    } else {
-      await navigateCdp(context, cdp, url.href)
-    }
     const combinedReplay = needsReplay && !isHistoire
-    let check: { status?: number; err?: boolean; flags?: boolean[]; foundations?: Foundations; replayError?: string }
-    try {
-      if (combinedReplay) {
-        // Non-Histoire previews load no new documents after DOMContentLoaded, so
-        // Fetch.enable and the combined readiness + replay + post-check evaluation
-        // pipeline in strict CDP FIFO order in a single Runtime.evaluate round-trip.
-        const activeCdp = cdp
-        onReplayPaused = ({ requestId }: { requestId: string }) => {
-          void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
-        }
-        activeCdp.on('Fetch.requestPaused', onReplayPaused)
-        const [, evaluated] = await Promise.all([
-          activeCdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
-          evalCdp<typeof check>(
-            activeCdp,
+    let check: CheckResult
+    if (!needsReplay && blank?.readyHarness) {
+      // Pre-installed readiness harness fast path: pipeline tiny per-capture
+      // options + emulation + navigation and await Runtime.bindingCalled
+      // (__designReady), eliminating the DCL -> Node -> Runtime.evaluate IPC
+      // round-trip and V8 re-compile.
+      const readyRes = await navigateAndCheckReady(
+        context,
+        cdp,
+        url.href,
+        {
+          isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
+          preReplay: false,
+          wantControls: inspect,
+          freezeAnimations,
+          wantFoundations: Boolean(settings.foundations),
+        },
+        setup,
+        cdpErrors,
+      )
+      if (!readyRes.ok) {
+        throw new Error('The preview did not finish rendering. ' + (errors[0] ?? cdpErrors[0] ?? 'Error: ' + readyRes.error))
+      }
+      check = readyRes.value
+    } else {
+      // Always await Page.enable before Page.navigate on fresh sessions so
+      // fast local documents cannot fire DOMContentLoaded before InspectorPageAgent
+      // is armed to emit Page.domContentEventFired.
+      if (!blank?.pageEnabled) await cdp.send('Page.enable')
+      // CDP executes commands in FIFO order on the session, so emulation
+      // and navigation can be pipelined without extra round-trip waits.
+      if (setup.length) {
+        await Promise.all([...setup, navigateCdp(context, cdp, url.href)])
+      } else {
+        await navigateCdp(context, cdp, url.href)
+      }
+      try {
+        if (combinedReplay) {
+          // Non-Histoire previews load no new documents after DOMContentLoaded, so
+          // Fetch.enable and the combined readiness + replay + post-check evaluation
+          // pipeline in strict CDP FIFO order in a single Runtime.evaluate round-trip.
+          const activeCdp = cdp
+          onReplayPaused = ({ requestId }: { requestId: string }) => {
+            void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+          }
+          activeCdp.on('Fetch.requestPaused', onReplayPaused)
+          const [, evaluated] = await Promise.all([
+            activeCdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document' }] }),
+            evalCdp<CheckResult>(
+              activeCdp,
+              `(${FAST_CHECK_FN})(${JSON.stringify({
+                isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
+                preReplay: false,
+                replay,
+                selectors: CONTROL_SELECTORS,
+                wantControls: inspect,
+                freezeAnimations,
+                wantFoundations: Boolean(settings.foundations),
+              })})`,
+            ),
+          ])
+          check = evaluated
+        } else {
+          check = await evalCdp(
+            cdp,
             `(${FAST_CHECK_FN})(${JSON.stringify({
               isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
-              preReplay: false,
-              replay,
-              selectors: CONTROL_SELECTORS,
-              wantControls: inspect,
-              freezeAnimations,
-              wantFoundations: Boolean(settings.foundations),
+              preReplay: needsReplay,
+              selectors: needsReplay ? [] : CONTROL_SELECTORS,
+              wantControls: !needsReplay && inspect,
+              freezeAnimations: !needsReplay && freezeAnimations,
+              wantFoundations: !needsReplay && Boolean(settings.foundations),
             })})`,
-          ),
-        ])
-        check = evaluated
-      } else {
-        check = await evalCdp(
-          cdp,
-          `(${FAST_CHECK_FN})(${JSON.stringify({
-            isStorybook, isHistoire, wantEffort, wantPicker, hasDesignArgs, wantSimSettings,
-            preReplay: needsReplay,
-            selectors: needsReplay ? [] : CONTROL_SELECTORS,
-            wantControls: !needsReplay && inspect,
-            freezeAnimations: !needsReplay && freezeAnimations,
-            wantFoundations: !needsReplay && Boolean(settings.foundations),
-          })})`,
-        )
+          )
+        }
+      } catch (error) {
+        throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
       }
-    } catch (error) {
-      throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
     }
     if (check.status && (check.status < 200 || check.status >= 300)) {
       throw new Error('Preview did not load, HTTP ' + check.status)
@@ -441,7 +605,7 @@ async function render(
     let foundations = check.foundations
     if (!needsReplay || combinedReplay) {
       if (check.replayError !== undefined) {
-        throw new Error('The preview did not finish rendering. ' + (errors[0] ?? 'Error: Could not replay preview · ' + check.replayError))
+        throw new Error('The preview did not finish rendering. ' + (errors[0] ?? cdpErrors[0] ?? 'Error: Could not replay preview · ' + check.replayError))
       }
       sbError = Boolean(check.err)
       if (check.flags) cachedFeatures = CONTROL_NAMES.filter((_,i) => check.flags?.[i] === true)
@@ -478,7 +642,8 @@ async function render(
         throw new Error('The preview did not finish rendering. ' + (errors[0] ?? String(error)))
       }
     }
-    if (errors.length) throw new Error('The preview raised an error. ' + errors[0])
+    const firstError = errors[0] ?? cdpErrors[0]
+    if (firstError) throw new Error('The preview raised an error. ' + firstError)
     if (sbError) throw new Error('Storybook reported a render error')
     if (settings.foundations) {
       const data = foundations ?? await evalCdp<Foundations>(cdp, 'window.__agenticFoundations()')
@@ -614,12 +779,24 @@ async function daemon() {
           const [, { frameTree }] = await Promise.all([
             cdp.send('Page.enable'),
             cdp.send('Page.getFrameTree'),
+            cdp.send('Runtime.enable'),
+            cdp.send('Runtime.addBinding', { name: '__designReady' }),
+            cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: READY_HARNESS_SCRIPT }),
           ])
           if (closing || !slots.includes(slot)) {
             await context.close().catch(() => {})
             return undefined
           }
-          return { context, page, cdp, pageEnabled: true, frameId: frameTree.frame.id, slot }
+          return {
+            context,
+            page,
+            cdp,
+            pageEnabled: true,
+            readyHarness: true,
+            readyBinding: true,
+            frameId: frameTree.frame.id,
+            slot,
+          }
         } catch {
           await context.close().catch(() => {})
           return undefined
@@ -672,7 +849,7 @@ async function daemon() {
     })
   }
 
-  const pickBrowser = (): BrowserSlot => {
+  const pickBrowser = (pixels = 0): { slot: BrowserSlot; release: () => void } => {
     let best = slots[0]
     let bestLoad = best.active.size + best.acquiring
     let bestPx = best.activePixels + best.acquiringPixels
@@ -686,7 +863,19 @@ async function daemon() {
         bestPx = px
       }
     }
-    return best
+    const px = Math.max(0, pixels)
+    best.acquiring++
+    best.acquiringPixels += px
+    let released = false
+    return {
+      slot: best,
+      release: () => {
+        if (released) return
+        released = true
+        best.acquiring--
+        best.acquiringPixels -= px
+      },
+    }
   }
 
   const acquireBlank = async (
@@ -737,6 +926,15 @@ async function daemon() {
       if (!spare && chosen.pendingSpares.length) {
         const pending = chosen.pendingSpares.shift()!
         spare = await pending
+      }
+      if (spare) {
+        // Reserve slot load synchronously before returning so concurrent
+        // captures in the same turn spread across all browser workers.
+        chosen.active.add(spare.context)
+        if (px > 0) {
+          chosen.contextPixels.set(spare.context, px)
+          chosen.activePixels += px
+        }
       }
       return spare
     } finally {
@@ -862,7 +1060,7 @@ async function daemon() {
     const track: RenderHooks = {
       register: (ctx: BrowserContext, slot?: BrowserSlot, pixels = 0) => {
         owned.add(ctx)
-        if (slot) {
+        if (slot && !slot.active.has(ctx)) {
           slot.active.add(ctx)
           if (pixels > 0) {
             slot.contextPixels.set(ctx, pixels)

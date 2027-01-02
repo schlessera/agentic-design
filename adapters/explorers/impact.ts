@@ -5,8 +5,8 @@ import { isBuiltin } from 'node:module'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parse as parseVue } from 'vue/compiler-sfc'
-import { aliases, resembles, resolveFile } from './aliases.ts'
-import { discover, type Package } from './discover.ts'
+import { resembles } from './aliases.ts'
+import { type Explorer, type Framework, type Package } from './discover.ts'
 import { checkStory, parseModule, walk } from './story-scope.ts'
 
 type Scope = {kind:string; paths:string[]; story?:string}
@@ -14,14 +14,171 @@ type Input = {scope:Scope; changes?:string[]; validateOnly?:boolean}
 type Edges = {imports:Map<string,boolean>; uncertain:boolean; signatures:string[]}
 
 const sourceFile = /\.(?:[mc]?[jt]sx?|vue|css|scss|less)$/
-const cssFile = /\.(?:css|scss|less)$/
-const tsNoJsx = /\.[mc]?ts$/
 const jsxFile = /\.[jt]sx$/
 const fixture = /(?:^|\/)(?:__tests__|tests?|stories|\.storybook)\/|\.(?:stories|story|test|spec)(?:\.|$)/
 const ignoredDirs = new Set(['node_modules','coverage','dist','build','target','storybook-static','histoire-dist','__snapshots__','vendor','cache','out'])
 const vueMacros = new Set(['defineProps','defineEmits','defineModel','defineSlots','defineExpose'])
 const EMPTY_EDGES: Edges = { imports: new Map(), uncertain: false, signatures: [] }
 const EMPTY_PKGS: Package[] = []
+
+const storyRe = /\.(?:stories|story)\.(?:[mc]?[jt]sx?|vue|mdx)$/
+const histoireRe = /^histoire\.config\.[cm]?[jt]s$/
+const toolRe = /^(react|react-dom|vue|storybook|histoire|@storybook\/(?:react|vue3)(?:-vite)?|@histoire\/plugin-(?:vue|react)|vite|typescript|vitest|jest|playwright|@playwright\/test)$/
+const instructionNames = new Set(['AGENTS.md','CLAUDE.md','CONTRIBUTING.md','README.md','CODEOWNERS','.editorconfig'])
+const moduleExts = new Set(['js','jsx','ts','tsx','mjs','mjsx','mts','mtsx','cjs','cjsx','cts','ctsx','vue','css','scss','less'])
+const testFileRe = /\.(test|spec)\.[mc]?[jt]sx?$/
+const testDotRe = /\.(?:test|spec)\./
+const explorerDevRe = /^(?:histoire|storybook)\b/
+const semverRe = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/
+const lockPriority = new Map<string, number>([
+  ['bun.lock', 0],
+  ['bun.lockb', 1],
+  ['pnpm-lock.yaml', 2],
+  ['yarn.lock', 3],
+  ['npm-shrinkwrap.json', 4],
+  ['package-lock.json', 5],
+])
+
+// Fast ASCII collation table matching en-US String.prototype.localeCompare
+// without triggering cold ICU table initialization on ASCII filenames.
+const primaryWeight = new Uint8Array(128)
+{
+  for (let i = 0; i < 32; i++) primaryWeight[i] = i
+  const order = ' _-,;:!?.\'"()[]{}@*/\\&#%`^+<=>|~$0123456789'
+  let w = 32
+  for (let i = 0; i < order.length; i++) primaryWeight[order.charCodeAt(i)] = w++
+  for (let i = 0; i < 26; i++) {
+    primaryWeight[97 + i] = w
+    primaryWeight[65 + i] = w
+    w++
+  }
+  primaryWeight[127] = w
+}
+
+function compareNames(a: string, b: string): number {
+  const len = Math.min(a.length, b.length)
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i), cb = b.charCodeAt(i)
+    if (ca >= 128 || cb >= 128) return a.localeCompare(b)
+    const diff = primaryWeight[ca] - primaryWeight[cb]
+    if (diff !== 0) return diff
+  }
+  if (a.length !== b.length) {
+    const longer = a.length > b.length ? a : b
+    if (longer.charCodeAt(len) >= 128) return a.localeCompare(b)
+    return a.length - b.length
+  }
+  for (let i = 0; i < len; i++) {
+    const ca = a.charCodeAt(i), cb = b.charCodeAt(i)
+    if (ca !== cb) return cb - ca
+  }
+  return 0
+}
+
+function comparePathSegments(a: string, b: string): number {
+  if (a === b) return 0
+  let ai = 0, bi = 0
+  const alen = a.length, blen = b.length
+  while (ai < alen && bi < blen) {
+    const aslash = a.indexOf('/', ai)
+    const bslash = b.indexOf('/', bi)
+    const aend = aslash === -1 ? alen : aslash
+    const bend = bslash === -1 ? blen : bslash
+    const cmp = compareNames(a.slice(ai, aend), b.slice(bi, bend))
+    if (cmp !== 0) return cmp
+    ai = aend + 1
+    bi = bend + 1
+  }
+  return alen - blen
+}
+
+const RESOLVE_SUFFIXES = ['.tsx','.ts','.jsx','.js','.vue','.css','.scss','.less','.mts','.cts','.mjs','.cjs','.d.ts',
+  '/index.ts','/index.tsx','/index.js','/index.jsx','/index.vue']
+
+function stripJsExt(path: string): string {
+  const dot = path.lastIndexOf('.')
+  if (dot === -1) return path
+  const slash = path.lastIndexOf('/')
+  if (dot < slash) return path
+  const extLen = path.length - dot
+  if (extLen === 3 && path.charCodeAt(dot + 1) === 106 && path.charCodeAt(dot + 2) === 115) {
+    return path.slice(0, dot) // .js
+  }
+  if (extLen === 4) {
+    const c1 = path.charCodeAt(dot + 1)
+    const c2 = path.charCodeAt(dot + 2)
+    const c3 = path.charCodeAt(dot + 3)
+    if ((c1 === 106 && c2 === 115 && c3 === 120) || // .jsx
+        ((c1 === 109 || c1 === 99) && c2 === 106 && c3 === 115)) { // .mjs / .cjs
+      return path.slice(0, dot)
+    }
+  }
+  if (extLen === 5) {
+    const c1 = path.charCodeAt(dot + 1)
+    if ((c1 === 109 || c1 === 99) && path.charCodeAt(dot + 2) === 106 &&
+        path.charCodeAt(dot + 3) === 115 && path.charCodeAt(dot + 4) === 120) {
+      return path.slice(0, dot) // .mjsx / .cjsx
+    }
+  }
+  return path
+}
+
+function fastResolveFile(
+  path: string,
+  exists: (file: string) => boolean,
+  cache: Map<string, string | undefined>,
+): string | undefined {
+  if (cache.has(path)) return cache.get(path)
+  let found: string | undefined
+  if (exists(path)) {
+    found = path
+  } else {
+    const stem = stripJsExt(path)
+    for (let i = 0; i < RESOLVE_SUFFIXES.length; i++) {
+      const candidate = stem + RESOLVE_SUFFIXES[i]
+      if (exists(candidate)) {
+        found = candidate
+        break
+      }
+    }
+  }
+  cache.set(path, found)
+  return found
+}
+
+// Content-addressed cache of extracted Edges split by (file kind, parse mode)
+// so cache lookups key directly on `text` with zero string concatenation.
+const MAX_EDGE_CACHE = 8000
+const MAX_CACHEABLE_BYTES = 256 * 1024
+const edgeBuckets: Map<string, Edges>[] = Array.from({ length: 12 }, () => new Map<string, Edges>())
+let edgeCacheTotal = 0
+
+function fileKindIdx(file: string): number {
+  const dot = file.lastIndexOf('.')
+  if (dot === -1) return 3
+  const ext = file.slice(dot + 1)
+  if (ext === 'vue') return 0
+  if (ext === 'css' || ext === 'scss' || ext === 'less') return 1
+  if (ext === 'ts' || ext === 'mts' || ext === 'cts') return 2
+  return 3
+}
+
+function setCachedEdges(bucketIdx: number, text: string, edges: Edges) {
+  if (edgeCacheTotal >= MAX_EDGE_CACHE) {
+    let drop = MAX_EDGE_CACHE >> 3
+    for (let i = 0; i < edgeBuckets.length && drop > 0; i++) {
+      const b = edgeBuckets[i]
+      for (const k of b.keys()) {
+        b.delete(k)
+        edgeCacheTotal--
+        if (--drop <= 0) break
+      }
+    }
+  }
+  const bucket = edgeBuckets[bucketIdx]
+  if (!bucket.has(text)) edgeCacheTotal++
+  bucket.set(text, edges)
+}
 
 const inPath = (file:string, folder:string) => folder === '.' || file === folder || file.startsWith(folder+'/')
 
@@ -45,35 +202,6 @@ function joinRelative(dir: string, spec: string): string {
     }
   }
   return join(dir, spec)
-}
-
-// Content-addressed cache of extracted Edges. Keys include exact file text and
-// parse mode so in-place edits never return stale entries.
-const MAX_EDGE_CACHE = 8000
-const MAX_CACHEABLE_BYTES = 256 * 1024
-const edgeCache = new Map<string, Edges>()
-
-function makeCacheKey(file: string, text: string, mode: '0' | '1' | '2'): string | null {
-  if (text.length > MAX_CACHEABLE_BYTES) return null
-  const kind = file.endsWith('.vue')
-    ? 'v'
-    : cssFile.test(file)
-      ? 'c'
-      : tsNoJsx.test(file)
-        ? 't'
-        : 'j'
-  return kind + mode + ':' + text
-}
-
-function setCachedEdges(key: string, edges: Edges) {
-  if (edgeCache.size >= MAX_EDGE_CACHE) {
-    let drop = MAX_EDGE_CACHE >> 3
-    for (const k of edgeCache.keys()) {
-      edgeCache.delete(k)
-      if (--drop <= 0) break
-    }
-  }
-  edgeCache.set(key, edges)
 }
 
 function addEdge(importsMap: Map<string, boolean>, spec: string, typeOnly = false) {
@@ -104,13 +232,65 @@ const P_JSX_SELF_CLOSE = 1005
 const P_SPREAD = 1006
 const JSX_DYNAMIC_RE = /\b(?:require|import)\s*\(/
 
-const REGEX_PRECEDING_WORDS = new Set([
-  'return','case','throw','in','of','instanceof','typeof','void',
-  'delete','new','yield','await','else','do','export','default',
-])
-const REQUIRE_DECL_PREFIXES = new Set([
-  'function','async','get','set','static','public','private','protected','readonly','override','abstract',
-])
+function isRegexPrecedingWord(code: string, start: number, end: number): boolean {
+  const wlen = end - start
+  if (wlen < 2 || wlen > 10) return false
+  const c0 = code.charCodeAt(start)
+  switch (wlen) {
+    case 2:
+      return (c0 === 105 && code.charCodeAt(start + 1) === 110) || // in
+        (c0 === 111 && code.charCodeAt(start + 1) === 102) || // of
+        (c0 === 100 && code.charCodeAt(start + 1) === 111) // do
+    case 3:
+      return c0 === 110 && code.charCodeAt(start + 1) === 101 && code.charCodeAt(start + 2) === 119 // new
+    case 4:
+      return (c0 === 99 && isWord(code, start, end, 'case')) ||
+        (c0 === 118 && isWord(code, start, end, 'void')) ||
+        (c0 === 101 && isWord(code, start, end, 'else'))
+    case 5:
+      return (c0 === 116 && isWord(code, start, end, 'throw')) ||
+        (c0 === 121 && isWord(code, start, end, 'yield')) ||
+        (c0 === 97 && isWord(code, start, end, 'await'))
+    case 6:
+      return (c0 === 114 && isWord(code, start, end, 'return')) ||
+        (c0 === 116 && isWord(code, start, end, 'typeof')) ||
+        (c0 === 100 && isWord(code, start, end, 'delete')) ||
+        (c0 === 101 && isWord(code, start, end, 'export'))
+    case 7:
+      return c0 === 100 && isWord(code, start, end, 'default')
+    case 10:
+      return c0 === 105 && isWord(code, start, end, 'instanceof')
+    default:
+      return false
+  }
+}
+
+function isRequireDeclPrefix(code: string, start: number, end: number): boolean {
+  const wlen = end - start
+  if (wlen < 3 || wlen > 9) return false
+  const c0 = code.charCodeAt(start)
+  switch (wlen) {
+    case 3:
+      return (c0 === 103 && isWord(code, start, end, 'get')) ||
+        (c0 === 115 && isWord(code, start, end, 'set'))
+    case 5:
+      return c0 === 97 && isWord(code, start, end, 'async')
+    case 6:
+      return (c0 === 115 && isWord(code, start, end, 'static')) ||
+        (c0 === 112 && isWord(code, start, end, 'public'))
+    case 7:
+      return c0 === 112 && isWord(code, start, end, 'private')
+    case 8:
+      return (c0 === 102 && isWord(code, start, end, 'function')) ||
+        (c0 === 114 && isWord(code, start, end, 'readonly')) ||
+        (c0 === 111 && isWord(code, start, end, 'override')) ||
+        (c0 === 97 && isWord(code, start, end, 'abstract'))
+    case 9:
+      return c0 === 112 && isWord(code, start, end, 'protected')
+    default:
+      return false
+  }
+}
 
 function isWord(code: string, start: number, end: number, word: string): boolean {
   return end - start === word.length && code.startsWith(word, start)
@@ -347,12 +527,7 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
         tokKind = T_IDENT
         tokEnd = pos
         tokCh = 0
-        const wlen = tokEnd - tokStart
-        if (wlen >= 2 && wlen <= 10 && REGEX_PRECEDING_WORDS.has(code.slice(tokStart, tokEnd))) {
-          regexAllowed = true
-        } else {
-          regexAllowed = false
-        }
+        regexAllowed = isRegexPrecedingWord(code, tokStart, tokEnd)
         return true
       }
       // Numbers
@@ -760,7 +935,7 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
         reuseCurrent = true
         continue
       }
-      if (savedPrevKind === T_IDENT && REQUIRE_DECL_PREFIXES.has(code.slice(savedPrevStart, savedPrevEnd))) {
+      if (savedPrevKind === T_IDENT && isRequireDeclPrefix(code, savedPrevStart, savedPrevEnd)) {
         continue
       }
       const clearExprPos =
@@ -788,28 +963,30 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
 }
 
 function extractEdges(file: string, text: string, strictParse: boolean, needSignatures: boolean): Edges {
-  const mode: '0' | '1' | '2' = needSignatures ? '2' : strictParse ? '1' : '0'
-  const key = makeCacheKey(file, text, mode)
-  if (key !== null) {
-    const cached = edgeCache.get(key)
+  const modeIdx = needSignatures ? 2 : strictParse ? 1 : 0
+  const cacheable = text.length <= MAX_CACHEABLE_BYTES
+  const kindIdx = fileKindIdx(file)
+  const bucketIdx = kindIdx * 3 + modeIdx
+  if (cacheable) {
+    const cached = edgeBuckets[bucketIdx].get(text)
     if (cached) return cached
     if (!strictParse) {
       // A strictly parsed entry for the same content is also valid for unedited use.
-      const alt = edgeCache.get(key[0] + '1:' + text) ?? edgeCache.get(key[0] + '2:' + text)
+      const alt = edgeBuckets[kindIdx * 3 + 1].get(text) ?? edgeBuckets[kindIdx * 3 + 2].get(text)
       if (alt) return alt
     }
   }
-  if (cssFile.test(file)) {
+  if (kindIdx === 1) {
     const edges: Edges = { imports: new Map(), uncertain: false, signatures: [] }
     scanCss(text, edges.imports)
-    if (key !== null) setCachedEdges(key, edges)
+    if (cacheable) setCachedEdges(bucketIdx, text, edges)
     return edges
   }
-  if (!strictParse && !file.endsWith('.vue')) {
+  if (!strictParse && kindIdx !== 0) {
     const importsMap = new Map<string, boolean>()
     if (scanJsImports(text, jsxFile.test(file), importsMap)) {
       const edges: Edges = { imports: importsMap, uncertain: false, signatures: [] }
-      if (key !== null) setCachedEdges(key, edges)
+      if (cacheable) setCachedEdges(bucketIdx, text, edges)
       return edges
     }
   }
@@ -879,7 +1056,7 @@ function extractEdges(file: string, text: string, strictParse: boolean, needSign
     parseWithBabel(text, file, false)
   }
 
-  if (key !== null) setCachedEdges(key, edges)
+  if (cacheable) setCachedEdges(bucketIdx, text, edges)
   return edges
 }
 
@@ -895,11 +1072,602 @@ function publicEntries(exports: unknown): Pick<Package, 'exports' | 'excludedExp
   }
 }
 
-// Fast manifest-only discovery for validateOnly mode: finds every package.json
-// boundary without parsing lockfiles or indexing untouched source files.
-function discoverManifests(checkout: string): { root: string; packages: Package[] } {
+type Lock = { file: string; version: (pkg: Package, name: string) => unknown }
+
+function hasPackagesObject(source: string): boolean {
+  let start = 0
+  while (start < source.length && source.charCodeAt(start) <= 32) start++
+  if (source.charCodeAt(start) !== 123) return false
+  let end = source.length - 1
+  while (end > start && source.charCodeAt(end) <= 32) end--
+  if (source.charCodeAt(end) !== 125) return false
+  let pos = source.indexOf('"packages"', start)
+  while (pos !== -1) {
+    let i = pos + 10
+    while (i < source.length && source.charCodeAt(i) <= 32) i++
+    if (source.charCodeAt(i) === 58) {
+      i++
+      while (i < source.length && source.charCodeAt(i) <= 32) i++
+      if (source.charCodeAt(i) === 123) return true
+    }
+    pos = source.indexOf('"packages"', pos + 10)
+  }
+  return false
+}
+
+function extractObjectVersion(source: string, objStart: number): { version: string | undefined; truncated: boolean } {
+  let i = objStart + 1, depth = 1
+  const len = source.length
+  let version: string | undefined
+  while (i < len && depth > 0) {
+    const ch = source.charCodeAt(i)
+    if (ch === 34) {
+      const start = i + 1
+      let escaped = false
+      i++
+      while (i < len) {
+        const c = source.charCodeAt(i)
+        if (c === 92) { escaped = true; i += 2; continue }
+        if (c === 34) break
+        i++
+      }
+      const key = depth === 1 && !escaped ? source.slice(start, i) : ''
+      i++
+      if (depth === 1 && key === 'version') {
+        while (i < len && source.charCodeAt(i) <= 32) i++
+        if (source.charCodeAt(i) === 58) {
+          i++
+          while (i < len && source.charCodeAt(i) <= 32) i++
+          if (source.charCodeAt(i) === 34) {
+            const vStart = i + 1
+            let vEscaped = false
+            i++
+            while (i < len) {
+              const c = source.charCodeAt(i)
+              if (c === 92) { vEscaped = true; i += 2; continue }
+              if (c === 34) break
+              i++
+            }
+            const raw = source.slice(vStart, i)
+            if (!vEscaped) version = raw
+            else {
+              try { version = JSON.parse('"' + raw + '"') } catch { version = undefined }
+            }
+          } else {
+            version = undefined
+          }
+        }
+      }
+      continue
+    }
+    if (ch === 123 || ch === 91) depth++
+    else if (ch === 125 || ch === 93) depth--
+    i++
+  }
+  return { version, truncated: depth !== 0 }
+}
+
+function scanNpmToolEntries(source: string, name: string): { entries: Map<string, string | undefined>; ambiguous: boolean } {
+  const entries = new Map<string, string | undefined>()
+  const needle = 'node_modules/' + name + '"'
+  let pos = 0
+  while ((pos = source.indexOf(needle, pos)) !== -1) {
+    const prev = pos > 0 ? source.charCodeAt(pos - 1) : 0
+    if (prev === 34 || prev === 47) {
+      let kStart = prev === 34 ? pos : pos - 1
+      let hasEscape = false
+      if (prev === 47) {
+        while (kStart > 0) {
+          const c = source.charCodeAt(kStart - 1)
+          if (c === 34 || c === 10) break
+          if (c === 92) hasEscape = true
+          kStart--
+        }
+      }
+      if (hasEscape) return { entries, ambiguous: true }
+      if (kStart > 0 && source.charCodeAt(kStart - 1) === 34) {
+        const key = source.slice(kStart, pos + needle.length - 1)
+        let after = pos + needle.length
+        while (after < source.length && source.charCodeAt(after) <= 32) after++
+        if (source.charCodeAt(after) === 58) {
+          after++
+          while (after < source.length && source.charCodeAt(after) <= 32) after++
+          const next = source.charCodeAt(after)
+          if (next === 123) {
+            const extracted = extractObjectVersion(source, after)
+            if (extracted.truncated) return { entries, ambiguous: true }
+            entries.set(key, extracted.version)
+          } else if (next !== 110) {
+            entries.set(key, undefined)
+          }
+        }
+      }
+    }
+    pos += needle.length
+  }
+  return { entries, ambiguous: false }
+}
+
+function createLock(dir: string, dirRel: string, file: string): Lock {
+  const relFile = dirRel ? dirRel + '/' + file : file
+  if (file === 'bun.lockb') return { file: relFile, version: () => undefined }
+  let resolver: ((pkg: Package, name: string) => unknown) | undefined
+  const init = (): (pkg: Package, name: string) => unknown => {
+    const source = readFileSync(dir + '/' + file, 'utf8')
+    if (file === 'yarn.lock' || file === 'pnpm-lock.yaml') {
+      const versions = new Map<string, Set<string>>()
+      const pattern = file === 'yarn.lock'
+        ? /^["']?(@?[^@\s"']+)@[^\n]+:\s*\n\s+version:?\s+["']?([\w.+-]+)/gm
+        : /^  ["']?\/?(@?[^@\s"']+)@(\d+\.\d+\.\d+[\w.+-]*)[("':]/gm
+      for (const [, name, version] of source.matchAll(pattern)) {
+        if (!toolRe.test(name)) continue
+        let set = versions.get(name)
+        if (!set) versions.set(name, set = new Set())
+        set.add(version)
+      }
+      return (_, name) => {
+        const set = versions.get(name)
+        return set?.size === 1 ? set.values().next().value : undefined
+      }
+    }
+    if (file === 'bun.lock') {
+      try {
+        const { packages } = JSON.parse(source.replace(/("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])/g, '$1'))
+        return (pkg, name) => {
+          const row = packages?.[pkg.name + '/' + name] ?? packages?.[name]
+          const ref = Array.isArray(row) ? row[0] : null
+          if (typeof ref === 'string' && ref.startsWith(name + '@')) return ref.slice(name.length + 1)
+        }
+      } catch {
+        return () => undefined
+      }
+    }
+    let parsedJson: { packages?: Record<string, { version?: unknown }>; dependencies?: Record<string, { version?: unknown }> } | null | undefined
+    const parseFull = () => {
+      if (parsedJson !== undefined) return parsedJson
+      try { parsedJson = JSON.parse(source) }
+      catch { parsedJson = null }
+      return parsedJson
+    }
+    const useTargetedScan = source.length >= 32768 && hasPackagesObject(source)
+    let hasDepsKey: boolean | undefined
+    const toolCache = new Map<string, Map<string, string | undefined>>()
+    const keyFor = (pkg: Package, name: string) => {
+      const pkgRel = pkg.path === '.' ? '' : pkg.path
+      const fromLock = !dirRel ? pkgRel : pkgRel === dirRel ? '' : pkgRel.slice(dirRel.length + 1)
+      return fromLock ? fromLock + '/node_modules/' + name : 'node_modules/' + name
+    }
+    const fullLookup = (pkg: Package, name: string) => {
+      const doc = parseFull()
+      if (!doc) return undefined
+      return (doc.packages?.[keyFor(pkg, name)] ?? doc.packages?.['node_modules/' + name] ?? doc.dependencies?.[name])?.version
+    }
+    if (!useTargetedScan) return fullLookup
+    return (pkg, name) => {
+      if (parsedJson !== undefined) return fullLookup(pkg, name)
+      let entries = toolCache.get(name)
+      if (!entries) {
+        const scanned = scanNpmToolEntries(source, name)
+        if (scanned.ambiguous) return fullLookup(pkg, name)
+        entries = scanned.entries
+        toolCache.set(name, entries)
+      }
+      const scoped = keyFor(pkg, name)
+      if (entries.has(scoped)) return entries.get(scoped)
+      const hoisted = 'node_modules/' + name
+      if (entries.has(hoisted)) return entries.get(hoisted)
+      hasDepsKey ??= source.includes('"dependencies"')
+      if (hasDepsKey) return fullLookup(pkg, name)
+      return undefined
+    }
+  }
+  return {
+    file: relFile,
+    version(pkg, name) {
+      resolver ??= init()
+      return resolver(pkg, name)
+    },
+  }
+}
+
+type RawTsConfig = { baseUrl?: string; paths?: Record<string, string[]> }
+type Wildcard<T> = { start: string; end: string; minLen: number; value: T }
+type CompiledPatterns<T> = { exact: Map<string, T>; wildcards: Wildcard<T>[] }
+type CompiledConfig = { baseUrl?: string; paths?: CompiledPatterns<string[]> }
+const CONFIG_DIR_TOKEN = '${configDir}'
+const EMPTY_CONFIGS: CompiledConfig[] = []
+
+function parseJsonc(text: string) {
+  const keep = (_: string, str?: string) => str ?? ''
+  return JSON.parse(text.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, keep)
+    .replace(/("(?:[^"\\]|\\.)*")|,(?=\s*[}\]])/g, keep))
+}
+
+function compilePatterns<T>(patterns: Record<string, T>): CompiledPatterns<T> {
+  const exact = new Map<string, T>()
+  const wildcards: Wildcard<T>[] = []
+  for (const key of Object.keys(patterns)) {
+    const value = patterns[key]
+    exact.set(key, value)
+    if (key.includes('*')) {
+      const [start, end] = key.split('*')
+      wildcards.push({ start, end, minLen: start.length + end.length, value })
+    }
+  }
+  wildcards.sort((a, b) => b.start.length - a.start.length)
+  return { exact, wildcards }
+}
+
+function matchCompiled<T>(compiled: CompiledPatterns<T>, spec: string): [T, string] | undefined {
+  if (compiled.exact.has(spec)) return [compiled.exact.get(spec)!, '']
+  const list = compiled.wildcards
+  for (let i = 0; i < list.length; i++) {
+    const w = list[i]
+    if (spec.length >= w.minLen && spec.startsWith(w.start) && spec.endsWith(w.end)) {
+      return [w.value, spec.slice(w.start.length, spec.length - w.end.length)]
+    }
+  }
+  return undefined
+}
+
+function collectStrings(value: unknown): string[] {
+  if (typeof value === 'string') return [value]
+  return value && typeof value === 'object' ? Object.values(value).flatMap(collectStrings) : []
+}
+
+function compileImportsField(raw: unknown): CompiledPatterns<string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { exact: new Map(), wildcards: [] }
+  }
+  const mapped: Record<string, string[]> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    mapped[key] = collectStrings(value)
+  }
+  return compilePatterns(mapped)
+}
+
+function outsideRepo(path: string): boolean {
+  return path === '..' || path.startsWith('../')
+}
+
+// Config-aware alias resolver matching adapters/explorers/aliases.ts while
+// skipping lstatSync probes for directories already known to lack tsconfig/jsconfig.
+function createFastAliases(
+  root: string,
+  packages: Package[],
+  exists: (file: string) => boolean,
+  resolveCache: Map<string, string | undefined>,
+  configDirs: Set<string>,
+  pkgRawImports: Map<Package, unknown>,
+) {
+  const fileCache = new Map<string, any>()
+  const projects = new Map<string, CompiledConfig[]>()
+  const projectIds = new Map<CompiledConfig[], number>()
+  let nextProjectId = 1
+  const compiledImports = new Map<Package, CompiledPatterns<string[]>>()
+  const specCacheByConfig = new Map<number, Map<string, string | undefined>>()
+  const slashHashCache = new Map<string, string | undefined>()
+  const hasAnyConfig = configDirs.size > 0
+  const rootPrefix = root.endsWith('/') ? root : root + '/'
+  const locate = (path: string) => outsideRepo(path) ? undefined : fastResolveFile(path, exists, resolveCache)
+
+  function read(file: string) {
+    if (fileCache.has(file)) return fileCache.get(file)
+    let parsed: any
+    try {
+      if (!outsideRepo(file) && lstatSync(rootPrefix + file).isFile()) {
+        parsed = parseJsonc(readFileSync(rootPrefix + file, 'utf8'))
+      }
+    } catch { /* A missing or invalid file defines no alias. */ }
+    fileCache.set(file, parsed)
+    return parsed
+  }
+
+  function extended(from: string, name: string) {
+    let path = join(dirname(from), name)
+    if (!name.startsWith('.')) {
+      const pkg = packages.find(p => p.manifest && (name === p.name || name.startsWith(p.name + '/')))
+      if (!pkg) return
+      path = join(pkg.path, name.slice(pkg.name.length) || 'tsconfig.json')
+    }
+    return path.endsWith('.json') ? path : path + '.json'
+  }
+
+  function load(file: string, projectFile: string, seen: string[] = []): RawTsConfig {
+    const value = seen.includes(file) ? undefined : read(file)
+    if (!value) return {}
+    const config: RawTsConfig = {}
+    for (const name of [value.extends ?? []].flat()) {
+      const parent = typeof name === 'string' && extended(file, name)
+      if (parent) Object.assign(config, load(parent, projectFile, [...seen, file]))
+    }
+    const { baseUrl, paths } = value.compilerOptions ?? {}
+    const resolveTarget = (base: string, path: string) => path.startsWith(CONFIG_DIR_TOKEN)
+      ? join(dirname(projectFile), path.slice(CONFIG_DIR_TOKEN.length)) : join(base, path)
+    if (typeof baseUrl === 'string') config.baseUrl = resolveTarget(dirname(file), baseUrl)
+    if (paths && typeof paths === 'object') {
+      config.paths = Object.fromEntries(Object.entries(paths).map(([key, targets]) =>
+        [key, collectStrings(targets).map(target => resolveTarget(config.baseUrl ?? dirname(file), target))]))
+    }
+    return config
+  }
+
+  function project(file: string, seen: string[] = []): CompiledConfig[] {
+    const value = seen.includes(file) ? undefined : read(file)
+    if (!value) return []
+    const references = Array.isArray(value.references) ? value.references : []
+    const raw = load(file, file)
+    const compiled: CompiledConfig = {
+      baseUrl: raw.baseUrl,
+      paths: raw.paths ? compilePatterns(raw.paths) : undefined,
+    }
+    return [compiled, ...references.flatMap((reference: { path?: unknown }) => {
+      if (typeof reference?.path !== 'string') return []
+      const path = join(dirname(file), reference.path)
+      return project(path.endsWith('.json') ? path : join(path, 'tsconfig.json'), [...seen, file])
+    })]
+  }
+
+  function configs(dir: string): CompiledConfig[] {
+    if (!hasAnyConfig) return EMPTY_CONFIGS
+    let found = projects.get(dir)
+    if (!found) {
+      if (configDirs.has(dir)) {
+        found = project(dir === '.' ? 'tsconfig.json' : dir + '/tsconfig.json')
+        if (!found.length) found = project(dir === '.' ? 'jsconfig.json' : dir + '/jsconfig.json')
+      }
+      if (!found || !found.length) {
+        found = dir === '.' ? EMPTY_CONFIGS : configs(fastDirname(dir))
+      }
+      projects.set(dir, found)
+    }
+    return found
+  }
+
+  function resolveWithConfigs(list: CompiledConfig[], spec: string): string | undefined {
+    if (list.length === 0) return undefined
+    let pid = projectIds.get(list)
+    if (pid === undefined) {
+      pid = nextProjectId++
+      projectIds.set(list, pid)
+    }
+    let cache = specCacheByConfig.get(pid)
+    if (!cache) {
+      cache = new Map()
+      specCacheByConfig.set(pid, cache)
+    }
+    if (cache.has(spec)) return cache.get(spec)
+    let found: string | undefined
+    for (let i = 0; i < list.length; i++) {
+      const cfg = list[i]
+      if (cfg.paths) {
+        const hit = matchCompiled(cfg.paths, spec)
+        if (hit) {
+          const [targets, rest] = hit
+          for (let j = 0; j < targets.length; j++) {
+            const candidate = locate(targets[j].replace('*', rest))
+            if (candidate) { found = candidate; break }
+          }
+          if (found) break
+        }
+      }
+      if (cfg.baseUrl !== undefined) {
+        const candidate = locate(join(cfg.baseUrl, spec))
+        if (candidate) { found = candidate; break }
+      }
+    }
+    cache.set(spec, found)
+    return found
+  }
+
+  return (file: string, spec: string, owner: Package): string | undefined => {
+    const c0 = spec.charCodeAt(0)
+    if (c0 === 47 /* / */) {
+      const key = owner.path + '\0' + spec
+      if (slashHashCache.has(key)) return slashHashCache.get(key)
+      const found = locate(join(owner.path, spec))
+      slashHashCache.set(key, found)
+      return found
+    }
+    if (c0 === 35 /* # */) {
+      const dir = fastDirname(file)
+      const key = dir + '\0' + owner.path + '\0' + spec
+      if (slashHashCache.has(key)) return slashHashCache.get(key)
+      let compiled = compiledImports.get(owner)
+      if (!compiled) {
+        const raw = pkgRawImports.has(owner)
+          ? pkgRawImports.get(owner)
+          : (owner.manifest ? read(owner.manifest)?.imports : undefined)
+        compiled = compileImportsField(raw)
+        compiledImports.set(owner, compiled)
+      }
+      let found: string | undefined
+      const hit = matchCompiled(compiled, spec)
+      if (hit) {
+        const [paths, rest] = hit
+        for (let i = 0; i < paths.length; i++) {
+          const p = paths[i]
+          if (p.startsWith('./')) {
+            const candidate = locate(join(owner.path, p.replaceAll('*', rest)))
+            if (candidate) { found = candidate; break }
+          }
+        }
+      }
+      if (!found && hasAnyConfig) {
+        found = resolveWithConfigs(configs(dir), spec)
+      }
+      slashHashCache.set(key, found)
+      return found
+    }
+    if (!hasAnyConfig) return undefined
+    return resolveWithConfigs(configs(fastDirname(file)), spec)
+  }
+}
+
+// Fast single-pass discovery for full impact analysis: avoids sorting hundreds
+// of untouched module filenames during traversal, defers lockfile resolution
+// until affected packages are known, and records tsconfig/jsconfig locations.
+function discoverForImpact(checkout: string): {
+  packages: Package[]
+  modules: Set<string>
+  configDirs: Set<string>
+  pkgLocks: Map<Package, Lock>
+  pkgRawImports: Map<Package, unknown>
+} {
   const root = realpathSync(checkout)
   const packages: Package[] = []
+  const modules = new Set<string>()
+  const configDirs = new Set<string>()
+  const pkgLocks = new Map<Package, Lock>()
+  const pkgRawImports = new Map<Package, unknown>()
+
+  function visit(dir: string, dirRel: string, ownerRel: string, owner?: Package, lock?: Lock) {
+    const entries = readdirSync(dir, { withFileTypes: true })
+    let hasPackage = false
+    let hasIndexHtml = false
+    let storybook = false
+    let config: string | undefined
+    let local: string | undefined
+    let bestPrio = 99
+    let hasGithub = false
+    const subdirs: string[] = []
+    const files: string[] = []
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i]
+      const name = e.name
+      if (e.isDirectory()) {
+        if (name.charCodeAt(0) === 46) {
+          if (name === '.storybook') storybook = true
+          else if (name === '.github') hasGithub = true
+        } else if (!ignoredDirs.has(name)) {
+          subdirs.push(name)
+        }
+      } else if (e.isFile()) {
+        files.push(name)
+        if (name === 'package.json') hasPackage = true
+        else if (name === 'index.html') hasIndexHtml = true
+        else if (name === 'tsconfig.json' || name === 'jsconfig.json') configDirs.add(dirRel || '.')
+        if (histoireRe.test(name) && (config === undefined || compareNames(name, config) < 0)) {
+          config = name
+        }
+        const prio = lockPriority.get(name)
+        if (prio !== undefined && prio < bestPrio) {
+          bestPrio = prio
+          local = name
+        }
+      }
+    }
+
+    if (local) lock = createLock(dir, dirRel, local)
+
+    if (dir === root || hasPackage) {
+      const pkg = hasPackage ? JSON.parse(readFileSync(dir + '/package.json', 'utf8')) : {}
+      const runtime = { ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies }
+      const deps = { ...runtime, ...pkg.devDependencies }
+      const workspace = pkg.workspaces?.packages ?? pkg.workspaces
+      const framework: Framework = deps.vue && !deps.react ? 'vue' : deps.react && !deps.vue ? 'react'
+        : deps['@storybook/vue3-vite'] ? 'vue' : deps['@storybook/react-vite'] ? 'react'
+        : !hasPackage && hasIndexHtml ? 'static' : 'unknown'
+      const explorers: Explorer[] = []
+      if (storybook) explorers.push('storybook')
+      if (config) explorers.push('histoire')
+      const publishesLibrary = pkg.main || pkg.module || pkg.exports
+      const application = hasIndexHtml ||
+        (!publishesLibrary && !!pkg.scripts?.build && !!pkg.scripts?.dev && !explorerDevRe.test(pkg.scripts.dev))
+      const versions: Record<string, string> = {}
+      for (const key in deps) {
+        const value = deps[key]
+        if (toolRe.test(key) && typeof value === 'string') {
+          versions[key] = value
+        }
+      }
+      owner = {
+        path: dirRel || '.',
+        name: typeof pkg.name === 'string' ? pkg.name : basename(dir),
+        framework,
+        explorers,
+        application,
+        stories: [],
+        components: [],
+        uiSdk: !!(deps['@ui-sdk/core'] || deps['@ui-sdk/react'] || deps['@ui-sdk/vue']),
+        config,
+        manifest: hasPackage ? (dirRel ? dirRel + '/package.json' : 'package.json') : undefined,
+        versions,
+        lockfile: lock?.file,
+        lockedVersions: {},
+        scripts: Object.keys(pkg.scripts ?? {}).sort(),
+        dependencies: Object.keys(runtime).sort(),
+        development: Object.keys(pkg.devDependencies ?? {}).sort(),
+        ...publicEntries(pkg.exports),
+        workspaces: Array.isArray(workspace) ? workspace.filter((x: unknown) => typeof x === 'string') : [],
+        instructions: [],
+        tests: [],
+      }
+      if (lock) pkgLocks.set(owner, lock)
+      if (hasPackage) pkgRawImports.set(owner, pkg.imports)
+      packages.push(owner)
+      ownerRel = ''
+    } else if (owner) {
+      if (storybook && !owner.explorers.includes('storybook')) owner.explorers.push('storybook')
+      if (config && !owner.explorers.includes('histoire')) owner.explorers.push('histoire')
+    }
+
+    if (!owner) return
+
+    if (hasGithub) {
+      try {
+        if (lstatSync(dir + '/.github/CODEOWNERS').isFile()) {
+          owner.instructions.push(ownerRel ? ownerRel + '/.github/CODEOWNERS' : '.github/CODEOWNERS')
+        }
+      } catch { /* CODEOWNERS absent */ }
+    }
+
+    const dirPrefix = dirRel ? dirRel + '/' : ''
+    const ownerPrefix = ownerRel ? ownerRel + '/' : ''
+    for (let i = 0; i < files.length; i++) {
+      const name = files[i]
+      if (instructionNames.has(name)) owner.instructions.push(ownerPrefix + name)
+      const lastDot = name.lastIndexOf('.')
+      if (lastDot !== -1) {
+        const ext = name.slice(lastDot + 1)
+        if (moduleExts.has(ext)) modules.add(dirPrefix + name)
+        const hasMultiDot = name.indexOf('.') !== lastDot
+        if (hasMultiDot) {
+          if (testFileRe.test(name)) owner.tests.push(ownerPrefix + name)
+          if (storyRe.test(name)) owner.stories.push(ownerPrefix + name)
+          else if ((ext === 'tsx' || ext === 'jsx' || ext === 'vue') && !testDotRe.test(name)) {
+            owner.components.push(ownerPrefix + name)
+          }
+        } else if (ext === 'tsx' || ext === 'jsx' || ext === 'vue') {
+          owner.components.push(ownerPrefix + name)
+        }
+      }
+    }
+
+    if (subdirs.length > 1) subdirs.sort(compareNames)
+    for (let i = 0; i < subdirs.length; i++) {
+      const name = subdirs[i]
+      visit(dir + '/' + name, dirPrefix + name, ownerPrefix + name, owner, lock)
+    }
+  }
+
+  visit(root, '', '')
+  return { packages, modules, configDirs, pkgLocks, pkgRawImports }
+}
+
+// Fast manifest-only discovery for validateOnly mode: finds every package.json
+// boundary without parsing lockfiles or indexing untouched source files.
+function discoverManifests(checkout: string): {
+  root: string
+  packages: Package[]
+  configDirs: Set<string>
+  pkgRawImports: Map<Package, unknown>
+} {
+  const root = realpathSync(checkout)
+  const packages: Package[] = []
+  const configDirs = new Set<string>()
+  const pkgRawImports = new Map<Package, unknown>()
   function visit(dir: string, relDir: string) {
     const entries = readdirSync(dir, { withFileTypes: true })
     let hasPackage = false
@@ -907,21 +1675,22 @@ function discoverManifests(checkout: string): { root: string; packages: Package[
     const subdirs: string[] = []
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]
+      const name = entry.name
       if (entry.isDirectory()) {
-        const name = entry.name
-        if (!name.startsWith('.') && !ignoredDirs.has(name)) subdirs.push(name)
+        if (name.charCodeAt(0) !== 46 && !ignoredDirs.has(name)) subdirs.push(name)
       } else if (entry.isFile()) {
-        if (entry.name === 'package.json') hasPackage = true
-        else if (entry.name === 'index.html') hasIndexHtml = true
+        if (name === 'package.json') hasPackage = true
+        else if (name === 'index.html') hasIndexHtml = true
+        else if (name === 'tsconfig.json' || name === 'jsconfig.json') configDirs.add(relDir || '.')
       }
     }
     if (!relDir || hasPackage) {
-      const pkg = hasPackage ? JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) : {}
+      const pkg = hasPackage ? JSON.parse(readFileSync(dir + '/package.json', 'utf8')) : {}
       const runtime = { ...pkg.dependencies, ...pkg.optionalDependencies, ...pkg.peerDependencies }
       const publishesLibrary = pkg.main || pkg.module || pkg.exports
       const application = hasIndexHtml ||
-        (!publishesLibrary && !!pkg.scripts?.build && !!pkg.scripts?.dev && !/^(?:histoire|storybook)\b/.test(pkg.scripts.dev))
-      packages.push({
+        (!publishesLibrary && !!pkg.scripts?.build && !!pkg.scripts?.dev && !explorerDevRe.test(pkg.scripts.dev))
+      const entryPkg: Package = {
         path: relDir || '.',
         name: typeof pkg.name === 'string' ? pkg.name : basename(dir),
         framework: 'unknown',
@@ -940,16 +1709,18 @@ function discoverManifests(checkout: string): { root: string; packages: Package[
         workspaces: [],
         instructions: [],
         tests: [],
-      })
+      }
+      if (hasPackage) pkgRawImports.set(entryPkg, pkg.imports)
+      packages.push(entryPkg)
     }
-    if (subdirs.length > 1) subdirs.sort((a, b) => a.localeCompare(b))
+    if (subdirs.length > 1) subdirs.sort(compareNames)
     for (let i = 0; i < subdirs.length; i++) {
       const name = subdirs[i]
-      visit(join(dir, name), relDir ? relDir + '/' + name : name)
+      visit(dir + '/' + name, relDir ? relDir + '/' + name : name)
     }
   }
   visit(root, '')
-  return { root, packages }
+  return { root, packages, configDirs, pkgRawImports }
 }
 
 // Fast module path indexer for candidate snapshots in full analysis mode.
@@ -957,25 +1728,20 @@ function collectModules(checkout: string): Set<string> {
   const result = new Set<string>()
   function visit(dir: string, relDir: string) {
     const entries = readdirSync(dir, { withFileTypes: true })
-    const subdirs: string[] = []
-    const files: string[] = []
+    const prefix = relDir ? relDir + '/' : ''
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i]
+      const name = entry.name
       if (entry.isDirectory()) {
-        const name = entry.name
-        if (!name.startsWith('.') && !ignoredDirs.has(name)) subdirs.push(name)
-      } else if (entry.isFile() && sourceFile.test(entry.name)) {
-        files.push(entry.name)
+        if (name.charCodeAt(0) !== 46 && !ignoredDirs.has(name)) {
+          visit(dir + '/' + name, prefix + name)
+        }
+      } else if (entry.isFile()) {
+        const dot = name.lastIndexOf('.')
+        if (dot !== -1 && moduleExts.has(name.slice(dot + 1))) {
+          result.add(prefix + name)
+        }
       }
-    }
-    if (files.length > 1) files.sort((a, b) => a.localeCompare(b))
-    for (let i = 0; i < files.length; i++) {
-      result.add(relDir ? relDir + '/' + files[i] : files[i])
-    }
-    if (subdirs.length > 1) subdirs.sort((a, b) => a.localeCompare(b))
-    for (let i = 0; i < subdirs.length; i++) {
-      const name = subdirs[i]
-      visit(join(dir, name), relDir ? relDir + '/' + name : name)
     }
   }
   visit(checkout, '')
@@ -1058,11 +1824,16 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
   let hasBase: (file: string) => boolean
   let hasAfter: (file: string) => boolean
   let files: Iterable<string>
+  let configDirs: Set<string>
+  let pkgLocks: Map<Package, Lock> | undefined
+  let pkgRawImports: Map<Package, unknown>
 
   if (validateOnly) {
-    const { root: baseRoot, packages: found } = discoverManifests(base)
-    packages = found.sort((a, b) => b.path.length - a.path.length)
-    hasBase = makeFileChecker(baseRoot)
+    const found = discoverManifests(base)
+    packages = found.packages.sort((a, b) => b.path.length - a.path.length)
+    configDirs = found.configDirs
+    pkgRawImports = found.pkgRawImports
+    hasBase = makeFileChecker(found.root)
     hasAfter = result ? makeFileChecker(realpathSync(result)) : hasBase
     const filtered: string[] = []
     for (const file of changed) {
@@ -1070,30 +1841,31 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
     }
     files = filtered
   } else {
-    const [discovered, afterSet] = result
-      ? await Promise.all([discover(base, true), Promise.resolve().then(() => collectModules(result))])
-      : [await discover(base, true), undefined]
+    const discovered = discoverForImpact(base)
+    const afterSet = result ? collectModules(result) : undefined
     packages = discovered.packages.sort((a, b) => b.path.length - a.path.length)
-    const modules = new Set<string>()
-    for (let i = 0; i < packages.length; i++) {
-      const pkg = packages[i]
-      const list = pkg.modules!
-      const prefix = pkg.path === '.' ? '' : pkg.path + '/'
-      for (let j = 0; j < list.length; j++) {
-        modules.add(prefix + list[j])
-      }
-    }
+    configDirs = discovered.configDirs
+    pkgLocks = discovered.pkgLocks
+    pkgRawImports = discovered.pkgRawImports
+    const modules = discovered.modules
     const after = afterSet ?? modules
     hasBase = (file: string) => modules.has(file)
     hasAfter = (file: string) => after.has(file)
     if (after === modules) {
       files = modules
     } else {
-      const all: string[] = [...modules]
+      const addedOnly: string[] = []
       for (const file of after) {
-        if (!modules.has(file)) all.push(file)
+        if (!modules.has(file)) addedOnly.push(file)
       }
-      files = all
+      if (addedOnly.length === 0) {
+        files = modules
+      } else {
+        if (addedOnly.length > 1) addedOnly.sort(comparePathSegments)
+        const all: string[] = [...modules]
+        for (let i = 0; i < addedOnly.length; i++) all.push(addedOnly[i])
+        files = all
+      }
     }
   }
 
@@ -1151,7 +1923,8 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
   const touched = new Set<Package>()
   for (const file of changed) touched.add(owner(file))
   const exists = (file:string) => hasAfter(file) || hasBase(file)
-  const resolveAlias = aliases(base,packages,exists)
+  const resolveCache = new Map<string, string | undefined>()
+  const resolveAlias = createFastAliases(base, packages, exists, resolveCache, configDirs, pkgRawImports)
   const unresolved = new Map<string,Set<string>>()
   const basePrefix = base.endsWith('/') ? base : base + '/'
   const resultPrefix = result ? (result.endsWith('/') ? result : result + '/') : ''
@@ -1234,13 +2007,14 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
           continue
         }
         target = owner(path)
-        referenced = resolveFile(path,exists)
+        referenced = fastResolveFile(path, exists, resolveCache)
         if (!referenced && changed.has(path)) referenced = path
         if (!referenced && added) warnings.add('Unresolved local dependency '+spec+' in '+file)
       } else {
         let name: string
         const firstSlash = spec.indexOf('/')
-        if (spec.charCodeAt(0) === 64 /* @ */) {
+        const isScoped = spec.charCodeAt(0) === 64 /* @ */
+        if (isScoped) {
           if (firstSlash === -1) name = spec
           else {
             const secondSlash = spec.indexOf('/', firstSlash + 1)
@@ -1251,7 +2025,7 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
         }
         const matched = packagesByName.get(name) ?? EMPTY_PKGS
         if (matched.length > 1 && added) problem('Ambiguous package '+name)
-        const external = isBuiltin(spec) || pkgDepInfo.deps.has(name) || pkgDepInfo.dev.has(name)
+        const external = (!isScoped && isBuiltin(spec)) || pkgDepInfo.deps.has(name) || pkgDepInfo.dev.has(name)
         if (matched.length === 1 && matched[0] !== pkg) target = matched[0]
         else {
           referenced = path = resolveAlias(file,spec,pkg)
@@ -1316,12 +2090,53 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
       path ??= named
       return named
     })
-    if (missed.length) warnings.add('Unresolved import '+spec+' in '+missed[0]+
-      (missed.length > 1 ? ' and '+(missed.length-1)+' more' : '')+' may refer to '+path)
+    if (missed.length) {
+      if (missed.length > 1) missed.sort(comparePathSegments)
+      warnings.add('Unresolved import '+spec+' in '+missed[0]+
+        (missed.length > 1 ? ' and '+(missed.length-1)+' more' : '')+' may refer to '+path)
+    }
   }
   const affectedArr = [...affected]
-  const facts = affectedArr.map(({modules:_,...summary}) => summary)
-  const instructions = packages.flatMap(pkg => pkg.instructions.map(file => join(pkg.path,file))).filter(file => {
+  for (let i = 0; i < affectedArr.length; i++) {
+    const pkg = affectedArr[i]
+    if (pkg.components.length > 1) pkg.components.sort(comparePathSegments)
+    if (pkg.stories.length > 1) pkg.stories.sort(comparePathSegments)
+    if (pkg.tests.length > 1) pkg.tests.sort(comparePathSegments)
+    if (pkg.instructions.length > 1) pkg.instructions.sort(comparePathSegments)
+    if (pkg.framework === 'unknown') {
+      let vue = false, react = false
+      for (let j = 0; j < pkg.components.length; j++) {
+        const f = pkg.components[j]
+        if (f.endsWith('.vue')) vue = true
+        else if (f.endsWith('.jsx') || f.endsWith('.tsx')) react = true
+      }
+      for (let j = 0; j < pkg.stories.length; j++) {
+        const f = pkg.stories[j]
+        if (f.endsWith('.vue')) vue = true
+        else if (f.endsWith('.jsx') || f.endsWith('.tsx')) react = true
+      }
+      if (vue !== react) pkg.framework = vue ? 'vue' : 'react'
+      else if (!vue && pkg.application) pkg.framework = 'static'
+    }
+    if (!pkg.explorers.length && pkg.components.length && (pkg.framework === 'vue' || pkg.framework === 'react')) {
+      pkg.explorers.push('temporary')
+    }
+    if (pkg.application && !pkg.explorers.includes('app')) {
+      pkg.explorers.push('app')
+    }
+    const lock = pkgLocks?.get(pkg)
+    if (lock) {
+      for (const name in pkg.versions) {
+        const version = lock.version(pkg, name)
+        if (typeof version === 'string' && semverRe.test(version)) pkg.lockedVersions[name] = version
+      }
+    }
+  }
+  const facts = affectedArr
+  const instructions = packages.flatMap(pkg => {
+    if (pkg.instructions.length > 1) pkg.instructions.sort(comparePathSegments)
+    return pkg.instructions.map(file => join(pkg.path, file))
+  }).filter(file => {
     const dir = dirname(file.replace('.github/CODEOWNERS','CODEOWNERS'))
     return affectedArr.some(pkg => inPath(pkg.path,dir)) || changedArr.some(path=>inPath(path,dir))
   })

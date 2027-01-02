@@ -1,7 +1,7 @@
 use crate::logs::process::LoggedCommand;
 use crate::status::{CheckStatus, ImplementationStatus, PatchStatus};
 use crate::{
-    checkout,
+    checkout, freshness,
     model::{Revision, Task, arg, id},
     origin, packages, policy, source,
     store::Store,
@@ -146,20 +146,70 @@ pub fn open(store: &Store, input: &Value, thread: Option<&str>) -> Result<Task> 
         store.insert(&t)?;
         return Ok(t);
     }
-    let result = source::capture(&t.checkout, &rev.join("source"));
-    let manifest = match result {
-        Ok(m) => m,
+    let source_dir = rev.join("source");
+    let captured = match source::capture_unverified(&t.checkout, &source_dir) {
+        Ok(c) => c,
         Err(error) => {
             let _ = fs::remove_dir_all(dir);
             return Err(error);
         }
     };
-    fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
-    t.input_scope = packages::initial(&mut t, &rev.join("source"), &manifest);
-    t.head = manifest.head;
-    t.branch = checkout::branch(&t.checkout)?;
-    t.index = manifest.index;
+    let manifest_path = dir.join("manifest.json");
+    let req_id = crate::logs::request_id();
+    let (verify_res, prep_res) = std::thread::scope(|s| {
+        let checkout_ref = &t.checkout;
+        let source_ref = &source_dir;
+        let manifest_path_ref = &manifest_path;
+        let manifest_ref = &captured.manifest;
+        let fast_branch = captured.branch.clone();
+        let req_m = req_id.clone();
+        let mut t_for_scope = t.clone();
+        let prep_handle = s.spawn(
+            move || -> Result<(Vec<u8>, Option<crate::scope::Scope>, Value, String)> {
+                crate::logs::scoped(req_m, || {
+                    let manifest_bytes = serde_json::to_vec(manifest_ref)?;
+                    fs::write(manifest_path_ref, &manifest_bytes)?;
+                    let scope = packages::initial(&mut t_for_scope, source_ref, manifest_ref);
+                    let branch = match fast_branch {
+                        Some(b) => b,
+                        None => checkout::branch(checkout_ref)?,
+                    };
+                    Ok((manifest_bytes, scope, t_for_scope.options, branch))
+                })
+            },
+        );
+        let verify_res = source::verify_captured(checkout_ref, &captured);
+        (verify_res, prep_handle.join().unwrap())
+    });
+    let freshness_seed = match verify_res {
+        Ok(seed) => seed,
+        Err(error) => {
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    };
+    let (manifest_bytes, scope, updated_options, branch) = match prep_res {
+        Ok(v) => v,
+        Err(error) => {
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    };
+    t.options = updated_options;
+    t.input_scope = scope;
+    t.head = captured.manifest.head;
+    t.branch = branch;
+    t.index = captured.manifest.index;
     store.insert(&t)?;
+    if let Some(seed) = freshness_seed {
+        freshness::seed_clean(
+            &t.checkout,
+            store.manifest(&t),
+            &t.branch,
+            manifest_bytes,
+            seed,
+        );
+    }
     Ok(t)
 }
 

@@ -71,6 +71,10 @@ struct SyncChanges {
 }
 
 impl SyncChanges {
+    fn is_empty(&self) -> bool {
+        !self.all && !self.config_changed && self.changed.is_empty() && self.deleted.is_empty()
+    }
+
     /// Add edits that an earlier failed or canceled build never applied.
     fn after(mut self, earlier: SyncChanges) -> Self {
         let later: HashSet<String> = self.changed.iter().chain(&self.deleted).cloned().collect();
@@ -376,10 +380,45 @@ impl Drop for WorkerGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SrcInodeKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+impl SrcInodeKey {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mode: meta.permissions().mode() & 0o777,
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SyncedFileMeta {
+    src_root_ino: (u64, u64),
+    src: SrcInodeKey,
+    dst: crate::source::FileMetaKey,
+}
+
 struct Slot {
     dir: PathBuf,
     src: PathBuf,
     synced: HashSet<PathBuf>,
+    synced_meta: HashMap<PathBuf, SyncedFileMeta>,
+    /// Last immutable sealed snapshot `(canonical_root, scope, keep_generated)`
+    /// cleanly synced into `src` with no installer mutations or unbuilt edits.
+    last_synced_snapshot: Option<(PathBuf, Option<Scope>, bool)>,
     /// Edits already in `src` that no successful build has used yet.
     unbuilt: SyncChanges,
     worker: Option<Arc<WorkerHandle>>,
@@ -396,6 +435,8 @@ impl Slot {
             dir,
             src,
             synced: HashSet::new(),
+            synced_meta: HashMap::new(),
+            last_synced_snapshot: None,
             unbuilt: SyncChanges::default(),
             worker: None,
             worker_clean: false,
@@ -409,6 +450,13 @@ impl Slot {
         }
         self.worker_clean = false;
         self.last_signature = None;
+        self.last_synced_snapshot = None;
+    }
+
+    fn clear_sync_state(&mut self) {
+        self.synced.clear();
+        self.synced_meta.clear();
+        self.last_synced_snapshot = None;
     }
 }
 
@@ -592,6 +640,18 @@ impl BuildPool {
         let workspaces_dir = cache_root.join("workspaces");
         let ws_key = workspace_key(checkout, scope, options);
         let ws_dir = workspaces_dir.join(&ws_key);
+        // Short-circuit before hashing deps or canonicalizing snapshots if this
+        // workspace already has an active or warmed slot (e.g., repeat task.bind).
+        if self
+            .inner
+            .lock()
+            .unwrap()
+            .slots
+            .get(&ws_key)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return;
+        }
         let Ok(deps_fp) = deps_fingerprint(snapshot, scope, options) else {
             return;
         };
@@ -684,20 +744,39 @@ impl BuildPool {
         }
         mark_used(&ws_dir);
 
-        // Start Node booting immediately so V8 startup overlaps with tree sync
-        // and any in-flight deps snapshot or cache symlink restoration.
+        // Start Node booting immediately and trigger async build.ts preloading
+        // via `ping` so V8 + module load overlap with tree sync and deps lookup.
         slot.reset_worker();
         let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
             return;
         };
         let mut worker_guard = WorkerGuard(Some(worker));
+        if worker_guard
+            .as_ref()
+            .unwrap()
+            .write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string())
+            .is_err()
+        {
+            return;
+        }
 
         let previous = std::mem::take(&mut slot.synced);
-        let Ok((synced, _)) = sync_tree(&snap_root, &slot.src, scope, &previous, keep_generated)
-        else {
+        let prev_meta = std::mem::take(&mut slot.synced_meta);
+        let Ok((synced, synced_meta, _)) = sync_tree_with_meta(
+            &snap_root,
+            &slot.src,
+            scope,
+            &previous,
+            Some(&prev_meta),
+            true,
+            keep_generated,
+        ) else {
+            slot.clear_sync_state();
             return;
         };
         slot.synced = synced;
+        slot.synced_meta = synced_meta;
+        slot.last_synced_snapshot = Some((snap_root.clone(), scope.cloned(), keep_generated));
         slot.unbuilt = SyncChanges::default();
         if aborted() {
             return;
@@ -761,11 +840,7 @@ impl BuildPool {
                 release.cold_ms_hint = Some(preload_started.elapsed().as_millis() as u64);
             }
         } else {
-            if worker_ref
-                .write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string())
-                .is_err()
-                || aborted()
-            {
+            if worker_ref.closed.load(Ordering::SeqCst) || aborted() {
                 return;
             }
             slot.worker = worker_guard.take();
@@ -805,6 +880,18 @@ impl BuildPool {
         let workspaces_dir = cache_root.join("workspaces");
         let ws_key = workspace_key(checkout, scope, options);
         let ws_dir = workspaces_dir.join(&ws_key);
+        // Short-circuit before hashing deps or canonicalizing snapshots if this
+        // workspace already has an active or warmed slot (e.g., repeat task.bind).
+        if self
+            .inner
+            .lock()
+            .unwrap()
+            .slots
+            .get(&ws_key)
+            .is_some_and(|list| !list.is_empty())
+        {
+            return;
+        }
         let Ok(deps_fp) = deps_fingerprint(snapshot, scope, options) else {
             return;
         };
@@ -951,20 +1038,38 @@ impl BuildPool {
             mark_used(&ws_dir);
 
             // Spawn Node before syncing and waiting for deps snapshot so V8
-            // initialization runs concurrently with filesystem sync & snapshot.
+            // initialization + build.ts import overlap with filesystem sync & snapshot.
             slot.reset_worker();
             let Ok(worker) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root) else {
                 return;
             };
             let mut worker_guard = WorkerGuard(Some(worker));
+            if worker_guard
+                .as_ref()
+                .unwrap()
+                .write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string())
+                .is_err()
+            {
+                return;
+            }
 
             let previous = std::mem::take(&mut slot.synced);
-            let Ok((synced, _)) =
-                sync_tree(&snap_root, &slot.src, scope, &previous, keep_generated)
-            else {
+            let prev_meta = std::mem::take(&mut slot.synced_meta);
+            let Ok((synced, synced_meta, _)) = sync_tree_with_meta(
+                &snap_root,
+                &slot.src,
+                scope,
+                &previous,
+                Some(&prev_meta),
+                true,
+                keep_generated,
+            ) else {
+                slot.clear_sync_state();
                 return;
             };
             slot.synced = synced;
+            slot.synced_meta = synced_meta;
+            slot.last_synced_snapshot = Some((snap_root.clone(), scope.cloned(), keep_generated));
             slot.unbuilt = SyncChanges::default();
             if aborted() {
                 return;
@@ -1360,29 +1465,71 @@ impl BuildPool {
         // `_release` is declared before `slot`, so `slot` is always unlocked
         // before `Release::drop` acquires `self.inner`.
         let mut slot = slot_arc.lock().unwrap();
-        let previous = std::mem::take(&mut slot.synced);
-        let synced = req
-            .snapshot
-            .canonicalize()
-            .map_err(Into::into)
-            .and_then(|root| sync_tree(&root, &slot.src, req.scope, &previous, keep_generated));
-        let changes = match synced {
-            Ok((synced, changes)) => {
-                slot.synced = synced;
-                changes.after(std::mem::take(&mut slot.unbuilt))
-            }
-            Err(err) => {
-                // Some files may already be replaced. Start clean next time.
-                slot.reset_worker();
-                return Err(err);
+        ticket.cancel.check()?;
+        let is_static = req.options["staticPackage"] == true;
+        // If no live worker is present yet (e.g. cold build beat warmup_cold_slot
+        // or scaled out a fresh peer slot), start Node booting immediately so V8
+        // startup and async `build.ts` import overlap with `sync_tree` and deps setup.
+        if slot
+            .worker
+            .as_ref()
+            .is_none_or(|w| w.closed.load(Ordering::SeqCst))
+            && let Ok(handle) = WorkerHandle::spawn(&slot.dir, &slot.src, &cache_root)
+        {
+            let _ = handle.write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string());
+            slot.worker = Some(handle);
+            slot.worker_clean = true;
+            slot.last_signature = None;
+        }
+        let snap_root = req.snapshot.canonicalize()?;
+        let same_immutable_snapshot =
+            slot.last_synced_snapshot
+                .as_ref()
+                .is_some_and(|(prev_root, prev_scope, prev_keep)| {
+                    prev_root == &snap_root
+                        && prev_scope.as_ref() == req.scope
+                        && *prev_keep == keep_generated
+                })
+                && slot.unbuilt.is_empty()
+                && !slot.synced.is_empty()
+                && slot.src.is_dir();
+        let changes = if same_immutable_snapshot {
+            SyncChanges::default()
+        } else {
+            let previous = std::mem::take(&mut slot.synced);
+            let prev_meta = std::mem::take(&mut slot.synced_meta);
+            match sync_tree_with_meta(
+                &snap_root,
+                &slot.src,
+                req.scope,
+                &previous,
+                Some(&prev_meta),
+                true,
+                keep_generated,
+            ) {
+                Ok((synced, synced_meta, changes)) => {
+                    slot.synced = synced;
+                    slot.synced_meta = synced_meta;
+                    slot.last_synced_snapshot =
+                        Some((snap_root.clone(), req.scope.cloned(), keep_generated));
+                    changes.after(std::mem::take(&mut slot.unbuilt))
+                }
+                Err(err) => {
+                    // Some files may already be replaced. Start clean next time.
+                    slot.reset_worker();
+                    slot.clear_sync_state();
+                    return Err(err);
+                }
             }
         };
         slot.unbuilt = changes.clone();
-        ticket.cancel.check()?;
+        if let Err(err) = ticket.cancel.check() {
+            slot.reset_worker();
+            return Err(err);
+        }
 
         let deps_marker = slot.dir.join(".deps-ready");
         let symlink_marker = slot.dir.join(".deps-symlinked");
-        let is_static = req.options["staticPackage"] == true;
         let mut deps_ready =
             !is_static && slot_deps_ready(&cache_root, &slot.dir, &slot.src, &deps_fp);
         let mut deps_guard: Option<DepsInstallGuard<'_>> = None;
@@ -1456,8 +1603,10 @@ impl BuildPool {
         let skip_install = is_static || deps_ready;
 
         if !skip_install {
-            // An install replaces packages in place. Until it and the build
-            // succeed, the workspace matches no known set of dependencies.
+            // An install replaces packages in place (and may write lockfiles in
+            // `slot.src`). Force the next build to run `sync_tree` rather than
+            // assuming `slot.src` still matches `last_synced_snapshot` verbatim.
+            slot.last_synced_snapshot = None;
             // Finish any background cache snapshot before removing node_modules
             // so it never reads a half-deleted tree.
             self.wait_snapshots();
@@ -1575,7 +1724,7 @@ impl BuildPool {
 
         if ticket.cancel.requested() {
             slot.reset_worker();
-            slot.synced.clear();
+            slot.clear_sync_state();
             release.hot_update = Some((false, None));
             record_preview_exit(started, req.task_id, req.revision_id, false, Some("signal"));
             bail!(BuildCanceled);
@@ -1584,7 +1733,7 @@ impl BuildPool {
         let Some(mut msg) = result_msg else {
             let err = last_err.unwrap_or_else(|| anyhow::anyhow!("Adapter failed"));
             slot.reset_worker();
-            slot.synced.clear();
+            slot.clear_sync_state();
             release.hot_update = Some((false, None));
             record_preview_exit(started, req.task_id, req.revision_id, false, Some("exit"));
             return Err(err);
@@ -1610,6 +1759,11 @@ impl BuildPool {
             }
             slot.last_signature = Some(worker_sig);
             slot.unbuilt = SyncChanges::default();
+            if skip_install {
+                slot.last_synced_snapshot = Some((snap_root, req.scope.cloned(), keep_generated));
+            } else {
+                slot.last_synced_snapshot = None;
+            }
             if !is_static && !deps_ready {
                 let _ = remove_if_exists(&symlink_marker);
                 let _ = fs::write(&deps_marker, &deps_fp);
@@ -1676,7 +1830,10 @@ impl BuildPool {
             if !deps_ready {
                 // Failed cold build must never reuse partial install state.
                 slot.reset_worker();
+                slot.clear_sync_state();
                 release.hot_update = Some((false, None));
+            } else {
+                slot.last_synced_snapshot = None;
             }
             let detail = msg["error"].as_str().unwrap_or("Build error");
             bail!("Adapter failed ({detail}). See {}", log_path.display());
@@ -2536,26 +2693,59 @@ struct FileSyncTask {
     src_path: PathBuf,
     dst_path: PathBuf,
     dst_exists: bool,
+    prev_file_meta: Option<SyncedFileMeta>,
 }
 
-fn sync_one_file(task: &FileSyncTask) -> Result<bool> {
+fn sync_one_file(
+    task: &FileSyncTask,
+    cur_src_root_ino: (u64, u64),
+    immutable_snapshots: bool,
+) -> Result<(bool, SyncedFileMeta)> {
     let src_meta = fs::symlink_metadata(&task.src_path)?;
+    let src_key = SrcInodeKey::from_meta(&src_meta);
     if !task.dst_exists {
         crate::source::independent_copy_with_meta(&task.src_path, &task.dst_path, Some(&src_meta))?;
-        return Ok(true);
+        let dst_meta = fs::symlink_metadata(&task.dst_path)?;
+        return Ok((
+            true,
+            SyncedFileMeta {
+                src_root_ino: cur_src_root_ino,
+                src: src_key,
+                dst: crate::source::FileMetaKey::from_meta(&dst_meta),
+            },
+        ));
     }
     let src_len = src_meta.len();
-    let src_mode = src_meta.permissions().mode() & 0o777;
-    // Compare content. Every attempt seals its own copy, so file
-    // identity and times never prove that two snapshots match.
+    let src_mode = src_key.mode;
+    // Compare content, with an inode+metadata fast path across distinct
+    // immutable sealed snapshots where unchanged files share the exact same
+    // hardlinked source inode and the destination file's FileMetaKey is untouched.
     match fs::symlink_metadata(&task.dst_path) {
         Ok(dst) => {
             if dst.is_file()
                 && dst.len() == src_len
                 && (dst.permissions().mode() & 0o777) == src_mode
-                && (src_len == 0 || crate::source::same_bytes(&task.src_path, &task.dst_path)?)
             {
-                return Ok(false);
+                let dst_key = crate::source::FileMetaKey::from_meta(&dst);
+                let inode_fast_match = immutable_snapshots
+                    && task.prev_file_meta.is_some_and(|prev| {
+                        prev.src_root_ino != cur_src_root_ino
+                            && prev.src == src_key
+                            && prev.dst == dst_key
+                    });
+                if inode_fast_match
+                    || src_len == 0
+                    || crate::source::same_bytes(&task.src_path, &task.dst_path)?
+                {
+                    return Ok((
+                        false,
+                        SyncedFileMeta {
+                            src_root_ino: cur_src_root_ino,
+                            src: src_key,
+                            dst: dst_key,
+                        },
+                    ));
+                }
             }
             if dst.is_dir() {
                 fs::remove_dir_all(&task.dst_path)?;
@@ -2567,9 +2757,18 @@ fn sync_one_file(task: &FileSyncTask) -> Result<bool> {
         Err(e) => return Err(e.into()),
     }
     crate::source::independent_copy_with_meta(&task.src_path, &task.dst_path, Some(&src_meta))?;
-    Ok(true)
+    let dst_meta = fs::symlink_metadata(&task.dst_path)?;
+    Ok((
+        true,
+        SyncedFileMeta {
+            src_root_ino: cur_src_root_ino,
+            src: src_key,
+            dst: crate::source::FileMetaKey::from_meta(&dst_meta),
+        },
+    ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn sync_tree(
     src_root: &Path,
     dst_root: &Path,
@@ -2577,7 +2776,29 @@ fn sync_tree(
     prev: &HashSet<PathBuf>,
     keep_generated: bool,
 ) -> Result<(HashSet<PathBuf>, SyncChanges)> {
+    let (synced, _, changes) =
+        sync_tree_with_meta(src_root, dst_root, scope, prev, None, false, keep_generated)?;
+    Ok((synced, changes))
+}
+
+fn sync_tree_with_meta(
+    src_root: &Path,
+    dst_root: &Path,
+    scope: Option<&Scope>,
+    prev: &HashSet<PathBuf>,
+    prev_meta: Option<&HashMap<PathBuf, SyncedFileMeta>>,
+    immutable_snapshots: bool,
+    keep_generated: bool,
+) -> Result<(
+    HashSet<PathBuf>,
+    HashMap<PathBuf, SyncedFileMeta>,
+    SyncChanges,
+)> {
+    use std::os::unix::fs::MetadataExt;
+    let src_root_meta = fs::symlink_metadata(src_root)?;
+    let cur_src_root_ino = (src_root_meta.dev(), src_root_meta.ino());
     let mut new_synced = HashSet::with_capacity(prev.len().max(64));
+    let mut new_meta = HashMap::with_capacity(prev.len().max(64));
     let mut changed = Vec::new();
     let mut deleted = Vec::new();
     let mut config_changed = false;
@@ -2591,6 +2812,7 @@ fn sync_tree(
         rel: &Path,
         scope: Option<&Scope>,
         prev: &HashSet<PathBuf>,
+        prev_meta: Option<&HashMap<PathBuf, SyncedFileMeta>>,
         new_synced: &mut HashSet<PathBuf>,
         changed: &mut Vec<String>,
         deleted: &mut Vec<String>,
@@ -2678,6 +2900,7 @@ fn sync_tree(
                     &rel_path,
                     scope,
                     prev,
+                    prev_meta,
                     new_synced,
                     changed,
                     deleted,
@@ -2731,12 +2954,14 @@ fn sync_tree(
                 "Expected a regular file: {}",
                 src_path.display()
             );
+            let prev_file_meta = prev_meta.and_then(|m| m.get(&rel_path).copied());
             new_synced.insert(rel_path.clone());
             file_tasks.push(FileSyncTask {
                 rel_path,
                 src_path,
                 dst_path,
                 dst_exists: dst_state.is_some(),
+                prev_file_meta,
             });
         }
         Ok(())
@@ -2748,6 +2973,7 @@ fn sync_tree(
         Path::new(""),
         scope,
         prev,
+        prev_meta,
         &mut new_synced,
         &mut changed,
         &mut deleted,
@@ -2759,7 +2985,9 @@ fn sync_tree(
 
     if file_tasks.len() < 16 {
         for task in &file_tasks {
-            if sync_one_file(task)? {
+            let (file_changed, meta) = sync_one_file(task, cur_src_root_ino, immutable_snapshots)?;
+            new_meta.insert(task.rel_path.clone(), meta);
+            if file_changed {
                 if is_config_path(&task.rel_path) {
                     config_changed = true;
                 }
@@ -2774,15 +3002,20 @@ fn sync_tree(
             .unwrap_or(4)
             .clamp(2, 8)
             .min((file_tasks.len() / 4).max(1));
-        let changed_flags: Vec<AtomicBool> = (0..file_tasks.len())
-            .map(|_| AtomicBool::new(false))
-            .collect();
+        let outcomes: Mutex<Vec<(usize, bool, SyncedFileMeta)>> =
+            Mutex::new(Vec::with_capacity(file_tasks.len()));
         let next = AtomicUsize::new(0);
         let aborted = AtomicBool::new(false);
         let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         thread::scope(|scope| {
+            let outcomes = &outcomes;
+            let file_tasks = &file_tasks;
+            let next = &next;
+            let aborted = &aborted;
+            let first_err = &first_err;
             for _ in 0..workers {
-                scope.spawn(|| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
                     loop {
                         if aborted.load(Ordering::Relaxed) {
                             break;
@@ -2791,9 +3024,9 @@ fn sync_tree(
                         if idx >= file_tasks.len() {
                             break;
                         }
-                        match sync_one_file(&file_tasks[idx]) {
-                            Ok(true) => changed_flags[idx].store(true, Ordering::Relaxed),
-                            Ok(false) => {}
+                        match sync_one_file(&file_tasks[idx], cur_src_root_ino, immutable_snapshots)
+                        {
+                            Ok((file_changed, meta)) => local.push((idx, file_changed, meta)),
                             Err(err) => {
                                 aborted.store(true, Ordering::Relaxed);
                                 let mut guard = first_err.lock().unwrap();
@@ -2804,14 +3037,21 @@ fn sync_tree(
                             }
                         }
                     }
+                    if !local.is_empty() {
+                        outcomes.lock().unwrap().extend(local);
+                    }
                 });
             }
         });
         if let Some(err) = first_err.into_inner().unwrap() {
             return Err(err);
         }
-        for (idx, task) in file_tasks.iter().enumerate() {
-            if changed_flags[idx].load(Ordering::Relaxed) {
+        let mut results = outcomes.into_inner().unwrap();
+        results.sort_unstable_by_key(|(idx, _, _)| *idx);
+        for (idx, file_changed, meta) in results {
+            let task = &file_tasks[idx];
+            new_meta.insert(task.rel_path.clone(), meta);
+            if file_changed {
                 if is_config_path(&task.rel_path) {
                     config_changed = true;
                 }
@@ -2824,6 +3064,7 @@ fn sync_tree(
 
     Ok((
         new_synced,
+        new_meta,
         SyncChanges {
             all: first_sync,
             changed,
@@ -3969,5 +4210,74 @@ mod tests {
         drop((v1, v2));
         pool.clear();
         assert!(pool.inner.lock().unwrap().cold_build_ms.is_empty());
+    }
+
+    #[test]
+    fn sync_tree_with_meta_fast_paths_hardlinked_snapshots_and_detects_dst_or_edit_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snap1 = tmp.path().join("snap1");
+        let snap2 = tmp.path().join("snap2");
+        let snap3 = tmp.path().join("snap3");
+        let dst = tmp.path().join("slot");
+        fs::create_dir_all(snap1.join("src")).unwrap();
+        fs::create_dir_all(snap2.join("src")).unwrap();
+        fs::create_dir_all(snap3.join("src")).unwrap();
+
+        fs::write(snap1.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        fs::write(snap1.join("src/Keep.jsx"), "export const keep = 1\n").unwrap();
+        fs::write(snap1.join("src/Edit.jsx"), "export const edit = 1\n").unwrap();
+
+        // Sync snapshot 1 (like warmup_cold_slot syncing rev0/source).
+        let (s1, m1, c1) =
+            sync_tree_with_meta(&snap1, &dst, None, &HashSet::new(), None, true, false).unwrap();
+        assert!(c1.all);
+        assert_eq!(m1.len(), 3);
+
+        // Snapshot 2 hardlinks unchanged files from snap1 and writes a new inode for Edit.jsx.
+        fs::hard_link(snap1.join("package.json"), snap2.join("package.json")).unwrap();
+        fs::hard_link(snap1.join("src/Keep.jsx"), snap2.join("src/Keep.jsx")).unwrap();
+        fs::write(snap2.join("src/Edit.jsx"), "export const edit = 2\n").unwrap();
+
+        let (s2, m2, c2) =
+            sync_tree_with_meta(&snap2, &dst, None, &s1, Some(&m1), true, false).unwrap();
+        assert!(!c2.all);
+        assert!(!c2.config_changed);
+        assert_eq!(c2.changed, vec!["src/Edit.jsx"]);
+        assert_eq!(
+            fs::read_to_string(dst.join("src/Edit.jsx")).unwrap(),
+            "export const edit = 2\n"
+        );
+
+        // Snapshot 3 reverts Edit.jsx back to snap1 via hardlink and keeps Keep.jsx hardlinked.
+        fs::hard_link(snap1.join("package.json"), snap3.join("package.json")).unwrap();
+        fs::hard_link(snap1.join("src/Keep.jsx"), snap3.join("src/Keep.jsx")).unwrap();
+        fs::hard_link(snap1.join("src/Edit.jsx"), snap3.join("src/Edit.jsx")).unwrap();
+        // Also simulate an out-of-band in-place mutation of dst's Keep.jsx (same length!).
+        thread::sleep(Duration::from_millis(15));
+        fs::write(dst.join("src/Keep.jsx"), "export const keep = 9\n").unwrap();
+
+        let (s3, m3, c3) =
+            sync_tree_with_meta(&snap3, &dst, None, &s2, Some(&m2), true, false).unwrap();
+        assert!(!c3.all);
+        assert_eq!(c3.changed, vec!["src/Edit.jsx", "src/Keep.jsx"]);
+        assert_eq!(
+            fs::read_to_string(dst.join("src/Keep.jsx")).unwrap(),
+            "export const keep = 1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dst.join("src/Edit.jsx")).unwrap(),
+            "export const edit = 1\n"
+        );
+
+        // In-place mutation of the SAME snapshot dir must STILL be caught even with immutable=true
+        // because src_root_ino is unchanged.
+        fs::write(snap3.join("src/Edit.jsx"), "export const edit = 9\n").unwrap();
+        let (_, _, c4) =
+            sync_tree_with_meta(&snap3, &dst, None, &s3, Some(&m3), true, false).unwrap();
+        assert_eq!(c4.changed, vec!["src/Edit.jsx"]);
+        assert_eq!(
+            fs::read_to_string(dst.join("src/Edit.jsx")).unwrap(),
+            "export const edit = 9\n"
+        );
     }
 }
