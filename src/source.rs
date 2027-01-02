@@ -96,36 +96,74 @@ impl Sha1 {
 
     fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        let mut j = 0;
+        let mut i = 0;
+        while i < 16 {
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+            i += 1;
+            j += 4;
         }
-        for i in 16..80 {
+        while i < 80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            i += 1;
         }
         let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
+        let mut r = 0;
+        while r < 20 {
             let temp = a
                 .rotate_left(5)
-                .wrapping_add(f)
+                .wrapping_add((b & c) | ((!b) & d))
                 .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
+                .wrapping_add(0x5A82_7999u32)
+                .wrapping_add(w[r]);
             e = d;
             d = c;
             c = b.rotate_left(30);
             b = a;
             a = temp;
+            r += 1;
+        }
+        while r < 40 {
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(b ^ c ^ d)
+                .wrapping_add(e)
+                .wrapping_add(0x6ED9_EBA1u32)
+                .wrapping_add(w[r]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+            r += 1;
+        }
+        while r < 60 {
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add((b & c) | (b & d) | (c & d))
+                .wrapping_add(e)
+                .wrapping_add(0x8F1B_BCDCu32)
+                .wrapping_add(w[r]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+            r += 1;
+        }
+        while r < 80 {
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(b ^ c ^ d)
+                .wrapping_add(e)
+                .wrapping_add(0xCA62_C1D6u32)
+                .wrapping_add(w[r]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+            r += 1;
         }
         state[0] = state[0].wrapping_add(a);
         state[1] = state[1].wrapping_add(b);
@@ -356,35 +394,41 @@ fn parallel_try_each<T: Sync>(items: &[T], f: impl Fn(&T) -> Result<()> + Sync) 
         }
         return Ok(());
     }
+    let chunk = (items.len() / (workers * 4)).clamp(1, 16);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let next = &next;
-            let failed = &failed;
-            let first_err = &first_err;
-            let f = &f;
-            s.spawn(move || {
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    if let Err(err) = f(item) {
-                        failed.store(true, Ordering::Relaxed);
-                        let mut slot = first_err.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(err);
-                        }
-                        break;
-                    }
+    let run_worker = || {
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
+            }
+            let end = (start + chunk).min(items.len());
+            for item in &items[start..end] {
+                if failed.load(Ordering::Relaxed) {
+                    return;
                 }
-            });
+                if let Err(err) = f(item) {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut slot = first_err.lock().unwrap();
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    return;
+                }
+            }
         }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            let run_worker = &run_worker;
+            s.spawn(run_worker);
+        }
+        run_worker();
     });
     if let Some(err) = first_err.into_inner().unwrap() {
         return Err(err);
@@ -398,7 +442,7 @@ fn parallel_try_map<T: Sync, R: Send>(
 ) -> Result<Vec<R>> {
     let (workers, _budget) = acquire_workers(items.len());
     if workers == 1 {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(items.len());
         for item in items {
             if let Some(val) = f(item)? {
                 out.push(val);
@@ -406,45 +450,50 @@ fn parallel_try_map<T: Sync, R: Send>(
         }
         return Ok(out);
     }
+    let chunk = (items.len() / (workers * 4)).clamp(1, 16);
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    let results: Mutex<Vec<R>> = Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let next = &next;
-            let failed = &failed;
-            let first_err = &first_err;
-            let results = &results;
-            let f = &f;
-            s.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    match f(item) {
-                        Ok(Some(val)) => local.push(val),
-                        Ok(None) => {}
-                        Err(err) => {
-                            failed.store(true, Ordering::Relaxed);
-                            let mut slot = first_err.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            break;
+    let results: Mutex<Vec<R>> = Mutex::new(Vec::with_capacity(items.len()));
+    let run_worker = || {
+        let mut local = Vec::new();
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= items.len() {
+                break;
+            }
+            let end = (start + chunk).min(items.len());
+            for item in &items[start..end] {
+                if failed.load(Ordering::Relaxed) {
+                    return;
+                }
+                match f(item) {
+                    Ok(Some(val)) => local.push(val),
+                    Ok(None) => {}
+                    Err(err) => {
+                        failed.store(true, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(err);
                         }
+                        return;
                     }
                 }
-                if !local.is_empty() {
-                    results.lock().unwrap().extend(local);
-                }
-            });
+            }
         }
+        if !local.is_empty() {
+            results.lock().unwrap().extend(local);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            let run_worker = &run_worker;
+            s.spawn(run_worker);
+        }
+        run_worker();
     });
     if let Some(err) = first_err.into_inner().unwrap() {
         return Err(err);
@@ -660,18 +709,8 @@ fn read_raw_index_fast(root: &Path) -> Option<Vec<u8>> {
     if !fs::symlink_metadata(&index_path).ok()?.is_file() {
         return None;
     }
-    for entry in fs::read_dir(&git_dir).ok()? {
-        let Ok(entry) = entry else {
-            return None;
-        };
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("sharedindex."))
-        {
-            return None;
-        }
-    }
+    // Split indexes always carry a `link` extension, which `parse_index_stage_fast`
+    // rejects cleanly without an extra `read_dir(".git")` scan on every call.
     fs::read(index_path).ok()
 }
 
@@ -886,47 +925,71 @@ pub fn submodules(root: &Path) -> Result<BTreeSet<PathBuf>> {
     Ok(index_digest_and_submodules(root)?.1)
 }
 
-fn config_file_is_clean(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Ok(meta) if meta.is_file() => {
-            let Ok(text) = fs::read_to_string(path) else {
-                return false;
-            };
-            let lower = text.to_ascii_lowercase();
-            !lower.contains("excludesfile")
-                && !lower.contains("include")
-                && !lower.contains("ignorecase")
-                && !lower.contains("fsmonitor")
-        }
-        _ => false,
+type GlobalFileCheckKey = (PathBuf, u8, FileMetaKey);
+
+static GLOBAL_FILE_CHECK_CACHE: LazyLock<RwLock<HashMap<GlobalFileCheckKey, bool>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn cached_global_check(path: &Path, kind: u8, check: impl FnOnce() -> bool) -> bool {
+    let meta = match fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+        Ok(meta) if meta.is_file() => meta,
+        _ => return false,
+    };
+    let key = FileMetaKey::from_meta(&meta);
+    let safe = is_cache_safe(&meta);
+    if safe
+        && let Ok(cache) = GLOBAL_FILE_CHECK_CACHE.read()
+        && let Some(&res) = cache.get(&(path.to_path_buf(), kind, key))
+    {
+        return res;
     }
+    let res = check();
+    if safe
+        && fs::metadata(path).is_ok_and(|post| FileMetaKey::from_meta(&post) == key)
+        && let Ok(mut cache) = GLOBAL_FILE_CHECK_CACHE.write()
+    {
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert((path.to_path_buf(), kind, key), res);
+    }
+    res
+}
+
+fn config_file_is_clean(path: &Path) -> bool {
+    cached_global_check(path, 0, || {
+        let Ok(text) = fs::read_to_string(path) else {
+            return false;
+        };
+        let lower = text.to_ascii_lowercase();
+        !lower.contains("excludesfile")
+            && !lower.contains("include")
+            && !lower.contains("ignorecase")
+            && !lower.contains("fsmonitor")
+    })
 }
 
 fn ignore_file_is_empty(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Ok(meta) if meta.is_file() => {
-            let Ok(raw) = fs::read(path) else {
-                return false;
-            };
-            if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                return false;
-            }
-            let Ok(text) = std::str::from_utf8(&raw) else {
-                return false;
-            };
-            for line in text.split('\n') {
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                if line.bytes().all(|b| b == b' ') || line.starts_with('#') {
-                    continue;
-                }
-                return false;
-            }
-            true
+    cached_global_check(path, 1, || {
+        let Ok(raw) = fs::read(path) else {
+            return false;
+        };
+        if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return false;
         }
-        _ => false,
-    }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return false;
+        };
+        for line in text.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.bytes().all(|b| b == b' ') || line.starts_with('#') {
+                continue;
+            }
+            return false;
+        }
+        true
+    })
 }
 
 pub(crate) fn has_no_global_excludes() -> bool {
@@ -1307,7 +1370,10 @@ fn walk_fast_tree(
             if files.len() < tracked_paths.len() {
                 true
             } else {
-                let file_set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+                let mut file_set: HashSet<&Path> = HashSet::with_capacity(files.len());
+                for p in &files {
+                    file_set.insert(p.as_path());
+                }
                 tracked_paths
                     .iter()
                     .any(|p| !file_set.contains(p.as_path()))
@@ -1324,6 +1390,151 @@ fn walk_fast_tree(
         dir_stats: final_dir_stats,
         can_verify_racy_dirs,
     })
+}
+
+/// Fast zero-sort verification walk against a known `expected_files` manifest.
+/// Verifies every directory is a real directory (recording `dir_stats`),
+/// rejects any newly added/removed files, nested `.gitignore`/`.git`, or type
+/// changes without allocating/sorting a full `Vec<PathBuf>` of all file paths.
+fn verify_fast_tree_against_manifest(
+    root: &Path,
+    expected_files: &BTreeMap<PathBuf, String>,
+    tracked_paths: &[PathBuf],
+    rules: &SimpleIgnoreRules,
+) -> Option<(Vec<(PathBuf, FileMetaKey)>, bool)> {
+    let root_meta = fs::symlink_metadata(root).ok()?;
+    if !root_meta.is_dir() {
+        return None;
+    }
+    let mut dir_stats = vec![(PathBuf::new(), FileMetaKey::from_meta(&root_meta))];
+    let mut seen_files = 0usize;
+    let mut saw_nested_git = false;
+    let has_rules = !rules.is_empty();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        root: &Path,
+        rel: &mut PathBuf,
+        expected_files: &BTreeMap<PathBuf, String>,
+        tracked_paths: &[PathBuf],
+        rules: &SimpleIgnoreRules,
+        has_rules: bool,
+        dir_stats: &mut Vec<(PathBuf, FileMetaKey)>,
+        seen_files: &mut usize,
+        saw_nested_git: &mut bool,
+    ) -> Option<()> {
+        let dir = if rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(&*rel)
+        };
+        let is_root = rel.as_os_str().is_empty();
+        let mut entries: Vec<(OsString, fs::FileType)> = Vec::new();
+        for entry in fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let ft = entry.file_type().ok()?;
+            entries.push((entry.file_name(), ft));
+        }
+        if !is_root {
+            for (name, ft) in &entries {
+                if name == ".gitignore" {
+                    return None;
+                }
+                if name == ".git" {
+                    if ft.is_dir() && is_valid_nested_git_dir(&dir.join(".git")) {
+                        // Make sure no expected or tracked file lives beneath this nested repo.
+                        let prefix = rel.as_path();
+                        if expected_files.keys().any(|p| p.starts_with(prefix))
+                            || tracked_paths.iter().any(|p| p.starts_with(prefix))
+                        {
+                            return None;
+                        }
+                        *saw_nested_git = true;
+                        return Some(());
+                    }
+                    return None;
+                }
+            }
+        }
+        for (name, ft) in entries {
+            if is_root && name == ".git" {
+                continue;
+            }
+            let name_str = name.to_str()?;
+            rel.push(&name);
+            if ft.is_dir() {
+                if has_rules && rules.is_ignored(name_str, rel.as_path(), true) {
+                    if tracked_paths.iter().any(|p| p.starts_with(rel.as_path()))
+                        || expected_files.keys().any(|p| p.starts_with(rel.as_path()))
+                    {
+                        rel.pop();
+                        return None;
+                    }
+                    rel.pop();
+                    continue;
+                }
+                let meta = fs::symlink_metadata(root.join(&*rel)).ok()?;
+                if !meta.is_dir() {
+                    rel.pop();
+                    return None;
+                }
+                dir_stats.push((rel.clone(), FileMetaKey::from_meta(&meta)));
+                let ok = walk(
+                    root,
+                    rel,
+                    expected_files,
+                    tracked_paths,
+                    rules,
+                    has_rules,
+                    dir_stats,
+                    seen_files,
+                    saw_nested_git,
+                );
+                rel.pop();
+                ok?;
+            } else if ft.is_file() || ft.is_symlink() {
+                if expected_files.contains_key(rel.as_path()) {
+                    *seen_files += 1;
+                } else if !has_rules || !rules.is_ignored(name_str, rel.as_path(), false) {
+                    rel.pop();
+                    return None;
+                }
+                rel.pop();
+            } else {
+                rel.pop();
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    let mut rel_buf = PathBuf::new();
+    walk(
+        root,
+        &mut rel_buf,
+        expected_files,
+        tracked_paths,
+        rules,
+        has_rules,
+        &mut dir_stats,
+        &mut seen_files,
+        &mut saw_nested_git,
+    )?;
+    if seen_files != expected_files.len() {
+        return None;
+    }
+    let has_unstaged_deletions = if !saw_nested_git {
+        if expected_files.len() < tracked_paths.len() {
+            true
+        } else {
+            tracked_paths
+                .iter()
+                .any(|p| !expected_files.contains_key(p))
+        }
+    } else {
+        true
+    };
+    Some((dir_stats, !saw_nested_git && !has_unstaged_deletions))
 }
 
 /// Verify that directories inside the 2-second racy-clean window still contain
@@ -1598,6 +1809,7 @@ fn list_with_stage_impl(root: &Path, collect_dir_stats: bool) -> Result<StageLis
     Ok((hex_digest(&sha.finalize()), submodules, files, None))
 }
 
+#[cfg(test)]
 fn list_with_stage(root: &Path) -> Result<(String, BTreeSet<PathBuf>, Vec<PathBuf>)> {
     let (index, submodules, files, _) = list_with_stage_impl(root, false)?;
     Ok((index, submodules, files))
@@ -1959,11 +2171,33 @@ fn precreate_target_dirs<'a>(dest: &Path, paths: impl IntoIterator<Item = &'a Pa
 
 type ScannedEntries = (BTreeMap<PathBuf, String>, Vec<(PathBuf, FileMetaKey)>);
 
-fn scan_entries(root: &Path, paths: &[PathBuf], dest: Option<&Path>) -> Result<ScannedEntries> {
+fn ok_dirs_from_dir_stats(
+    dir_stats: Option<&[(PathBuf, FileMetaKey)]>,
+) -> Option<HashSet<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    {
+        dir_stats.map(|ds| ds.iter().map(|(p, _)| p.clone()).collect())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir_stats;
+        None
+    }
+}
+
+fn scan_entries_with_dirs(
+    root: &Path,
+    paths: &[PathBuf],
+    dest: Option<&Path>,
+    precomputed_ok_dirs: Option<HashSet<PathBuf>>,
+) -> Result<ScannedEntries> {
     for path in paths {
         check_path(path).with_context(|| format!("Capturing {}", path.display()))?;
     }
-    let ok_dirs = check_canonical_parents(root, paths.iter().map(PathBuf::as_path));
+    let ok_dirs = match precomputed_ok_dirs {
+        Some(dirs) => dirs,
+        None => check_canonical_parents(root, paths.iter().map(PathBuf::as_path)),
+    };
     if let Some(dest) = dest {
         precreate_target_dirs(dest, paths.iter().map(PathBuf::as_path))?;
     }
@@ -2030,13 +2264,22 @@ fn scan_with_tree_stats(
     };
     let head = head?;
     let (index, submodules, paths, fast_meta) = listed?;
-    let (dir_stats, can_verify_racy_dirs, aux_bytes) = match fast_meta {
-        Some(m) => (m.dir_stats, m.can_verify_racy_dirs, Some(m.aux_bytes)),
-        None => (None, false, None),
+    let (dir_stats, can_verify_racy_dirs, aux_bytes, fast_raw_index) = match fast_meta {
+        Some(m) => (
+            m.dir_stats,
+            m.can_verify_racy_dirs,
+            Some(m.aux_bytes),
+            Some(m.raw_index_bytes),
+        ),
+        None => (None, false, None, None),
     };
-    let raw_index_stable = raw_index_0.filter(|b0| read_raw_index_fast(root).as_ref() == Some(b0));
+    let raw_index_stable = raw_index_0.filter(|b0| match &fast_raw_index {
+        Some(b1) => b1 == b0,
+        None => read_raw_index_fast(root).as_ref() == Some(b0),
+    });
+    let precomputed_ok_dirs = ok_dirs_from_dir_stats(dir_stats.as_deref());
     let before = (head, index, submodules);
-    let (files, file_stats) = scan_entries(root, &paths, dest)?;
+    let (files, file_stats) = scan_entries_with_dirs(root, &paths, dest, precomputed_ok_dirs)?;
     let unchanged_fast = raw_index_stable.is_some_and(|b0| {
         head_oid_fast_with_packed(root).is_some_and(|h| h == before.0)
             && read_raw_index_fast(root).as_ref() == Some(&b0)
@@ -2078,9 +2321,13 @@ fn verify_files(
     root: &Path,
     files: &BTreeMap<PathBuf, String>,
     observed: Option<&HashMap<PathBuf, FileMetaKey>>,
+    precomputed_ok_dirs: Option<HashSet<PathBuf>>,
 ) -> Result<bool> {
     let entries: Vec<(&PathBuf, &String)> = files.iter().collect();
-    let ok_dirs = check_canonical_parents(root, entries.iter().map(|(p, _)| p.as_path()));
+    let ok_dirs = match precomputed_ok_dirs {
+        Some(dirs) => dirs,
+        None => check_canonical_parents(root, entries.iter().map(|(p, _)| p.as_path())),
+    };
     let now_secs = unix_now_secs();
     let check_one = |(path, expected): &(&PathBuf, &String)| -> Result<bool> {
         let source = root.join(path);
@@ -2137,46 +2384,50 @@ fn verify_files(
         }
         return Ok(true);
     }
+    let chunk = (entries.len() / (workers * 4)).clamp(1, 16);
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let mismatch = AtomicBool::new(false);
     let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            let next = &next;
-            let stop = &stop;
-            let mismatch = &mismatch;
-            let first_err = &first_err;
-            let entries = &entries;
-            let check_one = &check_one;
-            s.spawn(move || {
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
+    let run_worker = || {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            if start >= entries.len() {
+                break;
+            }
+            let end = (start + chunk).min(entries.len());
+            for entry in &entries[start..end] {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                match check_one(entry) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        mismatch.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Relaxed);
+                        return;
                     }
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(entry) = entries.get(idx) else {
-                        break;
-                    };
-                    match check_one(entry) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            mismatch.store(true, Ordering::Relaxed);
-                            stop.store(true, Ordering::Relaxed);
-                            break;
+                    Err(err) => {
+                        stop.store(true, Ordering::Relaxed);
+                        let mut slot = first_err.lock().unwrap();
+                        if slot.is_none() {
+                            *slot = Some(err);
                         }
-                        Err(err) => {
-                            stop.store(true, Ordering::Relaxed);
-                            let mut slot = first_err.lock().unwrap();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            break;
-                        }
+                        return;
                     }
                 }
-            });
+            }
         }
+    };
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            let run_worker = &run_worker;
+            s.spawn(run_worker);
+        }
+        run_worker();
     });
     if let Some(err) = first_err.into_inner().unwrap() {
         return Err(err);
@@ -2190,7 +2441,8 @@ fn verify_snapshot(
     observed: Option<&HashMap<PathBuf, FileMetaKey>>,
 ) -> Result<()> {
     // Phase 1: list working tree + read stage index (triggers any fsmonitor).
-    let (after_index, after_submodules, after_paths) = list_with_stage(root)?;
+    let (after_index, after_submodules, after_paths, fast_meta) =
+        list_with_stage_impl(root, false)?;
     ensure!(
         after_index == snapshot.index
             && after_submodules == snapshot.submodules
@@ -2198,20 +2450,23 @@ fn verify_snapshot(
             && after_paths.iter().eq(snapshot.files.keys()),
         "Working files, HEAD or staging changed during capture. Retry."
     );
+    let ok_dirs = fast_meta
+        .as_ref()
+        .and_then(|m| ok_dirs_from_dir_stats(m.dir_stats.as_deref()));
     // Phase 2: check HEAD and file contents after Phase 1 (including any fsmonitor hook).
     let files_ok = if let Some(after_head) = head_oid_fast_with_packed(root) {
         ensure!(
             after_head == snapshot.head,
             "Working files, HEAD or staging changed during capture. Retry."
         );
-        verify_files(root, &snapshot.files, observed)?
+        verify_files(root, &snapshot.files, observed, ok_dirs)?
     } else {
         let req_id = crate::logs::request_id();
         let (after_head, files_ok) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 crate::logs::scoped(req_id, || git(root, &["rev-parse", "--verify", "HEAD"]))
             });
-            let files_ok = verify_files(root, &snapshot.files, observed);
+            let files_ok = verify_files(root, &snapshot.files, observed, ok_dirs);
             (h.join().unwrap(), files_ok)
         });
         let after_head = String::from_utf8(after_head?)?;
@@ -2233,6 +2488,7 @@ pub(crate) struct PreparedRefresh {
     pub(crate) branch: String,
     pub(crate) changed_files: Vec<String>,
     stats: Vec<(PathBuf, FileMetaKey)>,
+    fast: Option<FastListedMeta>,
 }
 
 /// Probe a checkout against `prev_manifest` and `prev_branch` in a single pass.
@@ -2246,11 +2502,31 @@ pub(crate) fn probe_refresh(
     read_branch: impl Fn(&Path) -> Result<String> + Sync,
 ) -> Result<Option<PreparedRefresh>> {
     let raw_index_0 = read_raw_index_fast(root);
-    let fast_meta = is_standard_checkout_root(root)
-        .then(|| head_and_branch_fast(root))
-        .flatten();
-    let (head, branch, listed) = if let Some((head, branch)) = fast_meta {
-        (head, branch, list_with_stage(root))
+    let (head, branch, listed) = if let Some((head, branch)) = head_and_branch_fast(root)
+        && let Some(fast) = list_with_stage_fast(root, true)
+    {
+        (
+            head,
+            branch,
+            Ok((
+                fast.index_digest,
+                fast.submodules,
+                fast.files,
+                Some(FastListedMeta {
+                    dir_stats: fast.dir_stats,
+                    raw_index_bytes: fast.raw_index_bytes,
+                    tracked_paths: fast.tracked_paths,
+                    rules: fast.rules,
+                    can_verify_racy_dirs: fast.can_verify_racy_dirs,
+                    aux_stats: fast.aux_stats,
+                    aux_bytes: fast.aux_bytes,
+                }),
+            )),
+        )
+    } else if is_standard_checkout_root(root)
+        && let Some((head, branch)) = head_and_branch_fast(root)
+    {
+        (head, branch, list_with_stage_impl(root, true))
     } else {
         let req_id = crate::logs::request_id();
         let (top_head_branch, listed) = std::thread::scope(|s| {
@@ -2265,16 +2541,22 @@ pub(crate) fn probe_refresh(
                     Ok::<_, anyhow::Error>((top, head, branch))
                 })
             });
-            let listed = list_with_stage(root);
+            let listed = list_with_stage_impl(root, true);
             (h.join().unwrap(), listed)
         });
         let (top, head, branch) = top_head_branch?;
         ensure!(top == root, "Select a Git checkout root");
         (head, branch, listed)
     };
-    let (index, submodules, paths) = listed?;
-    let raw_index_stable = raw_index_0.filter(|b0| read_raw_index_fast(root).as_ref() == Some(b0));
-    let (files, stats) = scan_entries(root, &paths, None)?;
+    let (index, submodules, paths, fast) = listed?;
+    let raw_index_stable = raw_index_0.filter(|b0| match &fast {
+        Some(f) => f.raw_index_bytes == *b0,
+        None => read_raw_index_fast(root).as_ref() == Some(b0),
+    });
+    let ok_dirs = fast
+        .as_ref()
+        .and_then(|f| ok_dirs_from_dir_stats(f.dir_stats.as_deref()));
+    let (files, stats) = scan_entries_with_dirs(root, &paths, None, ok_dirs)?;
     let manifest = Manifest {
         head,
         index,
@@ -2302,8 +2584,11 @@ pub(crate) fn probe_refresh(
         branch,
         changed_files,
         stats,
+        fast,
     }))
 }
+
+pub(crate) struct RefreshVerifyMeta(FastListedMeta);
 
 /// Materialize a prepared refresh into `dest` by hardlinking unchanged files
 /// from `prev_snapshot` (an immutable baseline snapshot) and copying only
@@ -2315,7 +2600,11 @@ pub(crate) fn materialize_refresh_unverified(
     prev_manifest: &Manifest,
     mut prepared: PreparedRefresh,
     dest: &Path,
-) -> Result<(Manifest, HashMap<PathBuf, FileMetaKey>)> {
+) -> Result<(
+    Manifest,
+    HashMap<PathBuf, FileMetaKey>,
+    Option<RefreshVerifyMeta>,
+)> {
     ensure!(
         !dest.starts_with(root),
         "Place DESIGN_HOME outside the checkout"
@@ -2323,7 +2612,11 @@ pub(crate) fn materialize_refresh_unverified(
     fs::create_dir(dest)?;
     let paths: Vec<&PathBuf> = prepared.manifest.files.keys().collect();
     precreate_target_dirs(dest, paths.iter().map(|p| p.as_path()))?;
-    let ok_dirs = check_canonical_parents(root, paths.iter().map(|p| p.as_path()));
+    let ok_dirs = prepared
+        .fast
+        .as_ref()
+        .and_then(|f| ok_dirs_from_dir_stats(f.dir_stats.as_deref()))
+        .unwrap_or_else(|| check_canonical_parents(root, paths.iter().map(|p| p.as_path())));
     let mut observed: HashMap<PathBuf, FileMetaKey> = prepared.stats.into_iter().collect();
     let updates = parallel_try_map(&paths, |path| {
         let stamp = &prepared.manifest.files[*path];
@@ -2361,7 +2654,11 @@ pub(crate) fn materialize_refresh_unverified(
         observed.insert(path.clone(), fresh_meta);
         prepared.manifest.files.insert(path, fresh_stamp);
     }
-    Ok((prepared.manifest, observed))
+    Ok((
+        prepared.manifest,
+        observed,
+        prepared.fast.map(RefreshVerifyMeta),
+    ))
 }
 
 pub(crate) struct FreshnessSeed {
@@ -2488,7 +2785,10 @@ pub(crate) fn capture_unverified(root: &Path, dest: &Path) -> Result<UnverifiedC
     );
     let (index, submodules, paths, fast) = listed?;
     fs::create_dir(dest)?;
-    let (files, file_stats) = scan_entries(root, &paths, Some(dest))?;
+    let ok_dirs = fast
+        .as_ref()
+        .and_then(|f| ok_dirs_from_dir_stats(f.dir_stats.as_deref()));
+    let (files, file_stats) = scan_entries_with_dirs(root, &paths, Some(dest), ok_dirs)?;
     let manifest = Manifest {
         head,
         index,
@@ -2503,86 +2803,117 @@ pub(crate) fn capture_unverified(root: &Path, dest: &Path) -> Result<UnverifiedC
     })
 }
 
+type VerifiedFastDirs = (Option<Vec<(PathBuf, FileMetaKey)>>, bool);
+
+fn verify_with_fast_meta(
+    root: &Path,
+    manifest: &Manifest,
+    observed: &HashMap<PathBuf, FileMetaKey>,
+    fast: &FastListedMeta,
+) -> Result<Option<VerifiedFastDirs>> {
+    let git_dir = root.join(".git");
+    let now_secs = unix_now_secs();
+    let meta_unchanged = read_raw_index_fast(root).as_deref()
+        == Some(fast.raw_index_bytes.as_slice())
+        && head_oid_fast_with_packed(root).as_deref() == Some(manifest.head.as_str())
+        && has_no_global_excludes()
+        && aux_file_unchanged(
+            &git_dir.join("config"),
+            fast.aux_stats.0,
+            fast.aux_bytes.0.as_deref(),
+            now_secs,
+        )
+        && aux_file_unchanged(
+            &git_dir.join("info").join("exclude"),
+            fast.aux_stats.1,
+            fast.aux_bytes.1.as_deref(),
+            now_secs,
+        )
+        && aux_file_unchanged(
+            &root.join(".gitignore"),
+            fast.aux_stats.2,
+            fast.aux_bytes.2.as_deref(),
+            now_secs,
+        );
+    if !meta_unchanged {
+        return Ok(None);
+    }
+    let dirs_safe_and_unchanged = fast.dir_stats.as_ref().is_some_and(|ds| {
+        now_secs.is_some_and(|n| {
+            ds.iter().all(|(rel, key)| {
+                key.is_cache_safe_at(n)
+                    && fs::symlink_metadata(root.join(rel))
+                        .ok()
+                        .is_some_and(|m| m.is_dir() && FileMetaKey::from_meta(&m) == *key)
+            })
+        })
+    });
+    let known_ok_dirs = ok_dirs_from_dir_stats(fast.dir_stats.as_deref());
+    let (tree_ok, verified_dirs, verified_racy_ok, files_ok) = if dirs_safe_and_unchanged {
+        let files_ok = verify_files(root, &manifest.files, Some(observed), known_ok_dirs)?;
+        (
+            true,
+            fast.dir_stats.clone(),
+            fast.can_verify_racy_dirs,
+            files_ok,
+        )
+    } else {
+        // Overlap zero-sort tree verification and parallel file content verification!
+        let (walk_res, files_res) = std::thread::scope(|s| {
+            let walk_h = s.spawn(|| {
+                verify_fast_tree_against_manifest(
+                    root,
+                    &manifest.files,
+                    &fast.tracked_paths,
+                    &fast.rules,
+                )
+            });
+            let files_res = verify_files(root, &manifest.files, Some(observed), known_ok_dirs);
+            (walk_h.join().unwrap(), files_res)
+        });
+        let files_ok = files_res?;
+        match walk_res {
+            Some((ds, racy_ok)) => (true, Some(ds), racy_ok, files_ok),
+            None => (false, None, false, files_ok),
+        }
+    };
+    if tree_ok
+        && files_ok
+        && head_oid_fast_with_packed(root).as_deref() == Some(manifest.head.as_str())
+        && read_raw_index_fast(root).as_deref() == Some(fast.raw_index_bytes.as_slice())
+    {
+        return Ok(Some((verified_dirs, verified_racy_ok)));
+    }
+    Ok(None)
+}
+
 pub(crate) fn verify_captured(
     root: &Path,
     captured: &UnverifiedCapture,
 ) -> Result<Option<FreshnessSeed>> {
     let observed: HashMap<PathBuf, FileMetaKey> = captured.file_stats.iter().cloned().collect();
-    if let Some(ref fast) = captured.fast {
-        let git_dir = root.join(".git");
-        let now_secs = unix_now_secs();
-        let meta_unchanged = read_raw_index_fast(root).as_deref()
-            == Some(fast.raw_index_bytes.as_slice())
-            && head_oid_fast_with_packed(root).as_deref() == Some(captured.manifest.head.as_str())
-            && has_no_global_excludes()
-            && aux_file_unchanged(
-                &git_dir.join("config"),
-                fast.aux_stats.0,
-                fast.aux_bytes.0.as_deref(),
-                now_secs,
-            )
-            && aux_file_unchanged(
-                &git_dir.join("info").join("exclude"),
-                fast.aux_stats.1,
-                fast.aux_bytes.1.as_deref(),
-                now_secs,
-            )
-            && aux_file_unchanged(
-                &root.join(".gitignore"),
-                fast.aux_stats.2,
-                fast.aux_bytes.2.as_deref(),
-                now_secs,
-            );
-        if meta_unchanged {
-            let dirs_safe_and_unchanged = fast.dir_stats.as_ref().is_some_and(|ds| {
-                now_secs.is_some_and(|n| {
-                    ds.iter().all(|(rel, key)| {
-                        key.is_cache_safe_at(n)
-                            && fs::symlink_metadata(root.join(rel))
-                                .ok()
-                                .is_some_and(|m| m.is_dir() && FileMetaKey::from_meta(&m) == *key)
-                    })
+    if let Some(ref fast) = captured.fast
+        && let Some((verified_dirs, verified_racy_ok)) =
+            verify_with_fast_meta(root, &captured.manifest, &observed, fast)?
+    {
+        let seed = verified_dirs
+            .filter(|ds| {
+                ds.iter().all(|(rel, key)| {
+                    fs::symlink_metadata(root.join(rel))
+                        .ok()
+                        .is_some_and(|m| m.is_dir() && FileMetaKey::from_meta(&m) == *key)
                 })
+            })
+            .and_then(|ds| {
+                build_freshness_seed(
+                    &captured.manifest,
+                    &captured.file_stats,
+                    fast,
+                    ds,
+                    verified_racy_ok,
+                )
             });
-            let (tree_ok, verified_dirs, verified_racy_ok) = if dirs_safe_and_unchanged {
-                (true, fast.dir_stats.clone(), fast.can_verify_racy_dirs)
-            } else if let Some(walked) =
-                walk_fast_tree(root, &fast.tracked_paths, &fast.rules, true)
-            {
-                let same_list = walked.files.len() == captured.manifest.files.len()
-                    && walked.files.iter().eq(captured.manifest.files.keys());
-                (same_list, walked.dir_stats, walked.can_verify_racy_dirs)
-            } else {
-                (false, None, false)
-            };
-            if tree_ok {
-                let files_ok = verify_files(root, &captured.manifest.files, Some(&observed))?;
-                if files_ok
-                    && head_oid_fast_with_packed(root).as_deref()
-                        == Some(captured.manifest.head.as_str())
-                    && read_raw_index_fast(root).as_deref() == Some(fast.raw_index_bytes.as_slice())
-                {
-                    let seed = verified_dirs
-                        .filter(|ds| {
-                            ds.iter().all(|(rel, key)| {
-                                fs::symlink_metadata(root.join(rel)).ok().is_some_and(|m| {
-                                    m.is_dir() && FileMetaKey::from_meta(&m) == *key
-                                })
-                            })
-                        })
-                        .and_then(|ds| {
-                            build_freshness_seed(
-                                &captured.manifest,
-                                &captured.file_stats,
-                                fast,
-                                ds,
-                                verified_racy_ok,
-                            )
-                        });
-                    return Ok(seed);
-                }
-            }
-        }
+        return Ok(seed);
     }
     verify_snapshot(root, &captured.manifest, Some(&observed))?;
     Ok(None)
@@ -2594,7 +2925,22 @@ pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
     Ok(captured.manifest)
 }
 
-pub(crate) fn verify_observed(
+pub(crate) fn verify_observed_fast(
+    root: &Path,
+    snapshot: &Manifest,
+    observed: Option<&HashMap<PathBuf, FileMetaKey>>,
+    fast: Option<&RefreshVerifyMeta>,
+) -> Result<()> {
+    if let (Some(obs), Some(meta)) = (observed, fast)
+        && verify_with_fast_meta(root, snapshot, obs, &meta.0)?.is_some()
+    {
+        return Ok(());
+    }
+    verify_snapshot(root, snapshot, observed)
+}
+
+#[cfg(test)]
+fn verify_observed(
     root: &Path,
     snapshot: &Manifest,
     observed: Option<&HashMap<PathBuf, FileMetaKey>>,
@@ -2688,6 +3034,87 @@ pub(crate) fn independent_copy(from: &Path, to: &Path) -> Result<()> {
 
 pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     project(from, to, None)
+}
+
+/// Copy an immutable source tree into an independent writable destination `to`
+/// while computing its exact file-stamp tree (`mode:sha256` / `link:target`)
+/// and `(dev, ino) -> stamp` map in a single pass. Never hardlinks into `to`,
+/// so untrusted verification commands in `to` can never mutate `from`.
+pub(crate) type CopiedTreeHash = (BTreeMap<String, String>, HashMap<(u64, u64), String>);
+
+pub(crate) fn copy_tree_and_hash(from: &Path, to: &Path) -> Result<CopiedTreeHash> {
+    fn walk(root: &Path, rel: &Path, to: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<()> {
+        fs::create_dir(to.join(rel))?;
+        let dir = root.join(rel);
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = rel.join(&name);
+            check_component_name(&name, &path)?;
+            let rel_str = path.to_str().context("Non-UTF8 path in patch")?;
+            ensure!(
+                !rel_str.is_empty()
+                    && path
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(n) if n != ".git")),
+                "Unsafe patch path {rel_str}"
+            );
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                walk(root, &path, to, files)?;
+            } else {
+                files.push((rel_str.to_owned(), path));
+            }
+        }
+        Ok(())
+    }
+    let root = from.canonicalize()?;
+    let mut files = Vec::new();
+    walk(&root, Path::new(""), to, &mut files)?;
+    let now_secs = unix_now_secs();
+    #[cfg(target_os = "linux")]
+    let dst_dev = fs::metadata(to).ok().map(|m| m.dev());
+    #[cfg(not(target_os = "linux"))]
+    let dst_dev: Option<u64> = None;
+    let items = parallel_try_map(&files, |(rel_str, rel_path)| {
+        let src = root.join(rel_path);
+        let dst = to.join(rel_path);
+        let meta = fs::symlink_metadata(&src)?;
+        if meta.is_symlink() {
+            let link = fs::read_link(&src)?;
+            ensure!(
+                link.is_relative() && src.canonicalize()?.starts_with(&root),
+                "Link escapes the checkout: {}",
+                rel_path.display()
+            );
+            symlink(&link, &dst)?;
+            return Ok(Some((
+                rel_str.clone(),
+                format!("link:{}", link.display()),
+                None,
+            )));
+        }
+        ensure!(meta.is_file(), "Expected a regular file: {}", src.display());
+        let mode = meta.permissions().mode() & 0o777;
+        let meta_key = FileMetaKey::from_meta(&meta);
+        let safe_to_cache = now_secs.is_some_and(|n| meta_key.is_cache_safe_at(n));
+        let digest = copy_and_hash(&src, &dst, &meta, safe_to_cache, dst_dev)?;
+        let stamp = format!("{mode:o}:{digest}");
+        Ok(Some((
+            rel_str.clone(),
+            stamp,
+            Some((meta.dev(), meta.ino())),
+        )))
+    })?;
+    let mut tree = BTreeMap::new();
+    let mut inodes = HashMap::with_capacity(items.len());
+    for (rel_str, stamp, inode) in items {
+        if let Some(ino) = inode {
+            inodes.insert(ino, stamp.clone());
+        }
+        tree.insert(rel_str, stamp);
+    }
+    Ok((tree, inodes))
 }
 
 /// Copy a folder that others may still write to. Leave out what they remove.
@@ -3675,24 +4102,28 @@ fn emit_unified_hunks(out: &mut Vec<u8>, old_lines: &[&[u8]], new_lines: &[&[u8]
 /// `portable::try_apply_simple_patch` accept it directly without spawning `git`.
 /// Returns `Ok(false)` to fall back to `git diff --no-index --binary` on any
 /// binary, symlink, mode-change, special path, empty add/delete, or large diff.
-fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path) -> Result<bool> {
+fn try_fast_diff_bytes(
+    base: &Path,
+    candidate: &Path,
+    changed: &[PathBuf],
+) -> Result<Option<Vec<u8>>> {
     if changed.is_empty() || changed.len() > FAST_DIFF_MAX_FILES {
-        return Ok(false);
+        return Ok(None);
     }
     let mut sorted: Vec<(&Path, &str)> = Vec::with_capacity(changed.len());
     for rel in changed {
         let Some(rel_str) = rel.to_str() else {
-            return Ok(false);
+            return Ok(None);
         };
         if !is_plain_diff_path(rel_str) {
-            return Ok(false);
+            return Ok(None);
         }
         sorted.push((rel.as_path(), rel_str));
     }
     sorted.sort_unstable_by(|a, b| a.1.cmp(b.1));
     for w in sorted.windows(2) {
         if w[0].1 == w[1].1 {
-            return Ok(false);
+            return Ok(None);
         }
     }
 
@@ -3714,7 +4145,7 @@ fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path
         match (a_meta, b_meta) {
             (Some(ma), Some(mb)) => {
                 if !ma.is_file() || !mb.is_file() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let exec_a = (ma.permissions().mode() & 0o100) != 0;
                 let exec_b = (mb.permissions().mode() & 0o100) != 0;
@@ -3722,7 +4153,7 @@ fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path
                     || ma.len() > FAST_DIFF_MAX_BYTES
                     || mb.len() > FAST_DIFF_MAX_BYTES
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let old_bytes = fs::read(&a_path)?;
                 let new_bytes = fs::read(&b_path)?;
@@ -3730,7 +4161,7 @@ fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path
                     continue;
                 }
                 if is_binary_or_non_utf8(&old_bytes) || is_binary_or_non_utf8(&new_bytes) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let old_lines: Vec<&[u8]> = old_bytes.split_inclusive(|&b| b == b'\n').collect();
                 let new_lines: Vec<&[u8]> = new_bytes.split_inclusive(|&b| b == b'\n').collect();
@@ -3742,16 +4173,16 @@ fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path
                 let _ = writeln!(patch, "--- a/{rel_str}");
                 let _ = writeln!(patch, "+++ b/{rel_str}");
                 if emit_unified_hunks(&mut patch, &old_lines, &new_lines).is_none() {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             (None, Some(mb)) => {
                 if !mb.is_file() || mb.len() == 0 || mb.len() > FAST_DIFF_MAX_BYTES {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let new_bytes = fs::read(&b_path)?;
                 if new_bytes.is_empty() || is_binary_or_non_utf8(&new_bytes) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let new_lines: Vec<&[u8]> = new_bytes.split_inclusive(|&b| b == b'\n').collect();
                 let mode = if (mb.permissions().mode() & 0o100) != 0 {
@@ -3774,11 +4205,11 @@ fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path
             }
             (Some(ma), None) => {
                 if !ma.is_file() || ma.len() == 0 || ma.len() > FAST_DIFF_MAX_BYTES {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let old_bytes = fs::read(&a_path)?;
                 if old_bytes.is_empty() || is_binary_or_non_utf8(&old_bytes) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 let old_lines: Vec<&[u8]> = old_bytes.split_inclusive(|&b| b == b'\n').collect();
                 let mode = if (ma.permissions().mode() & 0o100) != 0 {
@@ -3799,15 +4230,23 @@ fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path
                     write_diff_line(&mut patch, b'-', line);
                 }
             }
-            (None, None) => return Ok(false),
+            (None, None) => return Ok(None),
         }
     }
 
     if patch.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
-    fs::write(file, patch)?;
-    Ok(true)
+    Ok(Some(patch))
+}
+
+#[cfg(test)]
+fn try_fast_diff(base: &Path, candidate: &Path, changed: &[PathBuf], file: &Path) -> Result<bool> {
+    if let Some(patch) = try_fast_diff_bytes(base, candidate, changed)? {
+        fs::write(file, patch)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn stage_diff_entry(src_root: &Path, dst_root: &Path, rel: &Path) -> Result<()> {
@@ -3893,17 +4332,21 @@ fn normalize_no_index_diff(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Compute a checkout-relative binary patch without touching any user Git
-/// object store or staging area. Both trees are synthetic and short lived.
-pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
-    let mut changed = Vec::new();
-    diff_paths(base, candidate, Path::new(""), &mut changed)?;
+/// Compute a checkout-relative binary patch when the caller already knows the
+/// exact set of changed relative paths, returning the patch bytes directly.
+pub(crate) fn diff_known(
+    base: &Path,
+    candidate: &Path,
+    changed: &[PathBuf],
+    file: &Path,
+) -> Result<Vec<u8>> {
     ensure!(
         !changed.is_empty(),
         "Edit the source in the reserved directory before building a variation"
     );
-    if try_fast_diff(base, candidate, &changed, file)? {
-        return Ok(());
+    if let Some(patch) = try_fast_diff_bytes(base, candidate, changed)? {
+        fs::write(file, &patch)?;
+        return Ok(patch);
     }
     let scratch = file
         .parent()
@@ -3920,7 +4363,7 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
     fs::create_dir(&work)?;
     fs::create_dir(&tree_a)?;
     fs::create_dir(&tree_b)?;
-    for rel in &changed {
+    for rel in changed {
         stage_diff_entry(base, &tree_a, rel)?;
         stage_diff_entry(candidate, &tree_b, rel)?;
     }
@@ -3958,7 +4401,16 @@ pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
         !patch.is_empty(),
         "Edit the source in the reserved directory before building a variation"
     );
-    fs::write(file, patch)?;
+    fs::write(file, &patch)?;
+    Ok(patch)
+}
+
+/// Compute a checkout-relative binary patch without touching any user Git
+/// object store or staging area. Both trees are synthetic and short lived.
+pub fn diff(base: &Path, candidate: &Path, file: &Path) -> Result<()> {
+    let mut changed = Vec::new();
+    diff_paths(base, candidate, Path::new(""), &mut changed)?;
+    diff_known(base, candidate, &changed, file)?;
     Ok(())
 }
 
@@ -4250,9 +4702,9 @@ printf 'snapshot\0/\0'
         );
 
         let next_base = out.path().join("next");
-        let (next_manifest, observed) =
+        let (next_manifest, observed, verify_meta) =
             materialize_refresh_unverified(&root, &base, &prev_manifest, prepared, &next_base)?;
-        verify_observed(&root, &next_manifest, Some(&observed))?;
+        verify_observed_fast(&root, &next_manifest, Some(&observed), verify_meta.as_ref())?;
 
         // Unchanged file is hardlinked to previous immutable baseline snapshot.
         assert_eq!(

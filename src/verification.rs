@@ -68,7 +68,17 @@ impl Requirement {
             })
     }
 
+    #[cfg(test)]
     fn validate(&self, source: &Path, task: &Task) -> Result<()> {
+        self.validate_with_canon(source, None, task)
+    }
+
+    fn validate_with_canon(
+        &self,
+        source: &Path,
+        source_canon: Option<&Path>,
+        task: &Task,
+    ) -> Result<()> {
         ensure!(
             (1..=128).contains(&self.id.len())
                 && self
@@ -83,12 +93,26 @@ impl Requirement {
             "Use a repository-relative working directory for {}",
             self.id
         );
-        let dir = source.join(&self.cwd);
-        ensure!(
-            dir.is_dir() && dir.canonicalize()? == dir,
-            "Unknown or linked working directory for {}",
-            self.id
-        );
+        let dir = if self.cwd == "." {
+            let canon_ok = match source_canon {
+                Some(canon) => canon == source,
+                None => source.canonicalize()? == source,
+            };
+            ensure!(
+                source.is_dir() && canon_ok,
+                "Unknown or linked working directory for {}",
+                self.id
+            );
+            source.to_path_buf()
+        } else {
+            let dir = source.join(&self.cwd);
+            ensure!(
+                dir.is_dir() && dir.canonicalize()? == dir,
+                "Unknown or linked working directory for {}",
+                self.id
+            );
+            dir
+        };
         ensure!(
             self.case_ids
                 .iter()
@@ -282,10 +306,11 @@ impl Registry {
             "Specify 1 to 128 project checks"
         );
         let source = store.snapshot(task, task.revision(target)?);
+        let source_canon = source.canonicalize().ok();
         let mut ids = BTreeSet::new();
         for check in &checks {
             ensure!(ids.insert(&check.id), "Duplicate check ID {}", check.id);
-            check.validate(&source, task)?;
+            check.validate_with_canon(&source, source_canon.as_deref(), task)?;
         }
         ensure!(
             checks.iter().any(|c| c.evidence() != Evidence::Exit),

@@ -22,8 +22,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
-    io::ErrorKind,
-    os::unix::fs::PermissionsExt,
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -71,18 +71,51 @@ impl Sha1 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
         let [mut a, mut b, mut c, mut d, mut e] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
+        for &wi in &w[0..20] {
             let temp = a
                 .rotate_left(5)
-                .wrapping_add(f)
+                .wrapping_add((b & c) | ((!b) & d))
                 .wrapping_add(e)
-                .wrapping_add(k)
+                .wrapping_add(0x5A82_7999)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[20..40] {
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(b ^ c ^ d)
+                .wrapping_add(e)
+                .wrapping_add(0x6ED9_EBA1)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[40..60] {
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add((b & c) | (b & d) | (c & d))
+                .wrapping_add(e)
+                .wrapping_add(0x8F1B_BCDC)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for &wi in &w[60..80] {
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(b ^ c ^ d)
+                .wrapping_add(e)
+                .wrapping_add(0xCA62_C1D6)
                 .wrapping_add(wi);
             e = d;
             d = c;
@@ -796,15 +829,20 @@ impl Plan {
             "The source or locked design changed"
         );
         let mut seen_images = HashSet::new();
-        let r_design = reviewed_with_seen(store, task, &self.revision_id, &mut seen_images)?;
+        let mut to_check = Vec::new();
+        let r_design =
+            collect_review_images(task, &self.revision_id, &mut seen_images, &mut to_check)?;
         let (board, attempt) = if self.candidate_id.is_some() {
-            crate::policy::check_delivery(store, task, &self.revision_id)?;
             let board = implementation::target(store, task, self.candidate_id.as_deref())?;
-            let attempt = reviewed_with_seen(store, &board, self.target(), &mut seen_images)?
-                .attempt
-                .clone();
+            let attempt =
+                collect_review_images(&board, self.target(), &mut seen_images, &mut to_check)?
+                    .attempt
+                    .clone();
+            verify_review_images(store, &to_check)?;
+            crate::policy::check_delivery(store, task, &self.revision_id)?;
             (board, attempt)
         } else {
+            verify_review_images(store, &to_check)?;
             (task.clone(), r_design.attempt.clone())
         };
         ensure!(
@@ -929,11 +967,13 @@ impl Inputs {
     }
 }
 
-fn reviewed_with_seen<'a>(
-    store: &Store,
+type ReviewImageCheck<'a> = (&'a Task, &'a crate::model::Observation, Option<&'a str>);
+
+fn collect_review_images<'a>(
     task: &'a Task,
     rid: &str,
     checked_images: &mut HashSet<String>,
+    to_check: &mut Vec<ReviewImageCheck<'a>>,
 ) -> Result<&'a Revision> {
     if let Some(replacement) = task.reconciliation["supersededBy"].as_str() {
         bail!(
@@ -950,14 +990,13 @@ fn reviewed_with_seen<'a>(
         r.status == RevisionStatus::Ready && r.id != task.revisions[0].id,
         "This revision is not ready"
     );
-    let mut to_check: Vec<(&'a crate::model::Observation, Option<&'a str>)> = Vec::new();
     let mut queue_image = |obs: &'a crate::model::Observation, case_title: Option<&'a str>| {
         if let Some(h) = obs.hash.as_deref()
             && !checked_images.insert(h.to_owned())
         {
             return;
         }
-        to_check.push((obs, case_title));
+        to_check.push((task, obs, case_title));
     };
     let obs = r
         .observations
@@ -989,63 +1028,77 @@ fn reviewed_with_seen<'a>(
             .with_context(|| format!("Review {} again on this revision", case.title))?;
         queue_image(obs, Some(case.title.as_str()));
     }
-    let check_one =
-        |(obs, title): &(&'a crate::model::Observation, Option<&'a str>)| -> Result<()> {
-            match title {
-                Some(title) => {
-                    store
-                        .image(task, obs)
-                        .with_context(|| format!("Missing visual evidence for {title}"))?;
-                }
-                None => {
-                    store.image(task, obs)?;
-                }
+    Ok(r)
+}
+
+fn verify_review_images(store: &Store, to_check: &[ReviewImageCheck<'_>]) -> Result<()> {
+    let check_one = |(task, obs, title): &ReviewImageCheck<'_>| -> Result<()> {
+        match title {
+            Some(title) => {
+                store
+                    .image(task, obs)
+                    .with_context(|| format!("Missing visual evidence for {title}"))?;
             }
-            Ok(())
-        };
-    if to_check.len() < 4 {
-        for item in &to_check {
+            None => {
+                store.image(task, obs)?;
+            }
+        }
+        Ok(())
+    };
+    if to_check.len() < 2 {
+        for item in to_check {
             check_one(item)?;
         }
-    } else {
-        let workers = std::thread::available_parallelism()
-            .map_or(2, |n| n.get())
-            .min(4)
-            .min(to_check.len());
-        let chunk_size = to_check.len().div_ceil(workers);
-        std::thread::scope(|s| -> Result<()> {
-            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
-            let mut chunks = to_check.chunks(chunk_size);
-            let first = chunks.next().unwrap_or(&[]);
-            for chunk in chunks {
-                let check_one = &check_one;
-                handles.push(s.spawn(move || -> Result<()> {
-                    for item in chunk {
-                        check_one(item)?;
-                    }
-                    Ok(())
-                }));
-            }
-            let first_res = (|| -> Result<()> {
-                for item in first {
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(4)
+        .min(to_check.len());
+    let chunk_size = to_check.len().div_ceil(workers);
+    std::thread::scope(|s| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        let mut chunks = to_check.chunks(chunk_size);
+        let first = chunks.next().unwrap_or(&[]);
+        for chunk in chunks {
+            let check_one = &check_one;
+            handles.push(s.spawn(move || -> Result<()> {
+                for item in chunk {
                     check_one(item)?;
                 }
                 Ok(())
-            })();
-            let mut first_err = first_res.err();
-            for handle in handles {
-                if let Err(err) = handle.join().unwrap()
-                    && first_err.is_none()
-                {
-                    first_err = Some(err);
-                }
+            }));
+        }
+        let first_res = (|| -> Result<()> {
+            for item in first {
+                check_one(item)?;
             }
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok(()),
+            Ok(())
+        })();
+        let mut first_err = first_res.err();
+        for handle in handles {
+            if let Err(err) = handle.join().unwrap()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
-        })?;
-    }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    })
+}
+
+fn reviewed_with_seen<'a>(
+    store: &Store,
+    task: &'a Task,
+    rid: &str,
+    checked_images: &mut HashSet<String>,
+) -> Result<&'a Revision> {
+    let mut to_check = Vec::new();
+    let r = collect_review_images(task, rid, checked_images, &mut to_check)?;
+    verify_review_images(store, &to_check)?;
     Ok(r)
 }
 
@@ -1065,16 +1118,21 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<PreparedPatch> {
         .or(task.locked_id.as_deref())
         .context("Choose a locked revision")?;
     let mut seen_images = HashSet::new();
-    let r_design = reviewed_with_seen(store, task, rid, &mut seen_images)?;
     let candidate = input["candidateId"].as_str();
     let (board, r_owned);
-    let r = if let Some(cid) = candidate {
-        board = implementation::target(store, task, Some(cid))?;
-        r_owned = reviewed_with_seen(store, &board, cid, &mut seen_images)?.clone();
-        &r_owned
-    } else {
-        board = task.clone();
-        r_design
+    let r = {
+        let mut to_check = Vec::new();
+        let r_design = collect_review_images(task, rid, &mut seen_images, &mut to_check)?;
+        if let Some(cid) = candidate {
+            board = implementation::target(store, task, Some(cid))?;
+            r_owned = collect_review_images(&board, cid, &mut seen_images, &mut to_check)?.clone();
+            verify_review_images(store, &to_check)?;
+            &r_owned
+        } else {
+            verify_review_images(store, &to_check)?;
+            board = task.clone();
+            r_design
+        }
     };
     let registry = if candidate.is_none() && implementation::requires_candidate(task) {
         None
@@ -1167,8 +1225,8 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<PreparedPatch> {
     }
     fs::create_dir_all(&paths.dir)?;
     let patch = paths.dir.join("design.patch");
-    source::diff(&paths.base, &paths.result, &patch)?;
-    let patch_bytes = fs::read(&patch)?;
+    let changed_paths: Vec<PathBuf> = files.iter().map(|c| PathBuf::from(&c.path)).collect();
+    let patch_bytes = source::diff_known(&paths.base, &paths.result, &changed_paths, &patch)?;
     ensure!(
         hash(&patch_bytes) == design_hash,
         "This source no longer matches the reviewed patch"
@@ -1327,13 +1385,13 @@ fn try_dirty_paths_fast(
         head_files
     };
 
-    let mut base_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+    let mut base_entries: Vec<(String, PathBuf)> = Vec::new();
     let mut found_gitattributes = false;
     fn walk_base(
         root: &Path,
         dir: &Path,
         submodules: &BTreeSet<PathBuf>,
-        out: &mut Vec<(String, PathBuf, fs::Metadata)>,
+        out: &mut Vec<(String, PathBuf)>,
         found_attrs: &mut bool,
     ) -> Result<()> {
         let has_subs = !submodules.is_empty();
@@ -1354,8 +1412,7 @@ fn try_dirty_paths_fast(
                     *found_attrs = true;
                     return Ok(());
                 }
-                let meta = fs::symlink_metadata(&path)?;
-                out.push((rel.to_owned(), path, meta));
+                out.push((rel.to_owned(), path));
             }
         }
         Ok(())
@@ -1372,7 +1429,7 @@ fn try_dirty_paths_fast(
     }
 
     let mut base_names: HashSet<&str> = HashSet::with_capacity(base_entries.len());
-    for (rel, _, _) in &base_entries {
+    for (rel, _) in &base_entries {
         base_names.insert(rel.as_str());
     }
 
@@ -1381,10 +1438,11 @@ fn try_dirty_paths_fast(
         Dirty,
         Fallback,
     }
-    let check_one = |(rel, path, meta): &(String, PathBuf, fs::Metadata)| -> Result<CheckOutcome> {
+    let check_one = |(rel, path): &(String, PathBuf), buf: &mut Vec<u8>| -> Result<CheckOutcome> {
         let Some(&(head_mode, head_oid)) = head_files.get(rel) else {
             return Ok(CheckOutcome::Dirty);
         };
+        let meta = fs::symlink_metadata(path)?;
         if meta.is_symlink() {
             if head_mode != 0o120000 {
                 return Ok(CheckOutcome::Dirty);
@@ -1404,18 +1462,19 @@ fn try_dirty_paths_fast(
         if exec != (head_mode == 0o100755) {
             return Ok(CheckOutcome::Dirty);
         }
-        let bytes = fs::read(path)?;
-        if git_blob_sha1(&bytes) == head_oid {
+        buf.clear();
+        File::open(path)?.read_to_end(buf)?;
+        if git_blob_sha1(buf) == head_oid {
             return Ok(CheckOutcome::Clean);
         }
-        if bytes.contains(&b'\r') {
+        if buf.contains(&b'\r') {
             return Ok(CheckOutcome::Fallback);
         }
         Ok(CheckOutcome::Dirty)
     };
 
     let mut dirty = BTreeSet::new();
-    let workers = if base_entries.len() < 16 {
+    let workers = if base_entries.len() < 8 {
         1
     } else {
         std::thread::available_parallelism()
@@ -1424,8 +1483,9 @@ fn try_dirty_paths_fast(
             .min(base_entries.len())
     };
     if workers <= 1 {
+        let mut buf = Vec::with_capacity(8192);
         for entry in &base_entries {
-            match check_one(entry)? {
+            match check_one(entry, &mut buf)? {
                 CheckOutcome::Clean => {}
                 CheckOutcome::Dirty => {
                     dirty.insert(entry.0.clone());
@@ -1434,52 +1494,55 @@ fn try_dirty_paths_fast(
             }
         }
     } else {
+        let chunk = (base_entries.len() / (workers * 4)).clamp(1, 16);
         let next = AtomicUsize::new(0);
         let fallback = AtomicBool::new(false);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let local_dirty: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                let entries = &base_entries;
-                let next = &next;
-                let fallback = &fallback;
-                let failed = &failed;
-                let first_err = &first_err;
-                let local_dirty = &local_dirty;
-                let check_one = &check_one;
-                s.spawn(move || {
-                    let mut mine = Vec::new();
-                    loop {
-                        if failed.load(Ordering::Relaxed) || fallback.load(Ordering::Relaxed) {
+        let run_worker = || {
+            let mut mine = Vec::new();
+            let mut buf = Vec::with_capacity(8192);
+            loop {
+                if failed.load(Ordering::Relaxed) || fallback.load(Ordering::Relaxed) {
+                    break;
+                }
+                let start = next.fetch_add(chunk, Ordering::Relaxed);
+                if start >= base_entries.len() {
+                    break;
+                }
+                let end = (start + chunk).min(base_entries.len());
+                for entry in &base_entries[start..end] {
+                    if failed.load(Ordering::Relaxed) || fallback.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match check_one(entry, &mut buf) {
+                        Ok(CheckOutcome::Clean) => {}
+                        Ok(CheckOutcome::Dirty) => mine.push(entry.0.clone()),
+                        Ok(CheckOutcome::Fallback) => {
+                            fallback.store(true, Ordering::Relaxed);
                             break;
                         }
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(entry) = entries.get(idx) else {
+                        Err(err) => {
+                            failed.store(true, Ordering::Relaxed);
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(err);
+                            }
                             break;
-                        };
-                        match check_one(entry) {
-                            Ok(CheckOutcome::Clean) => {}
-                            Ok(CheckOutcome::Dirty) => mine.push(entry.0.clone()),
-                            Ok(CheckOutcome::Fallback) => {
-                                fallback.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            Err(err) => {
-                                failed.store(true, Ordering::Relaxed);
-                                let mut slot = first_err.lock().unwrap();
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
-                                break;
-                            }
                         }
                     }
-                    if !mine.is_empty() {
-                        local_dirty.lock().unwrap().extend(mine);
-                    }
-                });
+                }
             }
+            if !mine.is_empty() {
+                local_dirty.lock().unwrap().extend(mine);
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..workers {
+                s.spawn(run_worker);
+            }
+            run_worker();
         });
         if let Some(err) = first_err.into_inner().unwrap() {
             return Err(err);
@@ -1995,7 +2058,16 @@ fn parents_are_real_dirs(dest: &Path, rel: &str) -> bool {
     true
 }
 
+#[cfg(test)]
 fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
+    try_apply_simple_patch_tracking(dest, patch, None)
+}
+
+fn try_apply_simple_patch_tracking(
+    dest: &Path,
+    patch: &[u8],
+    mut tracked_tree: Option<&mut Tree>,
+) -> Result<bool> {
     if patch.is_empty() {
         return Ok(false);
     }
@@ -2006,8 +2078,17 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
     }
     let mut seen_paths: HashSet<String> = HashSet::new();
     enum PatchAction {
-        Write(PathBuf, Vec<u8>, Option<u32>),
-        Delete(PathBuf),
+        Write {
+            rel: String,
+            target: PathBuf,
+            bytes: Vec<u8>,
+            mode: u32,
+            set_mode: bool,
+        },
+        Delete {
+            rel: String,
+            target: PathBuf,
+        },
     }
     let mut actions: Vec<PatchAction> = Vec::new();
     let mut i = 0usize;
@@ -2136,7 +2217,13 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
                 {
                     return Ok(false);
                 }
-                actions.push(PatchAction::Write(target, out, Some(mode)));
+                actions.push(PatchAction::Write {
+                    rel: rel.to_owned(),
+                    target,
+                    bytes: out,
+                    mode,
+                    set_mode: true,
+                });
             }
             FileKind::Delete(mode) => {
                 if lines.get(i).and_then(|l| l.strip_prefix(b"--- a/")) != Some(rel.as_bytes())
@@ -2191,7 +2278,10 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
                 {
                     return Ok(false);
                 }
-                actions.push(PatchAction::Delete(target));
+                actions.push(PatchAction::Delete {
+                    rel: rel.to_owned(),
+                    target,
+                });
             }
             FileKind::Modify => {
                 if lines.get(i).and_then(|l| l.strip_prefix(b"--- a/")) != Some(rel.as_bytes())
@@ -2208,7 +2298,8 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
                     Ok(m) if m.is_file() => m,
                     _ => return Ok(false),
                 };
-                if meta.permissions().mode() & 0o200 == 0 {
+                let existing_mode = meta.permissions().mode() & 0o777;
+                if existing_mode & 0o200 == 0 {
                     return Ok(false);
                 }
                 let orig = fs::read(&target)?;
@@ -2308,7 +2399,13 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
                 for line in &orig_lines[orig_pos..] {
                     out.extend_from_slice(line);
                 }
-                actions.push(PatchAction::Write(target, out, None));
+                actions.push(PatchAction::Write {
+                    rel: rel.to_owned(),
+                    target,
+                    bytes: out,
+                    mode: existing_mode,
+                    set_mode: false,
+                });
             }
         }
     }
@@ -2318,49 +2415,135 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
     }
     for action in actions {
         match action {
-            PatchAction::Write(target, bytes, mode) => {
+            PatchAction::Write {
+                rel,
+                target,
+                bytes,
+                mode,
+                set_mode,
+            } => {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(&target, &bytes)?;
-                if let Some(mode) = mode {
+                if set_mode {
                     fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
                 }
+                if let Some(tree_map) = tracked_tree.as_deref_mut() {
+                    tree_map.insert(rel, format!("{mode:o}:{}", hash(&bytes)));
+                }
             }
-            PatchAction::Delete(target) => {
+            PatchAction::Delete { rel, target } => {
                 fs::remove_file(&target)?;
+                if let Some(tree_map) = tracked_tree.as_deref_mut() {
+                    tree_map.remove(&rel);
+                }
             }
         }
     }
     Ok(true)
 }
 
-fn replay_work(
+fn tree_with_inodes(root: &Path, known_inodes: &HashMap<(u64, u64), String>) -> Result<Tree> {
+    fn visit(
+        root: &Path,
+        dir: &Path,
+        known: &HashMap<(u64, u64), String>,
+        out: &mut Tree,
+        to_hash: &mut Vec<(String, PathBuf, fs::Metadata)>,
+    ) -> Result<()> {
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            let path = item.path();
+            let rel = path
+                .strip_prefix(root)?
+                .to_str()
+                .context("Non-UTF8 path in patch")?;
+            validate_path(rel)?;
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                visit(root, &path, known, out, to_hash)?;
+            } else if meta.is_symlink() {
+                out.insert(
+                    rel.into(),
+                    format!("link:{}", fs::read_link(&path)?.display()),
+                );
+            } else {
+                ensure!(meta.is_file(), "Expected a file at {}", path.display());
+                if let Some(stamp) = known.get(&(meta.dev(), meta.ino())) {
+                    out.insert(rel.into(), stamp.clone());
+                } else {
+                    to_hash.push((rel.into(), path, meta));
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut out = Tree::new();
+    let mut to_hash = Vec::new();
+    visit(root, root, known_inodes, &mut out, &mut to_hash)?;
+    if to_hash.len() < 4 {
+        for (rel, path, meta) in to_hash {
+            let stamp = format!(
+                "{:o}:{}",
+                meta.permissions().mode() & 0o777,
+                source::digest_with_meta(&path, &meta)?
+            );
+            out.insert(rel, stamp);
+        }
+        return Ok(out);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .min(8)
+        .min(to_hash.len());
+    let chunk_size = to_hash.len().div_ceil(workers);
+    let hashed = std::thread::scope(|s| -> Result<Vec<(String, String)>> {
+        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+        let mut chunks = to_hash.chunks(chunk_size);
+        let first = chunks.next().unwrap_or(&[]);
+        for chunk in chunks {
+            handles.push(s.spawn(move || -> Result<Vec<(String, String)>> {
+                let mut local = Vec::with_capacity(chunk.len());
+                for (rel, path, meta) in chunk {
+                    let stamp = format!(
+                        "{:o}:{}",
+                        meta.permissions().mode() & 0o777,
+                        source::digest_with_meta(path, meta)?
+                    );
+                    local.push((rel.clone(), stamp));
+                }
+                Ok(local)
+            }));
+        }
+        let mut all = Vec::with_capacity(to_hash.len());
+        for (rel, path, meta) in first {
+            let stamp = format!(
+                "{:o}:{}",
+                meta.permissions().mode() & 0o777,
+                source::digest_with_meta(path, meta)?
+            );
+            all.push((rel.clone(), stamp));
+        }
+        for h in handles {
+            all.extend(h.join().unwrap()?);
+        }
+        Ok(all)
+    })?;
+    out.extend(hashed);
+    Ok(out)
+}
+
+fn replay_copied_work(
     paths: &Inputs,
     plan: &Plan,
     work: &Path,
     checked_before: bool,
     patch_bytes: &[u8],
+    before_tree: &Tree,
 ) -> Result<(Tree, Result<()>)> {
-    source::copy_tree(&paths.base, work)?;
-    let patch_path = paths.dir.join("design.patch");
-    let applied_fast = try_apply_simple_patch(work, patch_bytes)?;
-    if !applied_fast {
-        let result = Command::new("git")
-            .current_dir(work)
-            .env("GIT_CEILING_DIRECTORIES", work.parent().unwrap())
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .args(["apply", "--no-index", "--binary", "--whitespace=nowarn"])
-            .arg(&patch_path)
-            .logged_output("apply")?;
-        ensure!(
-            result.status.success(),
-            "Patch does not replay: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-    }
+    let mut work_tree = before_tree.clone();
+    let applied_fast = try_apply_simple_patch_tracking(work, patch_bytes, Some(&mut work_tree))?;
     // When start_verification just proved Position::Before (every file in
     // `paths.base` is non-ignored under the checkout's index and rules) and
     // this patch neither adds files nor edits any `.gitignore`, no file in
@@ -2370,6 +2553,29 @@ fn replay_work(
         && plan.files.iter().all(|c| {
             c.before.is_some() && Path::new(&c.path).file_name() != Some(OsStr::new(".gitignore"))
         });
+    if applied_fast {
+        let ignored_res = if skip_ignored {
+            Ok(())
+        } else {
+            ignored_inputs(plan, work)
+        };
+        return Ok((work_tree, ignored_res));
+    }
+    let patch_path = paths.dir.join("design.patch");
+    let result = Command::new("git")
+        .current_dir(work)
+        .env("GIT_CEILING_DIRECTORIES", work.parent().unwrap())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["apply", "--no-index", "--binary", "--whitespace=nowarn"])
+        .arg(&patch_path)
+        .logged_output("apply")?;
+    ensure!(
+        result.status.success(),
+        "Patch does not replay: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     if skip_ignored {
         return Ok((tree(work)?, Ok(())));
     }
@@ -2573,7 +2779,34 @@ impl Run {
         validated: bool,
         precomputed_patch: Option<&[u8]>,
     ) -> Result<Option<Value>> {
-        let _guard = checkout::lock(&store.home, &self.task.checkout)?;
+        self.publish_with(
+            store,
+            edit,
+            finish,
+            validated,
+            precomputed_patch,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with(
+        &self,
+        store: &Store,
+        edit: impl FnOnce(&mut Receipt),
+        finish: bool,
+        validated: bool,
+        precomputed_patch: Option<&[u8]>,
+        pre_guard: Option<checkout::Guard>,
+        pre_pos: Option<Result<(Position, Vec<String>)>>,
+        cleanup_scratch: Option<tempfile::TempDir>,
+    ) -> Result<Option<Value>> {
+        let _guard = match pre_guard {
+            Some(guard) => guard,
+            None => checkout::lock(&store.home, &self.task.checkout)?,
+        };
         self.lease.current()?;
         let (paths, mut plan) =
             Inputs::load(store, &self.task, &json!({"patchId":self.plan.patch_id}))?;
@@ -2582,7 +2815,10 @@ impl Run {
             "Verification was superseded"
         );
         let cached_pos = if finish {
-            let pos_result = position(&plan)?;
+            let pos_result = match pre_pos {
+                Some(res) => res?,
+                None => position(&plan)?,
+            };
             ensure!(
                 if self.destination {
                     pos_result.0 == Position::After
@@ -2595,62 +2831,72 @@ impl Run {
         } else {
             None
         };
-        let (task, board, registry) =
-            store.participant(&self.task.id, self.private, self.claim.as_deref(), |task| {
-                let board = plan.board(store, task)?;
-                let registry = plan.registry(store, &board)?;
-                edit(plan.receipt_mut());
-                if finish {
-                    plan.run_id = None;
-                    if !self.destination {
-                        plan.status = if plan.replay.passed(registry.as_ref()) {
-                            PatchStatus::Verified
-                        } else if plan
-                            .replay
-                            .rows(registry.as_ref(), false)
-                            .iter()
-                            .any(|c| c["status"] == CheckStatus::Failed)
-                        {
-                            PatchStatus::Failed
-                        } else {
-                            PatchStatus::Prepared
-                        };
+        let commit_and_report = || -> Result<Option<Value>> {
+            let (task, board, registry) =
+                store.participant(&self.task.id, self.private, self.claim.as_deref(), |task| {
+                    let board = plan.board(store, task)?;
+                    let registry = plan.registry(store, &board)?;
+                    edit(plan.receipt_mut());
+                    if finish {
+                        plan.run_id = None;
+                        if !self.destination {
+                            plan.status = if plan.replay.passed(registry.as_ref()) {
+                                PatchStatus::Verified
+                            } else if plan
+                                .replay
+                                .rows(registry.as_ref(), false)
+                                .iter()
+                                .any(|c| c["status"] == CheckStatus::Failed)
+                            {
+                                PatchStatus::Failed
+                            } else {
+                                PatchStatus::Prepared
+                            };
+                        }
+                    } else if task.implementation["runId"] == self.lease.id
+                        && task.implementation["patchId"] == plan.patch_id
+                        && task.implementation.status() == Some(ImplementationStatus::Verifying)
+                    {
+                        task.implementation["checks"] = json!(
+                            plan.receipt()
+                                .rows(registry.as_ref(), true)
+                                .iter()
+                                .filter(|row| row["id"].is_string())
+                                .map(|row| json!({"id":row["id"],"status":row["status"]}))
+                                .collect::<Vec<_>>()
+                        );
                     }
-                } else if task.implementation["runId"] == self.lease.id
-                    && task.implementation["patchId"] == plan.patch_id
-                    && task.implementation.status() == Some(ImplementationStatus::Verifying)
-                {
-                    task.implementation["checks"] = json!(
-                        plan.receipt()
-                            .rows(registry.as_ref(), true)
-                            .iter()
-                            .filter(|row| row["id"].is_string())
-                            .map(|row| json!({"id":row["id"],"status":row["status"]}))
-                            .collect::<Vec<_>>()
-                    );
-                }
-                self.lease.current()?;
-                paths.save(&plan)?;
-                Ok((task.clone(), board, registry))
-            })?;
-        if finish {
-            let mut result = report_with(
-                store,
-                &task,
-                &plan,
-                &paths,
-                self.private,
-                cached_pos,
-                validated,
-                true,
-                Some((&board, registry.as_ref())),
-                precomputed_patch,
-                None,
-            )?;
-            result["runId"] = json!(self.lease.id);
-            Ok(Some(result))
+                    self.lease.current()?;
+                    paths.save(&plan)?;
+                    Ok((task.clone(), board, registry))
+                })?;
+            if finish {
+                let mut result = report_with(
+                    store,
+                    &task,
+                    &plan,
+                    &paths,
+                    self.private,
+                    cached_pos,
+                    validated,
+                    true,
+                    Some((&board, registry.as_ref())),
+                    precomputed_patch,
+                    None,
+                )?;
+                result["runId"] = json!(self.lease.id);
+                Ok(Some(result))
+            } else {
+                Ok(None)
+            }
+        };
+        if let Some(scratch) = cleanup_scratch {
+            std::thread::scope(|s| {
+                s.spawn(move || drop(scratch));
+                commit_and_report()
+            })
         } else {
-            Ok(None)
+            commit_and_report()
         }
     }
 }
@@ -2659,7 +2905,7 @@ fn check_protected<'a>(
     work: &Path,
     protected: &[(&'a str, Option<&str>)],
 ) -> Result<Option<&'a str>> {
-    if protected.len() < 16 {
+    if protected.len() < 4 {
         for &(path, expected) in protected {
             if entry(&work.join(path))?.as_deref() != expected {
                 return Ok(Some(path));
@@ -2673,8 +2919,9 @@ fn check_protected<'a>(
         .min(protected.len());
     let chunk_size = protected.len().div_ceil(threads);
     std::thread::scope(|s| {
-        let handles: Vec<_> = protected
-            .chunks(chunk_size)
+        let mut chunks = protected.chunks(chunk_size);
+        let first = chunks.next().unwrap_or(&[]);
+        let handles: Vec<_> = chunks
             .map(|chunk| {
                 s.spawn(move || -> Result<Option<&'a str>> {
                     for &(path, expected) in chunk {
@@ -2687,6 +2934,12 @@ fn check_protected<'a>(
             })
             .collect();
         let mut first_modified = None;
+        for &(path, expected) in first {
+            if entry(&work.join(path))?.as_deref() != expected {
+                first_modified = Some(path);
+                break;
+            }
+        }
         for handle in handles {
             let found = handle.join().unwrap()?;
             if first_modified.is_none() && found.is_some() {
@@ -2699,8 +2952,8 @@ fn check_protected<'a>(
 
 pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
     run.lease.current()?;
-    let scratch = tempfile::tempdir()?;
-    let work = scratch.path().join("verification");
+    let mut scratch = Some(tempfile::tempdir()?);
+    let work = scratch.as_ref().unwrap().path().join("verification");
     let mut cached_patch_bytes: Option<Vec<u8>> = None;
     let result: Result<Tree> = (|| {
         let patch = run.paths.dir.join("design.patch");
@@ -2710,26 +2963,54 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
             "The reviewed source, base or patch changed. Review a new revision."
         );
         let req_id = crate::logs::request_id();
-        let (trees_res, scope_res, work_res) = std::thread::scope(|s| {
-            let run_ref = &run;
-            let work_ref = &work;
-            let patch_ref = &patch_bytes;
-            let req_sc = req_id.clone();
-            let req_wk = req_id;
-            let t = s.spawn(move || -> Result<(Tree, Tree)> {
-                let (before_tree, after_tree) =
-                    checkout::trees_pair(&run_ref.paths.base, &run_ref.paths.result)?;
-                let (before_hash, after_hash) = std::thread::scope(|s2| {
-                    let bh = s2.spawn(|| tree_hash(&before_tree));
-                    let ah = tree_hash(&after_tree);
-                    (bh.join().unwrap(), ah)
+        if run.destination {
+            let (trees_res, scope_res, work_res) = std::thread::scope(|s| {
+                let run_ref = &run;
+                let work_ref = &work;
+                let req_sc = req_id.clone();
+                let req_wk = req_id;
+                let t = s.spawn(move || -> Result<(Tree, Tree)> {
+                    let (before_tree, after_tree) =
+                        checkout::trees_pair(&run_ref.paths.base, &run_ref.paths.result)?;
+                    let (before_hash, after_hash) = std::thread::scope(|s2| {
+                        let bh = s2.spawn(|| tree_hash(&before_tree));
+                        let ah = tree_hash(&after_tree);
+                        (bh.join().unwrap(), ah)
+                    });
+                    ensure!(
+                        before_hash? == run_ref.plan.before && after_hash? == run_ref.plan.after,
+                        "The reviewed source, base or patch changed. Review a new revision."
+                    );
+                    Ok((before_tree, after_tree))
                 });
-                ensure!(
-                    before_hash? == run_ref.plan.before && after_hash? == run_ref.plan.after,
-                    "The reviewed source, base or patch changed. Review a new revision."
-                );
-                Ok((before_tree, after_tree))
+                let sc = s.spawn(move || -> Result<()> {
+                    crate::logs::scoped(req_sc, || {
+                        if run_ref.plan.candidate_id.is_some() {
+                            crate::write_scope::validate(
+                                &run_ref.paths.base,
+                                &run_ref.paths.result,
+                                &run_ref.task.implementation["scope"],
+                            )?;
+                        }
+                        Ok(())
+                    })
+                });
+                let wk = s.spawn(move || -> Result<Tree> {
+                    crate::logs::scoped(req_wk, || capture_destination(&run_ref.plan, work_ref))
+                });
+                (t.join().unwrap(), sc.join().unwrap(), wk.join().unwrap())
             });
+            let _ = trees_res?;
+            scope_res?;
+            let work_tree = work_res?;
+            cached_patch_bytes = Some(patch_bytes);
+            return Ok(work_tree);
+        }
+        // Single-pass copy + hash of immutable `base` into independent `work`
+        // inodes (never hardlinked!), overlapped with write_scope validation.
+        let (copy_res, scope_res) = std::thread::scope(|s| {
+            let run_ref = &run;
+            let req_sc = req_id.clone();
             let sc = s.spawn(move || -> Result<()> {
                 crate::logs::scoped(req_sc, || {
                     if run_ref.plan.candidate_id.is_some() {
@@ -2742,34 +3023,49 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
                     Ok(())
                 })
             });
-            let wk = s.spawn(move || -> Result<(Tree, Option<Result<()>>)> {
-                crate::logs::scoped(req_wk, || {
-                    if run_ref.destination {
-                        Ok((capture_destination(&run_ref.plan, work_ref)?, None))
-                    } else {
-                        let (work_tree, ignored_res) = replay_work(
-                            &run_ref.paths,
-                            &run_ref.plan,
-                            work_ref,
-                            run_ref.checked_before,
-                            patch_ref,
-                        )?;
-                        Ok((work_tree, Some(ignored_res)))
-                    }
+            let cp = source::copy_tree_and_hash(&run_ref.paths.base, &work);
+            (cp, sc.join().unwrap())
+        });
+        let (before_tree, base_inodes) = copy_res?;
+        let (before_hash_res, after_res, replay_res) = std::thread::scope(|s| {
+            let run_ref = &run;
+            let work_ref = &work;
+            let patch_ref = &patch_bytes;
+            let before_ref = &before_tree;
+            let inodes_ref = &base_inodes;
+            let bh = s.spawn(move || tree_hash(before_ref));
+            let af = s.spawn(move || -> Result<(Tree, String)> {
+                let after_tree = tree_with_inodes(&run_ref.paths.result, inodes_ref)?;
+                let after_hash = tree_hash(&after_tree)?;
+                Ok((after_tree, after_hash))
+            });
+            let rp = s.spawn(move || -> Result<(Tree, Result<()>)> {
+                crate::logs::scoped(req_id, || {
+                    replay_copied_work(
+                        &run_ref.paths,
+                        &run_ref.plan,
+                        work_ref,
+                        run_ref.checked_before,
+                        patch_ref,
+                        before_ref,
+                    )
                 })
             });
-            (t.join().unwrap(), sc.join().unwrap(), wk.join().unwrap())
+            (bh.join().unwrap(), af.join().unwrap(), rp.join().unwrap())
         });
-        let (_, after_tree) = trees_res?;
+        let before_hash = before_hash_res?;
+        let (after_tree, after_hash) = after_res?;
+        ensure!(
+            before_hash == run.plan.before && after_hash == run.plan.after,
+            "The reviewed source, base or patch changed. Review a new revision."
+        );
         scope_res?;
-        let (work_tree, ignored_res) = work_res?;
-        if let Some(ignored_res) = ignored_res {
-            ensure!(
-                same_git_view(&work_tree, &after_tree)?,
-                "Replayed patch differs from the reviewed snapshot"
-            );
-            ignored_res?;
-        }
+        let (work_tree, ignored_res) = replay_res?;
+        ensure!(
+            same_git_view(&work_tree, &after_tree)?,
+            "Replayed patch differs from the reviewed snapshot"
+        );
+        ignored_res?;
         cached_patch_bytes = Some(patch_bytes);
         Ok(work_tree)
     })();
@@ -2793,12 +3089,15 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
         || (run.checks.is_empty() && run.diagnostics.is_empty())
     {
         return run
-            .publish(
+            .publish_with(
                 store,
                 |receipt| receipt.replay = Some(base),
                 true,
                 false,
                 cached_patch_bytes.as_deref(),
+                None,
+                None,
+                scratch.take(),
             )?
             .context("Missing verification report");
     }
@@ -2842,14 +3141,18 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
     while let Some((requirement, argv)) = checks.next() {
         let mut item = verification::execute(&run.lease, store, &work, &logs, requirement, argv)?;
         let last = checks.peek().is_none();
-        let (modified, validated_res) = if last {
-            std::thread::scope(|s| {
+        let (pre_guard, modified, validated_res, pre_pos) = if last {
+            let guard = checkout::lock(&store.home, &run.task.checkout)?;
+            let req_id = crate::logs::request_id();
+            let (m, v, p) = std::thread::scope(|s| {
                 let v = s.spawn(|| run.paths.validate(&run.plan));
+                let p = s.spawn(|| crate::logs::scoped(req_id, || position(&run.plan)));
                 let m = check_protected(&work, &protected);
-                (m, Some(v.join().unwrap()))
-            })
+                (m, v.join().unwrap(), p.join().unwrap())
+            });
+            (Some(guard), m, Some(v), Some(p))
         } else {
-            (check_protected(&work, &protected), None)
+            (None, check_protected(&work, &protected), None, None)
         };
         let mut issue = None;
         if let Some(path) = modified? {
@@ -2870,8 +3173,9 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
                 None => run.paths.validate(&run.plan)?,
             }
         }
+        let cleanup_scratch = finish.then(|| scratch.take()).flatten();
         let replay_row = pending_replay.take();
-        let report = run.publish(
+        let report = run.publish_with(
             store,
             |receipt| {
                 if let Some(replay_row) = replay_row {
@@ -2889,6 +3193,9 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
             finish,
             finish,
             finish.then_some(cached_patch_bytes.as_deref()).flatten(),
+            pre_guard,
+            pre_pos,
+            cleanup_scratch,
         )?;
         if let Some(report) = report {
             return Ok(report);
@@ -2930,18 +3237,6 @@ fn index_hash_fast(root: &Path) -> Option<String> {
     let index_path = dot_git.join("index");
     if !fs::symlink_metadata(&index_path).ok()?.is_file() {
         return None;
-    }
-    for entry in fs::read_dir(&dot_git).ok()? {
-        let Ok(entry) = entry else {
-            return None;
-        };
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with("sharedindex."))
-        {
-            return None;
-        }
     }
     let raw = fs::read(&index_path).ok()?;
     if raw.len() < 32 || &raw[0..4] != b"DIRC" {
@@ -3063,9 +3358,19 @@ fn position(plan: &Plan) -> Result<(Position, Vec<String>)> {
             ))
         })
         .collect::<Result<_>>()?;
-    let mut buf = Vec::with_capacity(files.len() * 96);
-    serde_json::to_writer(&mut buf, &files)?;
-    let current = hash(&buf);
+    struct Sha256Writer(Sha256);
+    impl Write for Sha256Writer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut hasher = Sha256Writer(Sha256::new());
+    serde_json::to_writer(&mut hasher, &files)?;
+    let current = format!("{:x}", hasher.0.finalize());
     let mut before = true;
     let mut after = true;
     let mut conflicts = Vec::new();
@@ -3961,7 +4266,8 @@ pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
     store.claimed(&task.id, input["claimId"].as_str(), None, |task| {
         let design = arg(input, "revisionId")?;
         let mut seen_images = HashSet::new();
-        reviewed_with_seen(store, task, design, &mut seen_images)?;
+        let mut to_check = Vec::new();
+        collect_review_images(task, design, &mut seen_images, &mut to_check)?;
         let candidate = input["candidateId"].as_str();
         ensure!(
             candidate.is_some() || !implementation::requires_candidate(task),
@@ -3969,7 +4275,8 @@ pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         );
         let board = implementation::target(store, task, candidate)?;
         let target = candidate.unwrap_or(design);
-        reviewed_with_seen(store, &board, target, &mut seen_images)?;
+        collect_review_images(&board, target, &mut seen_images, &mut to_check)?;
+        verify_review_images(store, &to_check)?;
         Registry::register(store, &board, design, target, input)
     })
 }

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     net::{SocketAddr, TcpStream},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -16,6 +16,8 @@ use std::{
 
 const MAX_RESPONSE_HEADERS: usize = 64 * 1024;
 const MAX_RESPONSE_BODY: usize = 64 * 1024 * 1024;
+const INITIAL_READ_BUF: usize = 4 * 1024;
+const SMALL_REQ_INLINE_LIMIT: usize = 2 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,9 +38,30 @@ pub struct Endpoint {
 
 struct LoopbackResponse {
     status: u16,
-    release: Option<String>,
-    protocol: Option<String>,
-    body: Vec<u8>,
+    has_release: bool,
+    release_mismatch: Option<String>,
+    has_protocol: bool,
+    protocol_mismatch: Option<String>,
+    raw: Vec<u8>,
+    body_start: usize,
+    body_end: usize,
+}
+
+impl LoopbackResponse {
+    #[inline]
+    fn body(&self) -> &[u8] {
+        &self.raw[self.body_start..self.body_end]
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn into_body(mut self) -> Vec<u8> {
+        let len = self.body_end - self.body_start;
+        if self.body_start > 0 {
+            self.raw.copy_within(self.body_start..self.body_end, 0);
+        }
+        self.raw.truncate(len);
+        self.raw
+    }
 }
 
 enum LoopbackError {
@@ -54,42 +77,137 @@ fn map_io_error(error: io::Error) -> LoopbackError {
     }
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+#[inline]
+fn find_crlf(haystack: &[u8]) -> Option<usize> {
+    if haystack.len() < 2 {
+        return None;
+    }
+    let last = haystack.len() - 1;
+    let mut i = 0;
+    while i < last {
+        if haystack[i] == b'\r' && haystack[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
-fn read_chunk(
-    stream: &mut TcpStream,
-    buf: &mut Vec<u8>,
-    scratch: &mut [u8],
-    deadline: Instant,
-    last_timeout_set: &mut Instant,
-    max_len: usize,
-) -> std::result::Result<usize, LoopbackError> {
-    loop {
-        let now = Instant::now();
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            return Err(LoopbackError::Timeout);
+#[inline]
+fn find_header_end(haystack: &[u8]) -> Option<usize> {
+    if haystack.len() < 4 {
+        return None;
+    }
+    let last = haystack.len() - 3;
+    let mut i = 0;
+    while i < last {
+        if haystack[i] == b'\r'
+            && haystack[i + 1] == b'\n'
+            && haystack[i + 2] == b'\r'
+            && haystack[i + 3] == b'\n'
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn push_usize(out: &mut Vec<u8>, mut value: usize) {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    if value == 0 {
+        out.push(b'0');
+        return;
+    }
+    while value > 0 {
+        i -= 1;
+        digits[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    out.extend_from_slice(&digits[i..]);
+}
+
+fn write_all_vectored(stream: &mut TcpStream, a: &[u8], b: &[u8]) -> io::Result<()> {
+    let mut off_a = 0usize;
+    let mut off_b = 0usize;
+    while off_a < a.len() || off_b < b.len() {
+        let written = if off_a < a.len() && off_b < b.len() {
+            stream.write_vectored(&[IoSlice::new(&a[off_a..]), IoSlice::new(&b[off_b..])])
+        } else if off_a < a.len() {
+            stream.write(&a[off_a..])
+        } else {
+            stream.write(&b[off_b..])
         };
-        if remaining.is_zero() {
-            return Err(LoopbackError::Timeout);
-        }
-        if now.duration_since(*last_timeout_set) >= Duration::from_millis(100) {
-            let _ = stream.set_read_timeout(Some(remaining));
-            *last_timeout_set = now;
-        }
-        match stream.read(scratch) {
-            Ok(0) => return Ok(0),
+        match written {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole request",
+                ));
+            }
             Ok(n) => {
-                if buf.len() + n > max_len {
-                    return Err(LoopbackError::Other(anyhow!(
-                        "Service response exceeded size limit"
-                    )));
+                let rem_a = a.len() - off_a;
+                if n <= rem_a {
+                    off_a += n;
+                } else {
+                    off_a = a.len();
+                    off_b += n - rem_a;
                 }
-                buf.extend_from_slice(&scratch[..n]);
-                return Ok(n);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_more(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    filled: &mut usize,
+    deadline: Instant,
+    last_timeout_set: &mut Instant,
+    first_read: &mut bool,
+    max_len: usize,
+) -> std::result::Result<usize, LoopbackError> {
+    if *filled == buf.len() {
+        if *filled >= max_len {
+            return Err(LoopbackError::Other(anyhow!(
+                "Service response exceeded size limit"
+            )));
+        }
+        let next_len = (buf.len().saturating_mul(2))
+            .max(INITIAL_READ_BUF)
+            .min(max_len);
+        buf.resize(next_len, 0);
+    }
+    loop {
+        if !*first_read {
+            let now = Instant::now();
+            let Some(remaining) = deadline.checked_duration_since(now) else {
+                return Err(LoopbackError::Timeout);
+            };
+            if remaining.is_zero() {
+                return Err(LoopbackError::Timeout);
+            }
+            if now.duration_since(*last_timeout_set) >= Duration::from_millis(100) {
+                let _ = stream.set_read_timeout(Some(remaining));
+                *last_timeout_set = now;
+            }
+        }
+        match stream.read(&mut buf[*filled..]) {
+            Ok(0) => return Ok(0),
+            Ok(n) => {
+                *first_read = false;
+                *filled += n;
+                return Ok(n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                *first_read = false;
+                continue;
+            }
             Err(e) => return Err(map_io_error(e)),
         }
     }
@@ -98,21 +216,24 @@ fn read_chunk(
 fn decode_chunked(
     stream: &mut TcpStream,
     mut buf: Vec<u8>,
-    scratch: &mut [u8],
+    mut filled: usize,
+    mut pos: usize,
     deadline: Instant,
     last_timeout_set: &mut Instant,
+    first_read: &mut bool,
 ) -> std::result::Result<Vec<u8>, LoopbackError> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
+    let max_buf = MAX_RESPONSE_BODY + 64 * 1024;
     loop {
-        while find_bytes(&buf[pos..], b"\r\n").is_none() {
-            if read_chunk(
+        while find_crlf(&buf[pos..filled]).is_none() {
+            if read_more(
                 stream,
                 &mut buf,
-                scratch,
+                &mut filled,
                 deadline,
                 last_timeout_set,
-                MAX_RESPONSE_BODY + 64 * 1024,
+                first_read,
+                max_buf,
             )? == 0
             {
                 return Err(LoopbackError::Other(anyhow!(
@@ -120,7 +241,7 @@ fn decode_chunked(
                 )));
             }
         }
-        let line_rel = find_bytes(&buf[pos..], b"\r\n").unwrap();
+        let line_rel = find_crlf(&buf[pos..filled]).unwrap();
         let line = std::str::from_utf8(&buf[pos..pos + line_rel])
             .map_err(|e| LoopbackError::Other(e.into()))?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
@@ -135,14 +256,15 @@ fn decode_chunked(
                 "Service response exceeded size limit"
             )));
         }
-        while buf.len() - pos < size + 2 {
-            if read_chunk(
+        while filled - pos < size + 2 {
+            if read_more(
                 stream,
                 &mut buf,
-                scratch,
+                &mut filled,
                 deadline,
                 last_timeout_set,
-                MAX_RESPONSE_BODY + 64 * 1024,
+                first_read,
+                max_buf,
             )? == 0
             {
                 return Err(LoopbackError::Other(anyhow!(
@@ -153,7 +275,8 @@ fn decode_chunked(
         out.extend_from_slice(&buf[pos..pos + size]);
         pos += size + 2;
         if pos > 65536 {
-            buf.drain(..pos);
+            buf.copy_within(pos..filled, 0);
+            filled -= pos;
             pos = 0;
         }
     }
@@ -178,20 +301,33 @@ fn send_loopback(
             _ => LoopbackError::Other(e.into()),
         },
     )?;
-    let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(limit));
     let _ = stream.set_read_timeout(Some(limit));
-    let mut last_timeout_set = Instant::now();
+    let mut last_timeout_set = started;
+    let mut first_read = true;
 
     let request_id = logs::request_id().unwrap_or_else(model::id);
-    let mut req = Vec::with_capacity(256 + body.len());
-    let _ = write!(
-        &mut req,
-        "POST /api/{op} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nx-design-request-id: {request_id}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    req.extend_from_slice(body);
-    stream.write_all(&req).map_err(|e| match e.kind() {
+    let inline_body = body.len() <= SMALL_REQ_INLINE_LIMIT;
+    let mut req = Vec::with_capacity(240 + if inline_body { body.len() } else { 0 });
+    req.extend_from_slice(b"POST /api/");
+    req.extend_from_slice(op.as_bytes());
+    req.extend_from_slice(b" HTTP/1.1\r\nHost: 127.0.0.1:");
+    push_usize(&mut req, port as usize);
+    req.extend_from_slice(b"\r\nAuthorization: Bearer ");
+    req.extend_from_slice(token.as_bytes());
+    req.extend_from_slice(b"\r\nx-design-request-id: ");
+    req.extend_from_slice(request_id.as_bytes());
+    req.extend_from_slice(b"\r\nContent-Type: application/json\r\nContent-Length: ");
+    push_usize(&mut req, body.len());
+    req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+    let write_res = if inline_body {
+        req.extend_from_slice(body);
+        stream.write_all(&req)
+    } else {
+        let _ = stream.set_nodelay(true);
+        write_all_vectored(&mut stream, &req, body)
+    };
+    write_res.map_err(|e| match e.kind() {
         io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionAborted => {
             LoopbackError::Connect(e)
         }
@@ -199,25 +335,26 @@ fn send_loopback(
         _ => LoopbackError::Other(e.into()),
     })?;
 
-    let mut scratch = [0u8; 16 * 1024];
-    let mut raw = Vec::with_capacity(16 * 1024);
+    let mut raw = vec![0u8; INITIAL_READ_BUF];
+    let mut filled = 0usize;
     let mut scan_from = 0usize;
     let header_end = loop {
-        if let Some(rel) = find_bytes(&raw[scan_from..], b"\r\n\r\n") {
+        if let Some(rel) = find_header_end(&raw[scan_from..filled]) {
             break scan_from + rel;
         }
-        if raw.len() > MAX_RESPONSE_HEADERS {
+        if filled > MAX_RESPONSE_HEADERS {
             return Err(LoopbackError::Other(anyhow!(
                 "Service response headers exceeded limit"
             )));
         }
-        scan_from = raw.len().saturating_sub(3);
-        if read_chunk(
+        scan_from = filled.saturating_sub(3);
+        if read_more(
             &mut stream,
             &mut raw,
-            &mut scratch,
+            &mut filled,
             deadline,
             &mut last_timeout_set,
+            &mut first_read,
             MAX_RESPONSE_BODY + MAX_RESPONSE_HEADERS,
         )? == 0
         {
@@ -239,8 +376,10 @@ fn send_loopback(
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| LoopbackError::Other(anyhow!("Invalid HTTP status line")))?;
 
-    let mut release = None;
-    let mut protocol = None;
+    let mut has_release = false;
+    let mut release_mismatch = None;
+    let mut has_protocol = false;
+    let mut protocol_mismatch = None;
     let mut content_length = None;
     let mut chunked = false;
     for line in lines {
@@ -248,12 +387,18 @@ fn send_loopback(
             continue;
         };
         let value = value.trim();
-        if name.eq_ignore_ascii_case("x-design-release") {
-            release = Some(value.to_owned());
-        } else if name.eq_ignore_ascii_case("x-design-protocol") {
-            protocol = Some(value.to_owned());
-        } else if name.eq_ignore_ascii_case("content-length") {
+        if name.eq_ignore_ascii_case("content-length") {
             content_length = value.parse::<usize>().ok();
+        } else if name.eq_ignore_ascii_case("x-design-release") {
+            has_release = true;
+            if value != env!("CARGO_PKG_VERSION") {
+                release_mismatch = Some(value.to_owned());
+            }
+        } else if name.eq_ignore_ascii_case("x-design-protocol") {
+            has_protocol = true;
+            if value.parse::<u64>().ok() != Some(SERVICE_PROTOCOL) {
+                protocol_mismatch = Some(value.to_owned());
+            }
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             && value.to_ascii_lowercase().contains("chunked")
         {
@@ -262,60 +407,80 @@ fn send_loopback(
     }
 
     let body_start = header_end + 4;
-    let body_len = raw.len() - body_start;
-    raw.copy_within(body_start.., 0);
-    raw.truncate(body_len);
-    let mut body_buf = raw;
-    let body = if let Some(expected) = content_length {
+    let (raw, body_start, body_end) = if let Some(expected) = content_length {
         if expected > MAX_RESPONSE_BODY {
             return Err(LoopbackError::Other(anyhow!(
                 "Service response exceeded size limit"
             )));
         }
-        if body_buf.capacity() < expected {
-            body_buf.reserve(expected - body_buf.len());
+        let target_end = body_start + expected;
+        if raw.len() < target_end {
+            raw.resize(target_end, 0);
         }
-        while body_buf.len() < expected {
-            if read_chunk(
-                &mut stream,
-                &mut body_buf,
-                &mut scratch,
-                deadline,
-                &mut last_timeout_set,
-                MAX_RESPONSE_BODY,
-            )? == 0
-            {
-                break;
+        while filled < target_end {
+            if !first_read {
+                let now = Instant::now();
+                let Some(remaining) = deadline.checked_duration_since(now) else {
+                    return Err(LoopbackError::Timeout);
+                };
+                if remaining.is_zero() {
+                    return Err(LoopbackError::Timeout);
+                }
+                if now.duration_since(last_timeout_set) >= Duration::from_millis(100) {
+                    let _ = stream.set_read_timeout(Some(remaining));
+                    last_timeout_set = now;
+                }
+            }
+            match stream.read(&mut raw[filled..target_end]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    first_read = false;
+                    filled += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    first_read = false;
+                    continue;
+                }
+                Err(e) => return Err(map_io_error(e)),
             }
         }
-        body_buf.truncate(expected);
-        body_buf
+        let body_end = filled.min(target_end);
+        (raw, body_start, body_end)
     } else if chunked {
-        decode_chunked(
+        let decoded = decode_chunked(
             &mut stream,
-            body_buf,
-            &mut scratch,
+            raw,
+            filled,
+            body_start,
             deadline,
             &mut last_timeout_set,
-        )?
+            &mut first_read,
+        )?;
+        let len = decoded.len();
+        (decoded, 0, len)
     } else {
-        while read_chunk(
+        while read_more(
             &mut stream,
-            &mut body_buf,
-            &mut scratch,
+            &mut raw,
+            &mut filled,
             deadline,
             &mut last_timeout_set,
-            MAX_RESPONSE_BODY,
+            &mut first_read,
+            body_start + MAX_RESPONSE_BODY,
         )? > 0
         {}
-        body_buf
+        (raw, body_start, filled)
     };
 
     Ok(LoopbackResponse {
         status,
-        release,
-        protocol,
-        body,
+        has_release,
+        release_mismatch,
+        has_protocol,
+        protocol_mismatch,
+        raw,
+        body_start,
+        body_end,
     })
 }
 
@@ -344,7 +509,7 @@ impl Endpoint {
             && self.protocol == Some(SERVICE_PROTOCOL)
     }
 
-    pub fn request_raw(&self, op: &str, body: &[u8]) -> Result<String> {
+    fn execute_raw(&self, op: &str, body: &[u8]) -> Result<LoopbackResponse> {
         ensure!(
             op.chars().all(|c| c.is_ascii_alphabetic() || c == '.'),
             "Invalid operation"
@@ -373,39 +538,62 @@ impl Endpoint {
             Err(error) => return Err(map_loopback_error(op, limit, error)),
         };
         if op != "service.status" {
-            let proto_ok = reply
-                .protocol
-                .as_deref()
-                .is_none_or(|p| p.parse::<u64>().ok() == Some(SERVICE_PROTOCOL));
-            if let Some(ref ver) = reply.release {
-                let proto = reply.protocol.as_deref().unwrap_or("unknown");
-                ensure!(
-                    ver == env!("CARGO_PKG_VERSION") && proto_ok,
-                    "Running service version {ver} (protocol {proto}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
-                    env!("CARGO_PKG_VERSION")
-                );
-            } else if let Some(ref proto) = reply.protocol {
-                ensure!(
-                    proto_ok,
+            let proto_ok = reply.protocol_mismatch.is_none();
+            if reply.has_release {
+                if reply.release_mismatch.is_some() || !proto_ok {
+                    let ver = reply
+                        .release_mismatch
+                        .as_deref()
+                        .unwrap_or(env!("CARGO_PKG_VERSION"));
+                    let proto_str;
+                    let proto = if let Some(ref bad) = reply.protocol_mismatch {
+                        bad.as_str()
+                    } else if reply.has_protocol {
+                        proto_str = SERVICE_PROTOCOL.to_string();
+                        proto_str.as_str()
+                    } else {
+                        "unknown"
+                    };
+                    anyhow::bail!(
+                        "Running service version {ver} (protocol {proto}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                }
+            } else if let Some(ref proto) = reply.protocol_mismatch {
+                anyhow::bail!(
                     "Running service version unknown (protocol {proto}) is incompatible with design {} (protocol {SERVICE_PROTOCOL}). Finish any active work, run `design stop` and retry.",
                     env!("CARGO_PKG_VERSION")
                 );
             }
         }
         if !(200..300).contains(&reply.status) {
-            let message = serde_json::from_slice::<Value>(&reply.body)
+            let message = serde_json::from_slice::<Value>(reply.body())
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| "Operation failed".to_owned());
             anyhow::bail!("{message}");
         }
-        Ok(String::from_utf8(reply.body)?)
+        Ok(reply)
+    }
+
+    pub fn request_to_writer(&self, op: &str, body: &[u8], out: &mut impl Write) -> Result<()> {
+        let reply = self.execute_raw(op, body)?;
+        let payload = reply.body();
+        out.write_all(payload)?;
+        out.write_all(b"\n")?;
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn request_raw(&self, op: &str, body: &[u8]) -> Result<String> {
+        let reply = self.execute_raw(op, body)?;
+        Ok(String::from_utf8(reply.into_body())?)
     }
 
     pub fn request(&self, op: &str, input: &Value) -> Result<Value> {
         let body = serde_json::to_vec(input)?;
-        let raw = self.request_raw(op, &body)?;
-        Ok(serde_json::from_str(&raw)?)
+        let reply = self.execute_raw(op, &body)?;
+        Ok(serde_json::from_slice(reply.body())?)
     }
 }
 
@@ -597,8 +785,10 @@ mod tests {
             live: Mutex::new(None),
         };
         assert_eq!(ep.request("task.get", &json!({}))?, json!({"ok": true}));
-        assert_eq!(ep.request("task.get", &json!({}))?, json!({"a": "xyz"}));
-        let err = ep.request("task.get", &json!({})).unwrap_err();
+        let mut out = Vec::new();
+        ep.request_to_writer("task.get", b"{}", &mut out)?;
+        assert_eq!(out, b"{\"a\":\"xyz\"}\n");
+        let err = ep.request_raw("task.get", b"{}").unwrap_err();
         assert_eq!(err.to_string(), "boom");
         server.join().unwrap();
         Ok(())

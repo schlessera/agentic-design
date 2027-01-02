@@ -11,21 +11,60 @@ import { checkStory, parseModule, walk } from './story-scope.ts'
 
 type Scope = {kind:string; paths:string[]; story?:string}
 type Input = {scope:Scope; changes?:string[]; validateOnly?:boolean}
-type Edges = {imports:Map<string,boolean>; uncertain:boolean; signatures:string[]}
+type Edges = {imports:Map<string,boolean>; importSpecs:string[]; uncertain:boolean; signatures:string[]}
 
 const sourceFile = /\.(?:[mc]?[jt]sx?|vue|css|scss|less)$/
 const jsxFile = /\.[jt]sx$/
 const fixture = /(?:^|\/)(?:__tests__|tests?|stories|\.storybook)\/|\.(?:stories|story|test|spec)(?:\.|$)/
 const ignoredDirs = new Set(['node_modules','coverage','dist','build','target','storybook-static','histoire-dist','__snapshots__','vendor','cache','out'])
 const vueMacros = new Set(['defineProps','defineEmits','defineModel','defineSlots','defineExpose'])
-const EMPTY_EDGES: Edges = { imports: new Map(), uncertain: false, signatures: [] }
+const EMPTY_SPECS: string[] = []
+const EMPTY_EDGES: Edges = { imports: new Map(), importSpecs: EMPTY_SPECS, uncertain: false, signatures: [] }
 const EMPTY_PKGS: Package[] = []
+const builtinCache = new Map<string, boolean>()
+
+function isBuiltinCached(spec: string): boolean {
+  let hit = builtinCache.get(spec)
+  if (hit === undefined) {
+    hit = isBuiltin(spec)
+    if (builtinCache.size < 1024) builtinCache.set(spec, hit)
+  }
+  return hit
+}
 
 const storyRe = /\.(?:stories|story)\.(?:[mc]?[jt]sx?|vue|mdx)$/
 const histoireRe = /^histoire\.config\.[cm]?[jt]s$/
 const toolRe = /^(react|react-dom|vue|storybook|histoire|@storybook\/(?:react|vue3)(?:-vite)?|@histoire\/plugin-(?:vue|react)|vite|typescript|vitest|jest|playwright|@playwright\/test)$/
 const instructionNames = new Set(['AGENTS.md','CLAUDE.md','CONTRIBUTING.md','README.md','CODEOWNERS','.editorconfig'])
-const moduleExts = new Set(['js','jsx','ts','tsx','mjs','mjsx','mts','mtsx','cjs','cjsx','cts','ctsx','vue','css','scss','less'])
+function classifyExt(name: string, dot: number): number {
+  // Returns: 0 = not module, 1 = module (non-component), 2 = component (tsx/jsx/vue)
+  const len = name.length - dot - 1
+  if (len === 2) {
+    const c1 = name.charCodeAt(dot + 1)
+    const c2 = name.charCodeAt(dot + 2)
+    return ((c1 === 116 || c1 === 106) && c2 === 115) ? 1 : 0 // ts / js
+  }
+  if (len === 3) {
+    const c1 = name.charCodeAt(dot + 1)
+    const c2 = name.charCodeAt(dot + 2)
+    const c3 = name.charCodeAt(dot + 3)
+    if ((c1 === 116 || c1 === 106) && c2 === 115 && c3 === 120) return 2 // tsx / jsx
+    if (c1 === 118 && c2 === 117 && c3 === 101) return 2 // vue
+    if (c1 === 99 && c2 === 115 && c3 === 115) return 1 // css
+    if ((c1 === 109 || c1 === 99) && (c2 === 116 || c2 === 106) && c3 === 115) return 1 // mts/cts/mjs/cjs
+    return 0
+  }
+  if (len === 4) {
+    const c1 = name.charCodeAt(dot + 1)
+    const c2 = name.charCodeAt(dot + 2)
+    const c3 = name.charCodeAt(dot + 3)
+    const c4 = name.charCodeAt(dot + 4)
+    if ((c1 === 115 && c2 === 99 && c3 === 115 && c4 === 115) ||
+        (c1 === 108 && c2 === 101 && c3 === 115 && c4 === 115)) return 1 // scss / less
+    if ((c1 === 109 || c1 === 99) && (c2 === 116 || c2 === 106) && c3 === 115 && c4 === 120) return 1 // mtsx/ctsx/mjsx/cjsx
+  }
+  return 0
+}
 const testFileRe = /\.(test|spec)\.[mc]?[jt]sx?$/
 const testDotRe = /\.(?:test|spec)\./
 const explorerDevRe = /^(?:histoire|storybook)\b/
@@ -127,10 +166,25 @@ function fastResolveFile(
   path: string,
   exists: (file: string) => boolean,
   cache: Map<string, string | undefined>,
+  moduleSet?: Set<string>,
 ): string | undefined {
-  if (cache.has(path)) return cache.get(path)
+  const cached = cache.get(path)
+  if (cached !== undefined || cache.has(path)) return cached
   let found: string | undefined
-  if (exists(path)) {
+  if (moduleSet) {
+    if (moduleSet.has(path)) {
+      found = path
+    } else {
+      const stem = stripJsExt(path)
+      for (let i = 0; i < RESOLVE_SUFFIXES.length; i++) {
+        const candidate = stem + RESOLVE_SUFFIXES[i]
+        if (moduleSet.has(candidate)) {
+          found = candidate
+          break
+        }
+      }
+    }
+  } else if (exists(path)) {
     found = path
   } else {
     const stem = stripJsExt(path)
@@ -154,13 +208,40 @@ const edgeBuckets: Map<string, Edges>[] = Array.from({ length: 12 }, () => new M
 let edgeCacheTotal = 0
 
 function fileKindIdx(file: string): number {
+  const len = file.length
   const dot = file.lastIndexOf('.')
   if (dot === -1) return 3
-  const ext = file.slice(dot + 1)
-  if (ext === 'vue') return 0
-  if (ext === 'css' || ext === 'scss' || ext === 'less') return 1
-  if (ext === 'ts' || ext === 'mts' || ext === 'cts') return 2
+  const extLen = len - dot - 1
+  if (extLen === 2) {
+    // .ts
+    if (file.charCodeAt(dot + 1) === 116 && file.charCodeAt(dot + 2) === 115) return 2
+    return 3
+  }
+  if (extLen === 3) {
+    const c1 = file.charCodeAt(dot + 1)
+    const c2 = file.charCodeAt(dot + 2)
+    const c3 = file.charCodeAt(dot + 3)
+    if (c1 === 118 && c2 === 117 && c3 === 101) return 0 // vue
+    if (c1 === 99 && c2 === 115 && c3 === 115) return 1 // css
+    if ((c1 === 109 || c1 === 99) && c2 === 116 && c3 === 115) return 2 // mts / cts
+    return 3
+  }
+  if (extLen === 4) {
+    const c1 = file.charCodeAt(dot + 1)
+    const c2 = file.charCodeAt(dot + 2)
+    const c3 = file.charCodeAt(dot + 3)
+    const c4 = file.charCodeAt(dot + 4)
+    if ((c1 === 115 && c2 === 99 && c3 === 115 && c4 === 115) ||
+        (c1 === 108 && c2 === 101 && c3 === 115 && c4 === 115)) return 1 // scss / less
+  }
   return 3
+}
+
+function isJsxFile(file: string): boolean {
+  const len = file.length
+  return len >= 4 && file.charCodeAt(len - 4) === 46 &&
+    file.charCodeAt(len - 1) === 120 && file.charCodeAt(len - 2) === 115 &&
+    (file.charCodeAt(len - 3) === 116 || file.charCodeAt(len - 3) === 106)
 }
 
 function setCachedEdges(bucketIdx: number, text: string, edges: Edges) {
@@ -217,7 +298,9 @@ function scanCss(content: string, importsMap: Map<string, boolean>) {
 }
 
 // Fast single-pass JS/TS/JSX/TSX import/export scanner for unedited files.
-// Returns null whenever any construct is ambiguous, dynamic, or syntactically
+// Uses flat reusable module-level state (zero per-call closure allocations) and
+// a 128-entry ASCII char-class table for fast V8 startup & execution.
+// Returns false whenever any construct is ambiguous, dynamic, or syntactically
 // suspicious so the caller falls back to full Babel AST parsing.
 const T_EOF = 0
 const T_IDENT = 1
@@ -232,6 +315,26 @@ const P_JSX_SELF_CLOSE = 1005
 const P_SPREAD = 1006
 const JSX_DYNAMIC_RE = /\b(?:require|import)\s*\(/
 
+// Bit flags: 1 = whitespace, 2 = ident start, 4 = ident part, 8 = digit
+const CC_WS = 1
+const CC_ID_START = 2
+const CC_ID_PART = 4
+const CC_DIGIT = 8
+const CHAR_CLASS = new Uint8Array(128)
+{
+  CHAR_CLASS[9] = CC_WS
+  CHAR_CLASS[10] = CC_WS
+  CHAR_CLASS[11] = CC_WS
+  CHAR_CLASS[12] = CC_WS
+  CHAR_CLASS[13] = CC_WS
+  CHAR_CLASS[32] = CC_WS
+  CHAR_CLASS[36] = CC_ID_START | CC_ID_PART // $
+  CHAR_CLASS[95] = CC_ID_START | CC_ID_PART // _
+  for (let i = 48; i <= 57; i++) CHAR_CLASS[i] = CC_DIGIT | CC_ID_PART
+  for (let i = 65; i <= 90; i++) CHAR_CLASS[i] = CC_ID_START | CC_ID_PART
+  for (let i = 97; i <= 122; i++) CHAR_CLASS[i] = CC_ID_START | CC_ID_PART
+}
+
 function isRegexPrecedingWord(code: string, start: number, end: number): boolean {
   const wlen = end - start
   if (wlen < 2 || wlen > 10) return false
@@ -244,22 +347,22 @@ function isRegexPrecedingWord(code: string, start: number, end: number): boolean
     case 3:
       return c0 === 110 && code.charCodeAt(start + 1) === 101 && code.charCodeAt(start + 2) === 119 // new
     case 4:
-      return (c0 === 99 && isWord(code, start, end, 'case')) ||
-        (c0 === 118 && isWord(code, start, end, 'void')) ||
-        (c0 === 101 && isWord(code, start, end, 'else'))
+      return (c0 === 99 && code.startsWith('case', start)) ||
+        (c0 === 118 && code.startsWith('void', start)) ||
+        (c0 === 101 && code.startsWith('else', start))
     case 5:
-      return (c0 === 116 && isWord(code, start, end, 'throw')) ||
-        (c0 === 121 && isWord(code, start, end, 'yield')) ||
-        (c0 === 97 && isWord(code, start, end, 'await'))
+      return (c0 === 116 && code.startsWith('throw', start)) ||
+        (c0 === 121 && code.startsWith('yield', start)) ||
+        (c0 === 97 && code.startsWith('await', start))
     case 6:
-      return (c0 === 114 && isWord(code, start, end, 'return')) ||
-        (c0 === 116 && isWord(code, start, end, 'typeof')) ||
-        (c0 === 100 && isWord(code, start, end, 'delete')) ||
-        (c0 === 101 && isWord(code, start, end, 'export'))
+      return (c0 === 114 && code.startsWith('return', start)) ||
+        (c0 === 116 && code.startsWith('typeof', start)) ||
+        (c0 === 100 && code.startsWith('delete', start)) ||
+        (c0 === 101 && code.startsWith('export', start))
     case 7:
-      return c0 === 100 && isWord(code, start, end, 'default')
+      return c0 === 100 && code.startsWith('default', start)
     case 10:
-      return c0 === 105 && isWord(code, start, end, 'instanceof')
+      return c0 === 105 && code.startsWith('instanceof', start)
     default:
       return false
   }
@@ -271,22 +374,22 @@ function isRequireDeclPrefix(code: string, start: number, end: number): boolean 
   const c0 = code.charCodeAt(start)
   switch (wlen) {
     case 3:
-      return (c0 === 103 && isWord(code, start, end, 'get')) ||
-        (c0 === 115 && isWord(code, start, end, 'set'))
+      return (c0 === 103 && code.startsWith('get', start)) ||
+        (c0 === 115 && code.startsWith('set', start))
     case 5:
-      return c0 === 97 && isWord(code, start, end, 'async')
+      return c0 === 97 && code.startsWith('async', start)
     case 6:
-      return (c0 === 115 && isWord(code, start, end, 'static')) ||
-        (c0 === 112 && isWord(code, start, end, 'public'))
+      return (c0 === 115 && code.startsWith('static', start)) ||
+        (c0 === 112 && code.startsWith('public', start))
     case 7:
-      return c0 === 112 && isWord(code, start, end, 'private')
+      return c0 === 112 && code.startsWith('private', start)
     case 8:
-      return (c0 === 102 && isWord(code, start, end, 'function')) ||
-        (c0 === 114 && isWord(code, start, end, 'readonly')) ||
-        (c0 === 111 && isWord(code, start, end, 'override')) ||
-        (c0 === 97 && isWord(code, start, end, 'abstract'))
+      return (c0 === 102 && code.startsWith('function', start)) ||
+        (c0 === 114 && code.startsWith('readonly', start)) ||
+        (c0 === 111 && code.startsWith('override', start)) ||
+        (c0 === 97 && code.startsWith('abstract', start))
     case 9:
-      return c0 === 112 && isWord(code, start, end, 'protected')
+      return c0 === 112 && code.startsWith('protected', start)
     default:
       return false
   }
@@ -296,95 +399,200 @@ function isWord(code: string, start: number, end: number, word: string): boolean
   return end - start === word.length && code.startsWith(word, start)
 }
 
-function isIdentStart(c: number): boolean {
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 ||
-    (c >= 128 && c !== 0x00a0 && c !== 0xfeff && c !== 0x2028 && c !== 0x2029)
-}
-
 function isIdentPart(c: number): boolean {
-  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36 ||
-    (c >= 128 && c !== 0x00a0 && c !== 0xfeff && c !== 0x2028 && c !== 0x2029)
+  return c < 128
+    ? (CHAR_CLASS[c] & CC_ID_PART) !== 0
+    : c !== 0x00a0 && c !== 0xfeff && c !== 0x2028 && c !== 0x2029
 }
 
-function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boolean>): boolean {
-  // In JSX/TSX files, fall back to Babel if dynamic import(...) or require(...)
-  // appears anywhere so JSX text apostrophes can never mask a dynamic edge.
-  if (isJsx && JSX_DYNAMIC_RE.test(code)) return false
+// Reusable synchronous JS lexer state (no per-call closure or array allocations).
+const sc = {
+  code: '',
+  len: 0,
+  isJsx: false,
+  pos: 0,
+  stack: [] as number[],
+  regexAllowed: true,
+  prevWasRBrace: false,
+  prevKind: T_EOF as number,
+  prevCh: 0,
+  prevStart: 0,
+  prevEnd: 0,
+  tokKind: T_EOF as number,
+  tokStart: 0,
+  tokEnd: 0,
+  tokCh: 0,
+  tokHasEscape: false,
+  syntaxError: false,
+}
 
-  const len = code.length
-  let pos = 0
-  if (len >= 2 && code.charCodeAt(0) === 35 && code.charCodeAt(1) === 33) {
-    // Skip shebang line
-    while (pos < len && code.charCodeAt(pos) !== 10) pos++
-  }
-
-  const stack: number[] = []
-  let regexAllowed = true
-  let prevWasRBrace = false
-  let prevKind = T_EOF
-  let prevCh = 0
-  let prevStart = 0
-  let prevEnd = 0
-
-  let tokKind: number = T_EOF
-  let tokStart = 0
-  let tokEnd = 0
-  let tokCh = 0
-  let tokHasEscape = false
-  let syntaxError = false
-
-  const curKind = (): number => tokKind
-  const curCh = (): number => tokCh
-
-  function scanTemplateBody(startPos: number): number {
-    let i = startPos
-    while (i < len) {
-      const c = code.charCodeAt(i)
-      if (c === 92) {
-        i += 2
-        continue
-      }
-      if (c === 96) {
-        regexAllowed = false
-        prevWasRBrace = false
-        return i + 1
-      }
-      if (c === 36 && i + 1 < len && code.charCodeAt(i + 1) === 123) {
-        stack.push(96)
-        regexAllowed = true
-        prevWasRBrace = false
-        return i + 2
-      }
-      i++
+function scScanTemplateBody(startPos: number): number {
+  const code = sc.code
+  const len = sc.len
+  let i = startPos
+  while (i < len) {
+    const c = code.charCodeAt(i)
+    if (c === 92) {
+      i += 2
+      continue
     }
-    syntaxError = true
-    return len
+    if (c === 96) {
+      sc.regexAllowed = false
+      sc.prevWasRBrace = false
+      return i + 1
+    }
+    if (c === 36 && i + 1 < len && code.charCodeAt(i + 1) === 123) {
+      sc.stack.push(96)
+      sc.regexAllowed = true
+      sc.prevWasRBrace = false
+      return i + 2
+    }
+    i++
   }
+  sc.syntaxError = true
+  return len
+}
 
-  function nextToken(expectSpec = false): boolean {
-    prevKind = tokKind
-    prevCh = tokCh
-    prevStart = tokStart
-    prevEnd = tokEnd
-    const wasRBrace = prevWasRBrace
-    prevWasRBrace = false
+function scNextToken(expectSpec = false): number {
+  sc.prevKind = sc.tokKind
+  sc.prevCh = sc.tokCh
+  sc.prevStart = sc.tokStart
+  sc.prevEnd = sc.tokEnd
+  const wasRBrace = sc.prevWasRBrace
+  sc.prevWasRBrace = false
 
-    while (pos < len) {
-      const c = code.charCodeAt(pos)
-      // Whitespace
-      if (c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 ||
-          c === 0x00a0 || c === 0xfeff || c === 0x2028 || c === 0x2029) {
+  const code = sc.code
+  const len = sc.len
+  const isJsx = sc.isJsx
+  let pos = sc.pos
+
+  while (pos < len) {
+    const c = code.charCodeAt(pos)
+    // Fast ASCII classification
+    if (c < 128) {
+      const cls = CHAR_CLASS[c]
+      if (cls === CC_WS) {
         pos++
         continue
+      }
+      if ((cls & CC_ID_START) !== 0) {
+        sc.tokStart = pos
+        pos++
+        while (pos < len) {
+          const ch = code.charCodeAt(pos)
+          if (ch < 128 ? (CHAR_CLASS[ch] & CC_ID_PART) !== 0 : isIdentPart(ch)) pos++
+          else break
+        }
+        sc.pos = pos
+        sc.tokKind = T_IDENT
+        sc.tokEnd = pos
+        sc.tokCh = 0
+        sc.regexAllowed = isRegexPrecedingWord(code, sc.tokStart, pos)
+        return T_IDENT
+      }
+      // String literals
+      if (c === 39 || c === 34) {
+        sc.tokStart = pos
+        sc.tokHasEscape = false
+        pos++
+        let closed = false
+        while (pos < len) {
+          const ch = code.charCodeAt(pos)
+          if (ch === 92) {
+            sc.tokHasEscape = true
+            if (pos + 1 >= len) break
+            if (code.charCodeAt(pos + 1) === 13 && pos + 2 < len && code.charCodeAt(pos + 2) === 10) pos += 3
+            else pos += 2
+            continue
+          }
+          if (ch === c) {
+            pos++
+            closed = true
+            break
+          }
+          if (ch === 10 || ch === 13) break
+          pos++
+        }
+        sc.pos = pos
+        if (!closed) {
+          sc.syntaxError = true
+          sc.tokKind = T_EOF
+          return T_EOF
+        }
+        sc.tokKind = T_STR
+        sc.tokEnd = pos
+        sc.tokCh = 0
+        if (isJsx && !expectSpec && c === 39) {
+          const raw = code.slice(sc.tokStart + 1, pos - 1)
+          if (raw.includes('import ') || raw.includes('export ') || raw.includes('require(') || raw.includes('import(')) {
+            sc.syntaxError = true
+            sc.tokKind = T_EOF
+            return T_EOF
+          }
+        }
+        sc.regexAllowed = false
+        return T_STR
+      }
+      // Brackets & template continuations
+      if (c === 40 || c === 91 || c === 123) {
+        sc.stack.push(c)
+        sc.tokKind = T_PUNCT
+        sc.tokStart = pos
+        sc.pos = sc.tokEnd = pos + 1
+        sc.tokCh = c
+        sc.regexAllowed = true
+        return T_PUNCT
+      }
+      if (c === 41 || c === 93) {
+        const expected = c === 41 ? 40 : 91
+        if (sc.stack.pop() !== expected) {
+          sc.syntaxError = true
+          sc.pos = pos
+          sc.tokKind = T_EOF
+          return T_EOF
+        }
+        sc.tokKind = T_PUNCT
+        sc.tokStart = pos
+        sc.pos = sc.tokEnd = pos + 1
+        sc.tokCh = c
+        sc.regexAllowed = false
+        return T_PUNCT
+      }
+      if (c === 125) {
+        const open = sc.stack.pop()
+        if (open === 96) {
+          sc.tokStart = pos
+          pos = scScanTemplateBody(pos + 1)
+          sc.pos = pos
+          if (sc.syntaxError) { sc.tokKind = T_EOF; return T_EOF }
+          sc.tokKind = T_OTHER
+          sc.tokEnd = pos
+          sc.tokCh = 0
+          return T_OTHER
+        }
+        if (open !== 123) {
+          sc.syntaxError = true
+          sc.pos = pos
+          sc.tokKind = T_EOF
+          return T_EOF
+        }
+        sc.tokKind = T_PUNCT
+        sc.tokStart = pos
+        sc.pos = sc.tokEnd = pos + 1
+        sc.tokCh = 125
+        sc.regexAllowed = false
+        sc.prevWasRBrace = true
+        return T_PUNCT
       }
       // Slash: comment, regex, JSX />, or division
       if (c === 47) {
         const next = pos + 1 < len ? code.charCodeAt(pos + 1) : 0
         if (next === 47) {
-          // Guard against URLs like https:// inside JSX text
           if (isJsx && pos > 0 && code.charCodeAt(pos - 1) === 58) {
-            syntaxError = true
-            return false
+            sc.syntaxError = true
+            sc.pos = pos
+            sc.tokKind = T_EOF
+            return T_EOF
           }
           pos += 2
           while (pos < len) {
@@ -406,27 +614,29 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
             pos++
           }
           if (!closed) {
-            syntaxError = true
-            return false
+            sc.syntaxError = true
+            sc.pos = pos
+            sc.tokKind = T_EOF
+            return T_EOF
           }
           continue
         }
         if (isJsx && next === 62) {
-          tokKind = T_PUNCT
-          tokCh = P_JSX_SELF_CLOSE
-          tokStart = pos
-          pos += 2
-          tokEnd = pos
-          regexAllowed = false
-          return true
+          sc.tokKind = T_PUNCT
+          sc.tokCh = P_JSX_SELF_CLOSE
+          sc.tokStart = pos
+          sc.pos = sc.tokEnd = pos + 2
+          sc.regexAllowed = false
+          return T_PUNCT
         }
         if (wasRBrace) {
-          // Ambiguous `}` followed by `/` (block + regex vs object / expr)
-          syntaxError = true
-          return false
+          sc.syntaxError = true
+          sc.pos = pos
+          sc.tokKind = T_EOF
+          return T_EOF
         }
-        if (regexAllowed) {
-          tokStart = pos
+        if (sc.regexAllowed) {
+          sc.tokStart = pos
           pos++
           let inClass = false
           let closed = false
@@ -450,93 +660,44 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
             pos++
           }
           if (!closed) {
-            syntaxError = true
-            return false
+            sc.syntaxError = true
+            sc.pos = pos
+            sc.tokKind = T_EOF
+            return T_EOF
           }
           while (pos < len && isIdentPart(code.charCodeAt(pos))) pos++
-          tokKind = T_OTHER
-          tokEnd = pos
-          tokCh = 0
-          regexAllowed = false
-          return true
+          sc.pos = pos
+          sc.tokKind = T_OTHER
+          sc.tokEnd = pos
+          sc.tokCh = 0
+          sc.regexAllowed = false
+          return T_OTHER
         }
-        tokKind = T_PUNCT
-        tokStart = pos
-        tokCh = 47
-        pos += next === 61 ? 2 : 1
-        tokEnd = pos
-        regexAllowed = true
-        return true
-      }
-      // String literals
-      if (c === 39 || c === 34) {
-        tokStart = pos
-        tokHasEscape = false
-        pos++
-        let closed = false
-        while (pos < len) {
-          const ch = code.charCodeAt(pos)
-          if (ch === 92) {
-            tokHasEscape = true
-            if (pos + 1 >= len) break
-            if (code.charCodeAt(pos + 1) === 13 && pos + 2 < len && code.charCodeAt(pos + 2) === 10) pos += 3
-            else pos += 2
-            continue
-          }
-          if (ch === c) {
-            pos++
-            closed = true
-            break
-          }
-          if (ch === 10 || ch === 13) break
-          pos++
-        }
-        if (!closed) {
-          syntaxError = true
-          return false
-        }
-        tokKind = T_STR
-        tokEnd = pos
-        tokCh = 0
-        if (isJsx && !expectSpec && c === 39) {
-          // Guard against two apostrophes in JSX text swallowing a same-line statement.
-          const raw = code.slice(tokStart + 1, tokEnd - 1)
-          if (raw.includes('import ') || raw.includes('export ') || raw.includes('require(') || raw.includes('import(')) {
-            syntaxError = true
-            return false
-          }
-        }
-        regexAllowed = false
-        return true
+        sc.tokKind = T_PUNCT
+        sc.tokStart = pos
+        sc.tokCh = 47
+        sc.pos = sc.tokEnd = pos + (next === 61 ? 2 : 1)
+        sc.regexAllowed = true
+        return T_PUNCT
       }
       // Template literal
       if (c === 96) {
-        tokStart = pos
-        pos = scanTemplateBody(pos + 1)
-        if (syntaxError) return false
-        tokKind = T_OTHER
-        tokEnd = pos
-        tokCh = 0
-        return true
-      }
-      // Identifiers & keywords
-      if (isIdentStart(c)) {
-        tokStart = pos
-        pos++
-        while (pos < len && isIdentPart(code.charCodeAt(pos))) pos++
-        tokKind = T_IDENT
-        tokEnd = pos
-        tokCh = 0
-        regexAllowed = isRegexPrecedingWord(code, tokStart, tokEnd)
-        return true
+        sc.tokStart = pos
+        pos = scScanTemplateBody(pos + 1)
+        sc.pos = pos
+        if (sc.syntaxError) { sc.tokKind = T_EOF; return T_EOF }
+        sc.tokKind = T_OTHER
+        sc.tokEnd = pos
+        sc.tokCh = 0
+        return T_OTHER
       }
       // Numbers
-      if ((c >= 48 && c <= 57) || (c === 46 && pos + 1 < len && code.charCodeAt(pos + 1) >= 48 && code.charCodeAt(pos + 1) <= 57)) {
-        tokStart = pos
+      if ((cls & CC_DIGIT) !== 0 || (c === 46 && pos + 1 < len && (CHAR_CLASS[code.charCodeAt(pos + 1)] & CC_DIGIT) !== 0)) {
+        sc.tokStart = pos
         pos++
         while (pos < len) {
           const ch = code.charCodeAt(pos)
-          if ((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95 || ch === 46) {
+          if (ch < 128 && ((CHAR_CLASS[ch] & CC_ID_PART) !== 0 || ch === 46)) {
             if ((ch === 101 || ch === 69) && pos + 1 < len) {
               const sign = code.charCodeAt(pos + 1)
               if (sign === 43 || sign === 45) { pos += 2; continue }
@@ -544,317 +705,314 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
             pos++
           } else break
         }
-        tokKind = T_OTHER
-        tokEnd = pos
-        tokCh = 0
-        regexAllowed = false
-        return true
+        sc.pos = pos
+        sc.tokKind = T_OTHER
+        sc.tokEnd = pos
+        sc.tokCh = 0
+        sc.regexAllowed = false
+        return T_OTHER
       }
       // Private identifiers `#foo`
       if (c === 35) {
-        tokStart = pos
+        sc.tokStart = pos
         pos++
         while (pos < len && isIdentPart(code.charCodeAt(pos))) pos++
-        tokKind = T_OTHER
-        tokEnd = pos
-        tokCh = 0
-        regexAllowed = false
-        return true
-      }
-      // Brackets & template continuations
-      if (c === 40 || c === 91 || c === 123) {
-        stack.push(c)
-        tokKind = T_PUNCT
-        tokStart = pos
-        pos++
-        tokEnd = pos
-        tokCh = c
-        regexAllowed = true
-        return true
-      }
-      if (c === 41 || c === 93) {
-        const expected = c === 41 ? 40 : 91
-        if (stack.pop() !== expected) {
-          syntaxError = true
-          return false
-        }
-        tokKind = T_PUNCT
-        tokStart = pos
-        pos++
-        tokEnd = pos
-        tokCh = c
-        regexAllowed = false
-        return true
-      }
-      if (c === 125) {
-        const open = stack.pop()
-        if (open === 96) {
-          tokStart = pos
-          pos = scanTemplateBody(pos + 1)
-          if (syntaxError) return false
-          tokKind = T_OTHER
-          tokEnd = pos
-          tokCh = 0
-          return true
-        }
-        if (open !== 123) {
-          syntaxError = true
-          return false
-        }
-        tokKind = T_PUNCT
-        tokStart = pos
-        pos++
-        tokEnd = pos
-        tokCh = 125
-        regexAllowed = false
-        prevWasRBrace = true
-        return true
+        sc.pos = pos
+        sc.tokKind = T_OTHER
+        sc.tokEnd = pos
+        sc.tokCh = 0
+        sc.regexAllowed = false
+        return T_OTHER
       }
       // Multi-char punctuation
-      tokStart = pos
+      sc.tokStart = pos
       const next = pos + 1 < len ? code.charCodeAt(pos + 1) : 0
       if (isJsx && c === 60 && next === 47) {
-        tokKind = T_PUNCT
-        tokCh = P_JSX_CLOSE
-        pos += 2
-        tokEnd = pos
-        regexAllowed = false
-        return true
+        sc.tokKind = T_PUNCT
+        sc.tokCh = P_JSX_CLOSE
+        sc.pos = sc.tokEnd = pos + 2
+        sc.regexAllowed = false
+        return T_PUNCT
       }
       if (c === 61 && next === 62) {
-        tokKind = T_PUNCT
-        tokCh = P_ARROW
-        pos += 2
-        tokEnd = pos
-        regexAllowed = true
-        return true
+        sc.tokKind = T_PUNCT
+        sc.tokCh = P_ARROW
+        sc.pos = sc.tokEnd = pos + 2
+        sc.regexAllowed = true
+        return T_PUNCT
       }
       if (c === 63 && next === 46 && !(pos + 2 < len && code.charCodeAt(pos + 2) >= 48 && code.charCodeAt(pos + 2) <= 57)) {
-        tokKind = T_PUNCT
-        tokCh = P_OPT_CHAIN
-        pos += 2
-        tokEnd = pos
-        regexAllowed = false
-        return true
+        sc.tokKind = T_PUNCT
+        sc.tokCh = P_OPT_CHAIN
+        sc.pos = sc.tokEnd = pos + 2
+        sc.regexAllowed = false
+        return T_PUNCT
       }
       if ((c === 43 && next === 43) || (c === 45 && next === 45)) {
-        tokKind = T_PUNCT
-        tokCh = P_INC_DEC
-        pos += 2
-        tokEnd = pos
-        regexAllowed = false
-        return true
+        sc.tokKind = T_PUNCT
+        sc.tokCh = P_INC_DEC
+        sc.pos = sc.tokEnd = pos + 2
+        sc.regexAllowed = false
+        return T_PUNCT
       }
       if (c === 46 && next === 46 && pos + 2 < len && code.charCodeAt(pos + 2) === 46) {
-        tokKind = T_PUNCT
-        tokCh = P_SPREAD
-        pos += 3
-        tokEnd = pos
-        regexAllowed = true
-        return true
+        sc.tokKind = T_PUNCT
+        sc.tokCh = P_SPREAD
+        sc.pos = sc.tokEnd = pos + 3
+        sc.regexAllowed = true
+        return T_PUNCT
       }
-      tokKind = T_PUNCT
-      tokCh = c
+      sc.tokKind = T_PUNCT
+      sc.tokCh = c
+      sc.pos = sc.tokEnd = pos + 1
+      sc.regexAllowed = c !== 46 && c !== 64
+      return T_PUNCT
+    }
+
+    // Non-ASCII characters
+    if (c === 0x00a0 || c === 0xfeff || c === 0x2028 || c === 0x2029) {
       pos++
-      tokEnd = pos
-      regexAllowed = c !== 46 && c !== 64
-      return true
+      continue
     }
-
-    tokKind = T_EOF
-    tokCh = 0
-    tokStart = pos
-    tokEnd = pos
-    return false
+    sc.tokStart = pos
+    pos++
+    while (pos < len && isIdentPart(code.charCodeAt(pos))) pos++
+    sc.pos = pos
+    sc.tokKind = T_IDENT
+    sc.tokEnd = pos
+    sc.tokCh = 0
+    sc.regexAllowed = false
+    return T_IDENT
   }
 
-  function readSpec(): string | null {
-    if (curKind() !== T_STR || tokHasEscape) return null
-    return code.slice(tokStart + 1, tokEnd - 1)
-  }
+  sc.pos = pos
+  sc.tokKind = T_EOF
+  sc.tokCh = 0
+  sc.tokStart = pos
+  sc.tokEnd = pos
+  return T_EOF
+}
 
-  function parseSpecifiers(allowStringAlias: boolean): { count: number; allType: boolean } | null {
-    let count = 0
-    let allType = true
-    while (true) {
-      if (!nextToken()) return null
-      if (curKind() === T_PUNCT && curCh() === 125) return { count, allType }
-      if (curKind() !== T_IDENT && curKind() !== T_STR) return null
-      if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'type')) {
-        if (!nextToken()) return null
-        if (curKind() === T_PUNCT && (curCh() === 44 || curCh() === 125)) {
-          count++
-          allType = false
-          if (curCh() === 125) return { count, allType }
-          continue
-        }
-        if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'as')) {
-          return null
-        }
-        if (curKind() !== T_IDENT && curKind() !== T_STR) return null
+function scNextPunct(expectedCh: number): boolean {
+  return scNextToken() === T_PUNCT && sc.tokCh === expectedCh
+}
+
+function scReadSpec(): string | null {
+  if (sc.tokKind !== T_STR || sc.tokHasEscape) return null
+  return sc.code.slice(sc.tokStart + 1, sc.tokEnd - 1)
+}
+
+function scParseSpecifiers(allowStringAlias: boolean): number {
+  // Returns -1 on error, otherwise (count << 1) | (allType ? 1 : 0)
+  let count = 0
+  let allType = 1
+  const code = sc.code
+  while (true) {
+    let k = scNextToken()
+    if (k === T_EOF) return -1
+    if (k === T_PUNCT && sc.tokCh === 125) return (count << 1) | allType
+    if (k !== T_IDENT && k !== T_STR) return -1
+    if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'type')) {
+      k = scNextToken()
+      if (k === T_EOF) return -1
+      if (k === T_PUNCT && (sc.tokCh === 44 || sc.tokCh === 125)) {
         count++
-      } else {
-        count++
-        allType = false
+        allType = 0
+        if (sc.tokCh === 125) return (count << 1) | allType
+        continue
       }
-      if (!nextToken()) return null
-      if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'as')) {
-        if (!nextToken()) return null
-        if (curKind() !== T_IDENT && !(allowStringAlias && curKind() === T_STR)) return null
-        if (!nextToken()) return null
+      if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'as')) {
+        return -1
       }
-      if (curKind() === T_PUNCT && curCh() === 125) return { count, allType }
-      if (curKind() === T_PUNCT && curCh() === 44) continue
-      return null
+      if (k !== T_IDENT && k !== T_STR) return -1
+      count++
+    } else {
+      count++
+      allType = 0
     }
+    k = scNextToken()
+    if (k === T_EOF) return -1
+    if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'as')) {
+      k = scNextToken()
+      if (k !== T_IDENT && !(allowStringAlias && k === T_STR)) return -1
+      k = scNextToken()
+      if (k === T_EOF) return -1
+    }
+    if (k === T_PUNCT && sc.tokCh === 125) return (count << 1) | allType
+    if (k === T_PUNCT && sc.tokCh === 44) continue
+    return -1
   }
+}
+
+function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boolean>): boolean {
+  // In JSX/TSX files, fall back to Babel if dynamic import(...) or require(...)
+  // appears anywhere so JSX text apostrophes can never mask a dynamic edge.
+  if (isJsx && JSX_DYNAMIC_RE.test(code)) return false
+
+  const len = code.length
+  let pos = 0
+  if (len >= 2 && code.charCodeAt(0) === 35 && code.charCodeAt(1) === 33) {
+    while (pos < len && code.charCodeAt(pos) !== 10) pos++
+  }
+
+  sc.code = code
+  sc.len = len
+  sc.isJsx = isJsx
+  sc.pos = pos
+  sc.stack.length = 0
+  sc.regexAllowed = true
+  sc.prevWasRBrace = false
+  sc.prevKind = T_EOF
+  sc.prevCh = 0
+  sc.prevStart = 0
+  sc.prevEnd = 0
+  sc.tokKind = T_EOF
+  sc.tokStart = 0
+  sc.tokEnd = 0
+  sc.tokCh = 0
+  sc.tokHasEscape = false
+  sc.syntaxError = false
 
   let reuseCurrent = false
-  while (reuseCurrent || nextToken()) {
+  while (reuseCurrent || scNextToken() !== T_EOF) {
     reuseCurrent = false
-    if (syntaxError) return false
-    if (curKind() !== T_IDENT) continue
+    if (sc.syntaxError) return false
+    if (sc.tokKind !== T_IDENT) continue
 
-    const wlen = tokEnd - tokStart
+    const wlen = sc.tokEnd - sc.tokStart
     // Fast-path length filter: only 'import' (6), 'export' (6), 'require' (7)
     if (wlen !== 6 && wlen !== 7) continue
 
-    const first = code.charCodeAt(tokStart)
-    if (first === 105 /* i */ && isWord(code, tokStart, tokEnd, 'import')) {
-      if (prevKind === T_PUNCT && (prevCh === 46 || prevCh === P_OPT_CHAIN)) continue
-      const depthAtImport = stack.length
-      if (!nextToken(true)) return !syntaxError && stack.length === 0
-      if (curKind() === T_PUNCT && (curCh() === 46 || curCh() === 58 || curCh() === 44 || curCh() === 125 || curCh() === 41 || curCh() === 93 || curCh() === 59 || curCh() === 61)) {
+    const first = code.charCodeAt(sc.tokStart)
+    if (first === 105 /* i */ && wlen === 6 && code.startsWith('import', sc.tokStart)) {
+      if (sc.prevKind === T_PUNCT && (sc.prevCh === 46 || sc.prevCh === P_OPT_CHAIN)) continue
+      const depthAtImport = sc.stack.length
+      let k = scNextToken(true)
+      if (k === T_EOF) return !sc.syntaxError && sc.stack.length === 0
+      if (k === T_PUNCT && (sc.tokCh === 46 || sc.tokCh === 58 || sc.tokCh === 44 || sc.tokCh === 125 || sc.tokCh === 41 || sc.tokCh === 93 || sc.tokCh === 59 || sc.tokCh === 61)) {
         reuseCurrent = true
         continue
       }
-      if (curKind() === T_PUNCT && curCh() === 40) {
-        // Dynamic import(...), TSImportType, or method import() -> Babel fallback
-        return false
-      }
-      if (depthAtImport !== 0) {
-        // Import inside a module/namespace block -> Babel fallback
-        return false
-      }
-      // Side-effect import: `import 'spec'`
-      if (curKind() === T_STR) {
-        const spec = readSpec()
+      if (k === T_PUNCT && sc.tokCh === 40) return false
+      if (depthAtImport !== 0) return false
+      if (k === T_STR) {
+        const spec = scReadSpec()
         if (spec === null) return false
         addEdge(importsMap, spec, false)
         continue
       }
       let isTypeDecl = false
       let haveBindingAfterType = false
-      if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'type')) {
-        if (!nextToken()) return false
-        if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'from')) {
-          // `import type from 'spec'`
-          if (!nextToken(true)) return false
-          const spec = readSpec()
+      if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'type')) {
+        k = scNextToken()
+        if (k === T_EOF) return false
+        if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'from')) {
+          if (scNextToken(true) === T_EOF) return false
+          const spec = scReadSpec()
           if (spec === null) return false
           addEdge(importsMap, spec, false)
           continue
         }
-        if (curKind() === T_PUNCT && curCh() === 61) {
-          // `import type = require('spec')` (binding named `type`)
-          if (!nextToken()) return false
-          if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'require')) {
-            if (!nextToken() || curKind() !== T_PUNCT || curCh() !== 40) return false
-            if (!nextToken(true)) return false
-            const spec = readSpec()
+        if (k === T_PUNCT && sc.tokCh === 61) {
+          k = scNextToken()
+          if (k === T_EOF) return false
+          if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'require')) {
+            if (!scNextPunct(40)) return false
+            if (scNextToken(true) === T_EOF) return false
+            const spec = scReadSpec()
             if (spec === null) return false
-            if (!nextToken() || curKind() !== T_PUNCT || curCh() !== 41) return false
+            if (!scNextPunct(41)) return false
             addEdge(importsMap, spec, false)
             continue
           }
-          if (curKind() === T_IDENT) continue
+          if (k === T_IDENT) continue
           return false
         }
-        if (curKind() === T_PUNCT && curCh() === 44) {
-          // `import type, { ... } from 'spec'`
+        if (k === T_PUNCT && sc.tokCh === 44) {
           haveBindingAfterType = true
         } else {
           isTypeDecl = true
         }
       }
       if (haveBindingAfterType) {
-        // Already consumed default binding `type` and `,`
-        if (!nextToken()) return false
-        if (curKind() === T_PUNCT && curCh() === 42) {
-          if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'as')) return false
-          if (!nextToken() || curKind() !== T_IDENT) return false
-        } else if (curKind() === T_PUNCT && curCh() === 123) {
-          if (!parseSpecifiers(false)) return false
+        k = scNextToken()
+        if (k === T_EOF) return false
+        if (k === T_PUNCT && sc.tokCh === 42) {
+          if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'as')) return false
+          if (scNextToken() !== T_IDENT) return false
+        } else if (k === T_PUNCT && sc.tokCh === 123) {
+          if (scParseSpecifiers(false) < 0) return false
         } else {
           return false
         }
-        if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'from')) return false
-        if (!nextToken(true)) return false
-        const spec = readSpec()
+        if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'from')) return false
+        if (scNextToken(true) === T_EOF) return false
+        const spec = scReadSpec()
         if (spec === null) return false
         addEdge(importsMap, spec, false)
         continue
       }
-      if (curKind() === T_PUNCT && curCh() === 42) {
-        // `import [type] * as ns from 'spec'`
-        if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'as')) return false
-        if (!nextToken() || curKind() !== T_IDENT) return false
-        if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'from')) return false
-        if (!nextToken(true)) return false
-        const spec = readSpec()
+      if (k === T_PUNCT && sc.tokCh === 42) {
+        if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'as')) return false
+        if (scNextToken() !== T_IDENT) return false
+        if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'from')) return false
+        if (scNextToken(true) === T_EOF) return false
+        const spec = scReadSpec()
         if (spec === null) return false
         addEdge(importsMap, spec, isTypeDecl)
         continue
       }
-      if (curKind() === T_PUNCT && curCh() === 123) {
-        // `import [type] { ... } from 'spec'`
-        const parsed = parseSpecifiers(false)
-        if (!parsed) return false
-        if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'from')) return false
-        if (!nextToken(true)) return false
-        const spec = readSpec()
+      if (k === T_PUNCT && sc.tokCh === 123) {
+        const parsed = scParseSpecifiers(false)
+        if (parsed < 0) return false
+        if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'from')) return false
+        if (scNextToken(true) === T_EOF) return false
+        const spec = scReadSpec()
         if (spec === null) return false
-        addEdge(importsMap, spec, isTypeDecl || (parsed.count > 0 && parsed.allType))
+        addEdge(importsMap, spec, isTypeDecl || ((parsed >> 1) > 0 && (parsed & 1) === 1))
         continue
       }
-      if (curKind() === T_IDENT) {
-        // Default import or TS `import [type] x = require('spec')`
-        if (!nextToken()) return false
-        if (curKind() === T_PUNCT && curCh() === 61) {
-          if (!nextToken()) return false
-          if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'require')) {
-            if (!nextToken() || curKind() !== T_PUNCT || curCh() !== 40) return false
-            if (!nextToken(true)) return false
-            const spec = readSpec()
+      if (k === T_IDENT) {
+        k = scNextToken()
+        if (k === T_EOF) return false
+        if (k === T_PUNCT && sc.tokCh === 61) {
+          k = scNextToken()
+          if (k === T_EOF) return false
+          if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'require')) {
+            if (!scNextPunct(40)) return false
+            if (scNextToken(true) === T_EOF) return false
+            const spec = scReadSpec()
             if (spec === null) return false
-            if (!nextToken() || curKind() !== T_PUNCT || curCh() !== 41) return false
+            if (!scNextPunct(41)) return false
             addEdge(importsMap, spec, isTypeDecl)
             continue
           }
-          if (curKind() === T_IDENT) continue
+          if (k === T_IDENT) continue
           return false
         }
-        if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'from')) {
-          if (!nextToken(true)) return false
-          const spec = readSpec()
+        if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'from')) {
+          if (scNextToken(true) === T_EOF) return false
+          const spec = scReadSpec()
           if (spec === null) return false
           addEdge(importsMap, spec, isTypeDecl)
           continue
         }
-        if (curKind() === T_PUNCT && curCh() === 44) {
+        if (k === T_PUNCT && sc.tokCh === 44) {
           if (isTypeDecl) return false
-          if (!nextToken()) return false
-          if (curKind() === T_PUNCT && curCh() === 42) {
-            if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'as')) return false
-            if (!nextToken() || curKind() !== T_IDENT) return false
-          } else if (curKind() === T_PUNCT && curCh() === 123) {
-            if (!parseSpecifiers(false)) return false
+          k = scNextToken()
+          if (k === T_EOF) return false
+          const ch2: number = sc.tokCh
+          if (k === T_PUNCT && ch2 === 42) {
+            if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'as')) return false
+            if (scNextToken() !== T_IDENT) return false
+          } else if (k === T_PUNCT && ch2 === 123) {
+            if (scParseSpecifiers(false) < 0) return false
           } else {
             return false
           }
-          if (!nextToken() || curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'from')) return false
-          if (!nextToken(true)) return false
-          const spec = readSpec()
+          if (scNextToken() !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'from')) return false
+          if (scNextToken(true) === T_EOF) return false
+          const spec = scReadSpec()
           if (spec === null) return false
           addEdge(importsMap, spec, false)
           continue
@@ -864,74 +1022,78 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
       return false
     }
 
-    if (first === 101 /* e */ && isWord(code, tokStart, tokEnd, 'export')) {
-      if (prevKind === T_PUNCT && (prevCh === 46 || prevCh === P_OPT_CHAIN)) continue
-      const depthAtExport = stack.length
-      if (!nextToken()) return !syntaxError && stack.length === 0
-      if (curKind() === T_PUNCT && (curCh() === 58 || curCh() === 44 || curCh() === 125 || curCh() === 41 || curCh() === 93 || curCh() === 59 || curCh() === 61)) {
+    if (first === 101 /* e */ && wlen === 6 && code.startsWith('export', sc.tokStart)) {
+      if (sc.prevKind === T_PUNCT && (sc.prevCh === 46 || sc.prevCh === P_OPT_CHAIN)) continue
+      const depthAtExport = sc.stack.length
+      let k = scNextToken()
+      if (k === T_EOF) return !sc.syntaxError && sc.stack.length === 0
+      if (k === T_PUNCT && (sc.tokCh === 58 || sc.tokCh === 44 || sc.tokCh === 125 || sc.tokCh === 41 || sc.tokCh === 93 || sc.tokCh === 59 || sc.tokCh === 61)) {
         reuseCurrent = true
         continue
       }
       if (depthAtExport !== 0) {
-        if ((curKind() === T_PUNCT && (curCh() === 123 || curCh() === 42)) ||
-            (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'type'))) {
+        if ((k === T_PUNCT && (sc.tokCh === 123 || sc.tokCh === 42)) ||
+            (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'type'))) {
           return false
         }
         reuseCurrent = true
         continue
       }
       let isTypeDecl = false
-      if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'type')) {
-        if (!nextToken()) return !syntaxError && stack.length === 0
-        if (curKind() === T_PUNCT && (curCh() === 123 || curCh() === 42)) {
+      if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'type')) {
+        k = scNextToken()
+        if (k === T_EOF) return !sc.syntaxError && sc.stack.length === 0
+        if (k === T_PUNCT && (sc.tokCh === 123 || sc.tokCh === 42)) {
           isTypeDecl = true
         } else {
           reuseCurrent = true
           continue
         }
       }
-      if (curKind() === T_PUNCT && curCh() === 42) {
-        // `export [type] * [as ns] from 'spec'`
-        if (!nextToken()) return false
-        if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'as')) {
-          if (!nextToken() || (curKind() !== T_IDENT && curKind() !== T_STR)) return false
-          if (!nextToken()) return false
+      if (k === T_PUNCT && sc.tokCh === 42) {
+        k = scNextToken()
+        if (k === T_EOF) return false
+        if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'as')) {
+          k = scNextToken()
+          if (k !== T_IDENT && k !== T_STR) return false
+          k = scNextToken()
+          if (k === T_EOF) return false
         }
-        if (curKind() !== T_IDENT || !isWord(code, tokStart, tokEnd, 'from')) return false
-        if (!nextToken(true)) return false
-        const spec = readSpec()
+        if (k !== T_IDENT || !isWord(code, sc.tokStart, sc.tokEnd, 'from')) return false
+        if (scNextToken(true) === T_EOF) return false
+        const spec = scReadSpec()
         if (spec === null) return false
         addEdge(importsMap, spec, isTypeDecl)
         continue
       }
-      if (curKind() === T_PUNCT && curCh() === 123) {
-        // `export [type] { ... } [from 'spec']`
-        const parsed = parseSpecifiers(true)
-        if (!parsed) return false
-        if (!nextToken()) return !syntaxError && stack.length === 0
-        if (curKind() === T_IDENT && isWord(code, tokStart, tokEnd, 'from')) {
-          if (!nextToken(true)) return false
-          const spec = readSpec()
+      if (k === T_PUNCT && sc.tokCh === 123) {
+        const parsed = scParseSpecifiers(true)
+        if (parsed < 0) return false
+        k = scNextToken()
+        if (k === T_EOF) return !sc.syntaxError && sc.stack.length === 0
+        if (k === T_IDENT && isWord(code, sc.tokStart, sc.tokEnd, 'from')) {
+          if (scNextToken(true) === T_EOF) return false
+          const spec = scReadSpec()
           if (spec === null) return false
-          addEdge(importsMap, spec, isTypeDecl || (parsed.count > 0 && parsed.allType))
+          addEdge(importsMap, spec, isTypeDecl || ((parsed >> 1) > 0 && (parsed & 1) === 1))
           continue
         }
         reuseCurrent = true
         continue
       }
-      // `export const/function/class/default/import/...` — reprocess next token
       reuseCurrent = true
       continue
     }
 
-    if (first === 114 /* r */ && isWord(code, tokStart, tokEnd, 'require')) {
-      if (prevKind === T_PUNCT && (prevCh === 46 || prevCh === P_OPT_CHAIN)) continue
-      const savedPrevKind = prevKind
-      const savedPrevCh = prevCh
-      const savedPrevStart = prevStart
-      const savedPrevEnd = prevEnd
-      if (!nextToken()) return !syntaxError && stack.length === 0
-      if (curKind() !== T_PUNCT || curCh() !== 40) {
+    if (first === 114 /* r */ && wlen === 7 && code.startsWith('require', sc.tokStart)) {
+      if (sc.prevKind === T_PUNCT && (sc.prevCh === 46 || sc.prevCh === P_OPT_CHAIN)) continue
+      const savedPrevKind = sc.prevKind
+      const savedPrevCh = sc.prevCh
+      const savedPrevStart = sc.prevStart
+      const savedPrevEnd = sc.prevEnd
+      const k = scNextToken()
+      if (k === T_EOF) return !sc.syntaxError && sc.stack.length === 0
+      if (k !== T_PUNCT || sc.tokCh !== 40) {
         reuseCurrent = true
         continue
       }
@@ -951,15 +1113,19 @@ function scanJsImports(code: string, isJsx: boolean, importsMap: Map<string, boo
           isWord(code, savedPrevStart, savedPrevEnd, 'yield')
         ))
       if (!clearExprPos) return false
-      if (!nextToken(true)) return false
-      const spec = readSpec()
+      if (scNextToken(true) === T_EOF) return false
+      const spec = scReadSpec()
       if (spec === null) return false
-      if (!nextToken() || curKind() !== T_PUNCT || curCh() !== 41) return false
+      if (!scNextPunct(41)) return false
       addEdge(importsMap, spec, false)
     }
   }
 
-  return !syntaxError && stack.length === 0
+  return !sc.syntaxError && sc.stack.length === 0
+}
+
+function finalizeSpecs(importsMap: Map<string, boolean>): string[] {
+  return importsMap.size === 0 ? EMPTY_SPECS : [...importsMap.keys()]
 }
 
 function extractEdges(file: string, text: string, strictParse: boolean, needSignatures: boolean): Edges {
@@ -977,21 +1143,22 @@ function extractEdges(file: string, text: string, strictParse: boolean, needSign
     }
   }
   if (kindIdx === 1) {
-    const edges: Edges = { imports: new Map(), uncertain: false, signatures: [] }
-    scanCss(text, edges.imports)
+    const imports = new Map<string, boolean>()
+    scanCss(text, imports)
+    const edges: Edges = { imports, importSpecs: finalizeSpecs(imports), uncertain: false, signatures: [] }
     if (cacheable) setCachedEdges(bucketIdx, text, edges)
     return edges
   }
   if (!strictParse && kindIdx !== 0) {
     const importsMap = new Map<string, boolean>()
-    if (scanJsImports(text, jsxFile.test(file), importsMap)) {
-      const edges: Edges = { imports: importsMap, uncertain: false, signatures: [] }
+    if (scanJsImports(text, isJsxFile(file), importsMap)) {
+      const edges: Edges = { imports: importsMap, importSpecs: finalizeSpecs(importsMap), uncertain: false, signatures: [] }
       if (cacheable) setCachedEdges(bucketIdx, text, edges)
       return edges
     }
   }
 
-  const edges: Edges = { imports: new Map(), uncertain: false, signatures: [] }
+  const edges: Edges = { imports: new Map(), importSpecs: EMPTY_SPECS, uncertain: false, signatures: [] }
   const add = (spec: string, typeOnly = false) => addEdge(edges.imports, spec, typeOnly)
 
   const parseWithBabel = (code: string, path: string, isVueFile: boolean) => {
@@ -1043,7 +1210,7 @@ function extractEdges(file: string, text: string, strictParse: boolean, needSign
       if (block?.src) add(block.src)
       if (block?.content) {
         const scriptPath = file + '.' + (block.lang ?? 'js')
-        if (strictParse || !scanJsImports(block.content, jsxFile.test(scriptPath), edges.imports)) {
+        if (strictParse || !scanJsImports(block.content, isJsxFile(scriptPath), edges.imports)) {
           parseWithBabel(block.content, scriptPath, true)
         }
       }
@@ -1056,6 +1223,7 @@ function extractEdges(file: string, text: string, strictParse: boolean, needSign
     parseWithBabel(text, file, false)
   }
 
+  edges.importSpecs = finalizeSpecs(edges.imports)
   if (cacheable) setCachedEdges(bucketIdx, text, edges)
   return edges
 }
@@ -1129,6 +1297,7 @@ function extractObjectVersion(source: string, objStart: number): { version: stri
               i++
             }
             const raw = source.slice(vStart, i)
+            i++
             if (!vEscaped) version = raw
             else {
               try { version = JSON.parse('"' + raw + '"') } catch { version = undefined }
@@ -1147,10 +1316,50 @@ function extractObjectVersion(source: string, objStart: number): { version: stri
   return { version, truncated: depth !== 0 }
 }
 
-function scanNpmToolEntries(source: string, name: string): { entries: Map<string, string | undefined>; ambiguous: boolean } {
+function hasTopLevelDependencies(source: string): boolean {
+  let i = 0
+  const len = source.length
+  while (i < len && source.charCodeAt(i) <= 32) i++
+  if (i >= len || source.charCodeAt(i) !== 123) return false
+  i++
+  let depth = 1
+  while (i < len && depth > 0) {
+    const ch = source.charCodeAt(i)
+    if (ch === 34) {
+      const start = i + 1
+      let escaped = false
+      i++
+      while (i < len) {
+        const c = source.charCodeAt(i)
+        if (c === 92) { escaped = true; i += 2; continue }
+        if (c === 34) break
+        i++
+      }
+      const key = depth === 1 && !escaped ? source.slice(start, i) : ''
+      i++
+      if (depth === 1 && key === 'dependencies') {
+        while (i < len && source.charCodeAt(i) <= 32) i++
+        if (source.charCodeAt(i) === 58) return true
+      }
+      continue
+    }
+    if (ch === 123 || ch === 91) depth++
+    else if (ch === 125 || ch === 93) depth--
+    i++
+  }
+  return false
+}
+
+const npmLockCache = new Map<string, {
+  packagesStart: number
+  hasDepsKey: boolean | undefined
+  tools: Map<string, Map<string, string | undefined>>
+}>()
+
+function scanNpmToolEntries(source: string, name: string, startPos = 0): { entries: Map<string, string | undefined>; ambiguous: boolean } {
   const entries = new Map<string, string | undefined>()
   const needle = 'node_modules/' + name + '"'
-  let pos = 0
+  let pos = startPos
   while ((pos = source.indexOf(needle, pos)) !== -1) {
     const prev = pos > 0 ? source.charCodeAt(pos - 1) : 0
     if (prev === 34 || prev === 47) {
@@ -1230,8 +1439,6 @@ function createLock(dir: string, dirRel: string, file: string): Lock {
       return parsedJson
     }
     const useTargetedScan = source.length >= 32768 && hasPackagesObject(source)
-    let hasDepsKey: boolean | undefined
-    const toolCache = new Map<string, Map<string, string | undefined>>()
     const keyFor = (pkg: Package, name: string) => {
       const pkgRel = pkg.path === '.' ? '' : pkg.path
       const fromLock = !dirRel ? pkgRel : pkgRel === dirRel ? '' : pkgRel.slice(dirRel.length + 1)
@@ -1243,21 +1450,33 @@ function createLock(dir: string, dirRel: string, file: string): Lock {
       return (doc.packages?.[keyFor(pkg, name)] ?? doc.packages?.['node_modules/' + name] ?? doc.dependencies?.[name])?.version
     }
     if (!useTargetedScan) return fullLookup
+    let lockState = npmLockCache.get(source)
+    if (!lockState) {
+      if (npmLockCache.size >= 8) npmLockCache.clear()
+      const pkgPos = source.indexOf('"packages"')
+      lockState = {
+        packagesStart: pkgPos >= 0 ? pkgPos : 0,
+        hasDepsKey: undefined,
+        tools: new Map(),
+      }
+      npmLockCache.set(source, lockState)
+    }
+    const state = lockState
     return (pkg, name) => {
       if (parsedJson !== undefined) return fullLookup(pkg, name)
-      let entries = toolCache.get(name)
+      let entries = state.tools.get(name)
       if (!entries) {
-        const scanned = scanNpmToolEntries(source, name)
+        const scanned = scanNpmToolEntries(source, name, state.packagesStart)
         if (scanned.ambiguous) return fullLookup(pkg, name)
         entries = scanned.entries
-        toolCache.set(name, entries)
+        state.tools.set(name, entries)
       }
       const scoped = keyFor(pkg, name)
       if (entries.has(scoped)) return entries.get(scoped)
       const hoisted = 'node_modules/' + name
       if (entries.has(hoisted)) return entries.get(hoisted)
-      hasDepsKey ??= source.includes('"dependencies"')
-      if (hasDepsKey) return fullLookup(pkg, name)
+      state.hasDepsKey ??= hasTopLevelDependencies(source)
+      if (state.hasDepsKey) return fullLookup(pkg, name)
       return undefined
     }
   }
@@ -1506,10 +1725,13 @@ function createFastAliases(
 
 // Fast single-pass discovery for full impact analysis: avoids sorting hundreds
 // of untouched module filenames during traversal, defers lockfile resolution
-// until affected packages are known, and records tsconfig/jsconfig locations.
+// until affected packages are known, records owning package per module directly,
+// and records tsconfig/jsconfig locations.
 function discoverForImpact(checkout: string): {
   packages: Package[]
   modules: Set<string>
+  moduleFiles: string[]
+  moduleOwners: Package[]
   configDirs: Set<string>
   pkgLocks: Map<Package, Lock>
   pkgRawImports: Map<Package, unknown>
@@ -1517,6 +1739,8 @@ function discoverForImpact(checkout: string): {
   const root = realpathSync(checkout)
   const packages: Package[] = []
   const modules = new Set<string>()
+  const moduleFiles: string[] = []
+  const moduleOwners: Package[] = []
   const configDirs = new Set<string>()
   const pkgLocks = new Map<Package, Lock>()
   const pkgRawImports = new Map<Package, unknown>()
@@ -1545,16 +1769,25 @@ function discoverForImpact(checkout: string): {
         }
       } else if (e.isFile()) {
         files.push(name)
-        if (name === 'package.json') hasPackage = true
-        else if (name === 'index.html') hasIndexHtml = true
-        else if (name === 'tsconfig.json' || name === 'jsconfig.json') configDirs.add(dirRel || '.')
-        if (histoireRe.test(name) && (config === undefined || compareNames(name, config) < 0)) {
-          config = name
-        }
-        const prio = lockPriority.get(name)
-        if (prio !== undefined && prio < bestPrio) {
-          bestPrio = prio
-          local = name
+        const c0 = name.charCodeAt(0)
+        if (c0 === 112 /* p */) {
+          if (name === 'package.json') hasPackage = true
+          else if (name === 'package-lock.json' || name === 'pnpm-lock.yaml') {
+            const prio = lockPriority.get(name)!
+            if (prio < bestPrio) { bestPrio = prio; local = name }
+          }
+        } else if (c0 === 105 /* i */ && name === 'index.html') {
+          hasIndexHtml = true
+        } else if ((c0 === 116 /* t */ && name === 'tsconfig.json') || (c0 === 106 /* j */ && name === 'jsconfig.json')) {
+          configDirs.add(dirRel || '.')
+        } else if (c0 === 104 /* h */ && name.startsWith('histoire.config.') && histoireRe.test(name)) {
+          if (config === undefined || compareNames(name, config) < 0) config = name
+        } else if (c0 === 98 || c0 === 121 || c0 === 110 /* b/y/n */) {
+          const prio = lockPriority.get(name)
+          if (prio !== undefined && prio < bestPrio) {
+            bestPrio = prio
+            local = name
+          }
         }
       }
     }
@@ -1630,16 +1863,21 @@ function discoverForImpact(checkout: string): {
       if (instructionNames.has(name)) owner.instructions.push(ownerPrefix + name)
       const lastDot = name.lastIndexOf('.')
       if (lastDot !== -1) {
-        const ext = name.slice(lastDot + 1)
-        if (moduleExts.has(ext)) modules.add(dirPrefix + name)
+        const kind = classifyExt(name, lastDot)
+        if (kind !== 0) {
+          const relPath = dirPrefix + name
+          modules.add(relPath)
+          moduleFiles.push(relPath)
+          moduleOwners.push(owner)
+        }
         const hasMultiDot = name.indexOf('.') !== lastDot
         if (hasMultiDot) {
           if (testFileRe.test(name)) owner.tests.push(ownerPrefix + name)
           if (storyRe.test(name)) owner.stories.push(ownerPrefix + name)
-          else if ((ext === 'tsx' || ext === 'jsx' || ext === 'vue') && !testDotRe.test(name)) {
+          else if (kind === 2 && !testDotRe.test(name)) {
             owner.components.push(ownerPrefix + name)
           }
-        } else if (ext === 'tsx' || ext === 'jsx' || ext === 'vue') {
+        } else if (kind === 2) {
           owner.components.push(ownerPrefix + name)
         }
       }
@@ -1653,7 +1891,7 @@ function discoverForImpact(checkout: string): {
   }
 
   visit(root, '', '')
-  return { packages, modules, configDirs, pkgLocks, pkgRawImports }
+  return { packages, modules, moduleFiles, moduleOwners, configDirs, pkgLocks, pkgRawImports }
 }
 
 // Fast manifest-only discovery for validateOnly mode: finds every package.json
@@ -1738,7 +1976,7 @@ function collectModules(checkout: string): Set<string> {
         }
       } else if (entry.isFile()) {
         const dot = name.lastIndexOf('.')
-        if (dot !== -1 && moduleExts.has(name.slice(dot + 1))) {
+        if (dot !== -1 && classifyExt(name, dot) !== 0) {
           result.add(prefix + name)
         }
       }
@@ -1819,11 +2057,17 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
   const {scope,validateOnly} = input
   const stories = scope.kind==='story'
   const changed = new Set(input.changes ?? scope.paths)
+  const basePrefix = base.endsWith('/') ? base : base + '/'
+  const resultPrefix = result ? (result.endsWith('/') ? result : result + '/') : ''
 
   let packages: Package[]
   let hasBase: (file: string) => boolean
   let hasAfter: (file: string) => boolean
-  let files: Iterable<string>
+  let exists: (file: string) => boolean
+  let fastModuleSet: Set<string> | undefined
+  let fileList: string[]
+  let baseFileCount = 0
+  let fileOwners: (Package | undefined)[] | undefined
   let configDirs: Set<string>
   let pkgLocks: Map<Package, Lock> | undefined
   let pkgRawImports: Map<Package, unknown>
@@ -1835,36 +2079,86 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
     pkgRawImports = found.pkgRawImports
     hasBase = makeFileChecker(found.root)
     hasAfter = result ? makeFileChecker(realpathSync(result)) : hasBase
+    exists = result ? (file: string) => hasAfter(file) || hasBase(file) : hasBase
     const filtered: string[] = []
     for (const file of changed) {
       if (sourceFile.test(file)) filtered.push(file)
     }
-    files = filtered
+    fileList = filtered
   } else {
     const discovered = discoverForImpact(base)
-    const afterSet = result ? collectModules(result) : undefined
     packages = discovered.packages.sort((a, b) => b.path.length - a.path.length)
     configDirs = discovered.configDirs
     pkgLocks = discovered.pkgLocks
     pkgRawImports = discovered.pkgRawImports
     const modules = discovered.modules
-    const after = afterSet ?? modules
+    fileList = discovered.moduleFiles
+    baseFileCount = fileList.length
+    fileOwners = discovered.moduleOwners
     hasBase = (file: string) => modules.has(file)
-    hasAfter = (file: string) => after.has(file)
-    if (after === modules) {
-      files = modules
+
+    if (!result) {
+      hasAfter = hasBase
+      exists = hasBase
+      fastModuleSet = modules
+    } else if (input.changes !== undefined) {
+      // Explicit delta list: only paths in `input.changes` can be added or removed in `result`.
+      let addedOnly: string[] | undefined
+      let addedSet: Set<string> | undefined
+      let deletedSet: Set<string> | undefined
+      for (let i = 0; i < input.changes.length; i++) {
+        const rel = input.changes[i]
+        if (!isIndexedPath(rel)) continue
+        let isFile = false
+        try { isFile = lstatSync(resultPrefix + rel).isFile() } catch { isFile = false }
+        if (isFile) {
+          if (!modules.has(rel)) {
+            (addedOnly ??= []).push(rel);
+            (addedSet ??= new Set()).add(rel)
+          }
+        } else if (modules.has(rel)) {
+          (deletedSet ??= new Set()).add(rel)
+        }
+      }
+      if (!addedSet && !deletedSet) {
+        hasAfter = hasBase
+        exists = hasBase
+        fastModuleSet = modules
+      } else {
+        const aSet = addedSet
+        const dSet = deletedSet
+        hasAfter = (file: string) => (dSet ? !dSet.has(file) : true) && (modules.has(file) || (aSet ? aSet.has(file) : false))
+        if (aSet) {
+          exists = (file: string) => modules.has(file) || aSet.has(file)
+        } else {
+          exists = hasBase
+          fastModuleSet = modules
+        }
+        if (addedOnly) {
+          if (addedOnly.length > 1) addedOnly.sort(comparePathSegments)
+          for (let i = 0; i < addedOnly.length; i++) {
+            fileList.push(addedOnly[i])
+            fileOwners.push(undefined)
+          }
+        }
+      }
     } else {
+      const after = collectModules(result)
+      hasAfter = (file: string) => after.has(file)
       const addedOnly: string[] = []
       for (const file of after) {
         if (!modules.has(file)) addedOnly.push(file)
       }
       if (addedOnly.length === 0) {
-        files = modules
+        exists = hasBase
+        fastModuleSet = modules
       } else {
+        exists = (file: string) => modules.has(file) || after.has(file)
         if (addedOnly.length > 1) addedOnly.sort(comparePathSegments)
-        const all: string[] = [...modules]
-        for (let i = 0; i < addedOnly.length; i++) all.push(addedOnly[i])
-        files = all
+        for (let i = 0; i < addedOnly.length; i++) {
+          fileList.push(addedOnly[i])
+          fileOwners.push(undefined)
+        }
       }
     }
   }
@@ -1908,49 +2202,50 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
     return found
   }
   const ancestorsOf = new Map<Package, Package[]>()
+  const leafPkgPrefix = new Map<Package, string>()
   for (let i = 0; i < packages.length; i++) {
     const pkg = packages[i]
     const list: Package[] = []
+    let hasChild = false
     for (let j = 0; j < packages.length; j++) {
       if (inPath(pkg.path, packages[j].path)) list.push(packages[j])
+      if (i !== j && inPath(packages[j].path, pkg.path)) hasChild = true
     }
     ancestorsOf.set(pkg, list)
+    if (!hasChild && pkg.path !== '.') leafPkgPrefix.set(pkg, pkg.path + '/')
   }
 
   const warnings = new Set<string>()
   const errors = new Set<string>()
-  const consumers = new Map<string,Set<string>>()
+  const consumers = new Map<string, string[]>()
   const touched = new Set<Package>()
   for (const file of changed) touched.add(owner(file))
-  const exists = (file:string) => hasAfter(file) || hasBase(file)
   const resolveCache = new Map<string, string | undefined>()
   const resolveAlias = createFastAliases(base, packages, exists, resolveCache, configDirs, pkgRawImports)
   const unresolved = new Map<string,Set<string>>()
-  const basePrefix = base.endsWith('/') ? base : base + '/'
-  const resultPrefix = result ? (result.endsWith('/') ? result : result + '/') : ''
   let dependencyChange = false
 
-  for (const file of files) {
-    const pkg = owner(file)
+  for (let fi = 0; fi < fileList.length; fi++) {
+    const file = fileList[fi]
+    const pkg = fileOwners?.[fi] ?? owner(file)
     if (stories && !touched.has(pkg)) continue
-    const problem = (detail:string) => errors.add(file+' ('+pkg.name+'): '+detail)
     const edited = !!(result && changed.has(file))
-    const inBase = hasBase(file)
-    const inAfter = hasAfter(file)
+    const inBase = fi < baseFileCount ? true : hasBase(file)
+    const inAfter = edited ? hasAfter(file) : inBase
     let baseText: string | undefined
     let afterText: string | undefined
     if (edited && scope.story) {
-      if (!inBase || !inAfter) problem('A named grant requires an existing story file')
+      if (!inBase || !inAfter) errors.add(file+' ('+pkg.name+'): A named grant requires an existing story file')
       else {
         baseText = readFileSync(basePrefix + file, 'utf8')
         afterText = readFileSync(resultPrefix + file, 'utf8')
         try {
           checkStory(baseText, afterText, file, scope.story)
-        } catch (error) { problem(String(error)) }
+        } catch (error) { errors.add(file+' ('+pkg.name+'): '+String(error)) }
       }
     }
     if (edited && !inAfter && !inBase) {
-      problem('Unresolved package ownership')
+      errors.add(file+' ('+pkg.name+'): Unresolved package ownership')
       continue
     }
     let old: Edges = EMPTY_EDGES
@@ -1970,7 +2265,7 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
         current = old
       }
     } catch {
-      if (edited) problem('Cannot establish dependency boundaries. Review the module syntax.')
+      if (edited) errors.add(file+' ('+pkg.name+'): Cannot establish dependency boundaries. Review the module syntax.')
       else if (touched.has(pkg)) warnings.add('Check all of '+pkg.path+' because '+file+' could not be parsed')
       continue
     }
@@ -1979,22 +2274,25 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
       warnings.add('Review the changed public interface in '+file+' with its consumers')
     if (current.uncertain && touched.has(pkg)) warnings.add('Dynamic dependency in '+file)
 
-    let specs: Iterable<string>
+    let specs: string[]
     if (!edited || old.imports.size === 0) {
-      specs = current.imports.keys()
+      specs = current.importSpecs
     } else if (current.imports.size === 0) {
-      specs = old.imports.keys()
+      specs = old.importSpecs
     } else {
-      const union = new Set<string>(old.imports.keys())
-      for (const s of current.imports.keys()) union.add(s)
-      specs = union
+      const union = new Set<string>(old.importSpecs)
+      for (let k = 0; k < current.importSpecs.length; k++) union.add(current.importSpecs[k])
+      specs = [...union]
     }
+    if (specs.length === 0) continue
 
     const pkgDepInfo = pkgDeps.get(pkg)!
     const pkgAncestors = ancestorsOf.get(pkg)!
+    const leafPrefix = leafPkgPrefix.get(pkg)
     let fileDir: string | undefined
 
-    for (const spec of specs) {
+    for (let si = 0; si < specs.length; si++) {
+      const spec = specs[si]
       const added = edited && (!old.imports.has(spec) || (current.imports.get(spec) === true && !old.imports.get(spec)))
       let target = pkg
       let referenced:string | undefined
@@ -2003,11 +2301,11 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
         fileDir ??= fastDirname(file)
         path = joinRelative(fileDir,spec)
         if (path === '..' || path.startsWith('../')) {
-          if (added) problem('Import escapes the repository: '+spec)
+          if (added) errors.add(file+' ('+pkg.name+'): Import escapes the repository: '+spec)
           continue
         }
-        target = owner(path)
-        referenced = fastResolveFile(path, exists, resolveCache)
+        target = leafPrefix !== undefined && path.startsWith(leafPrefix) ? pkg : owner(path)
+        referenced = fastResolveFile(path, exists, resolveCache, fastModuleSet)
         if (!referenced && changed.has(path)) referenced = path
         if (!referenced && added) warnings.add('Unresolved local dependency '+spec+' in '+file)
       } else {
@@ -2024,12 +2322,13 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
           name = firstSlash === -1 ? spec : spec.slice(0, firstSlash)
         }
         const matched = packagesByName.get(name) ?? EMPTY_PKGS
-        if (matched.length > 1 && added) problem('Ambiguous package '+name)
-        const external = (!isScoped && isBuiltin(spec)) || pkgDepInfo.deps.has(name) || pkgDepInfo.dev.has(name)
-        if (matched.length === 1 && matched[0] !== pkg) target = matched[0]
-        else {
+        if (matched.length > 1 && added) errors.add(file+' ('+pkg.name+'): Ambiguous package '+name)
+        if (matched.length === 1 && matched[0] !== pkg) {
+          target = matched[0]
+        } else {
+          const external = (!isScoped && isBuiltinCached(spec)) || pkgDepInfo.deps.has(name) || pkgDepInfo.dev.has(name)
           referenced = path = resolveAlias(file,spec,pkg)
-          if (path) target = owner(path)
+          if (path) target = leafPrefix !== undefined && path.startsWith(leafPrefix) ? pkg : owner(path)
           else if (added && !external && !matched.length) warnings.add('Unresolved import or alias '+spec+' in '+file)
           else if (!external && !pkgAncestors.some(p => {
             const d = pkgDeps.get(p)!
@@ -2041,18 +2340,18 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
           }
         }
         if (added && !fixture.test(file) && pkgDepInfo.dev.has(name) && !pkgDepInfo.deps.has(name))
-          problem('Production imports development dependency '+name)
+          errors.add(file+' ('+pkg.name+'): Production imports development dependency '+name)
       }
       if (added) {
-        try { checkEdge(file,spec,pkg,target,pkgDepInfo.deps,path) } catch (error) { problem(String(error)) }
+        try { checkEdge(file,spec,pkg,target,pkgDepInfo.deps,path) } catch (error) { errors.add(file+' ('+pkg.name+'): '+String(error)) }
         if (target !== pkg) dependencyChange = true
       }
       if (!validateOnly) {
         const key = referenced ?? (target !== pkg ? target.path : null)
         if (key) {
           let bucket = consumers.get(key)
-          if (!bucket) { bucket = new Set(); consumers.set(key, bucket) }
-          bucket.add(file)
+          if (!bucket) { bucket = [file]; consumers.set(key, bucket) }
+          else bucket.push(file)
         }
       }
     }
@@ -2065,8 +2364,9 @@ export async function analyze(base:string, result:string | undefined, input:Inpu
   for (const path of pending) {
     const list = consumers.get(path)
     if (!list) continue
-    for (const file of list) {
-      if (changed.has(file)) continue
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i]
+      if (changed.has(file) || found.has(file)) continue
       found.add(file)
       pending.add(file)
       const pkg = owner(file)

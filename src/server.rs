@@ -17,7 +17,10 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tower::ServiceExt;
@@ -36,6 +39,12 @@ static PROTOCOL_HEADER_NAME: header::HeaderName =
     header::HeaderName::from_static("x-design-protocol");
 static RELEASE_HEADER: HeaderValue = HeaderValue::from_static(env!("CARGO_PKG_VERSION"));
 static JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/json");
+static IMMUTABLE_CACHE_CONTROL: HeaderValue =
+    HeaderValue::from_static("public, max-age=3600, immutable");
+static BRIDGE_JS_BYTES: &[u8] = include_bytes!("../adapters/explorers/bridge.js");
+static BRIDGE_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/javascript");
+static BRIDGE_CONTENT_LENGTH: LazyLock<HeaderValue> =
+    LazyLock::new(|| HeaderValue::from(BRIDGE_JS_BYTES.len()));
 
 #[derive(Clone)]
 struct ServerState {
@@ -70,7 +79,7 @@ struct FileId {
 
 struct BlobEntry {
     bytes: Bytes,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
 struct PathEntry {
@@ -78,7 +87,7 @@ struct PathEntry {
     content_type: &'static str,
     content_length: HeaderValue,
     immutable: bool,
-    last_used: u64,
+    last_used: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -95,7 +104,6 @@ struct PreviewCacheInner {
     blobs: HashMap<FileId, BlobEntry>,
     total_bytes: usize,
     entry_count: usize,
-    tick: u64,
 }
 
 impl PreviewCacheInner {
@@ -103,7 +111,7 @@ impl PreviewCacheInner {
         let Some(&evict_id) = self
             .blobs
             .iter()
-            .min_by_key(|(_, blob)| blob.last_used)
+            .min_by_key(|(_, blob)| blob.last_used.load(Ordering::Relaxed))
             .map(|(id, _)| id)
         else {
             return false;
@@ -125,9 +133,9 @@ impl PreviewCacheInner {
             .entries
             .iter()
             .flat_map(|(attempt, paths)| {
-                paths
-                    .iter()
-                    .map(move |(path, entry)| (entry.last_used, attempt, path))
+                paths.iter().map(move |(path, entry)| {
+                    (entry.last_used.load(Ordering::Relaxed), attempt, path)
+                })
             })
             .min_by_key(|(last_used, _, _)| *last_used)
             .map(|(_, attempt, path)| (attempt.clone(), path.clone()));
@@ -180,7 +188,8 @@ struct PreviewCache {
     max_bytes: usize,
     max_file_bytes: usize,
     max_entries: usize,
-    inner: Mutex<PreviewCacheInner>,
+    tick: AtomicU64,
+    inner: RwLock<PreviewCacheInner>,
 }
 
 impl Default for PreviewCache {
@@ -199,31 +208,28 @@ impl PreviewCache {
             max_bytes,
             max_file_bytes,
             max_entries,
-            inner: Mutex::new(PreviewCacheInner::default()),
+            tick: AtomicU64::new(0),
+            inner: RwLock::new(PreviewCacheInner::default()),
         }
     }
 
+    #[inline]
+    fn next_tick(&self) -> u64 {
+        self.tick.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn get_cached(&self, attempt: &str, req_path: &str) -> Option<CachedPreview> {
-        let inner = &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (file_id, content_type, content_length, immutable) = {
-            let entry = inner.entries.get_mut(attempt)?.get_mut(req_path)?;
-            inner.tick += 1;
-            entry.last_used = inner.tick;
-            (
-                entry.file_id,
-                entry.content_type,
-                entry.content_length.clone(),
-                entry.immutable,
-            )
-        };
-        let tick = inner.tick;
-        let blob = inner.blobs.get_mut(&file_id)?;
-        blob.last_used = tick;
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.entries.get(attempt)?.get(req_path)?;
+        let blob = inner.blobs.get(&entry.file_id)?;
+        let tick = self.next_tick();
+        entry.last_used.store(tick, Ordering::Relaxed);
+        blob.last_used.store(tick, Ordering::Relaxed);
         Some(CachedPreview {
             bytes: blob.bytes.clone(),
-            content_type,
-            content_length,
-            immutable,
+            content_type: entry.content_type,
+            content_length: entry.content_length.clone(),
+            immutable: entry.immutable,
         })
     }
 
@@ -235,14 +241,23 @@ impl PreviewCache {
         content_type: &'static str,
         immutable: bool,
     ) -> Option<CachedPreview> {
-        let inner = &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Fast check under shared read lock so brand-new blobs skip taking a write lock here.
+        if !self
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .blobs
+            .contains_key(&file_id)
+        {
+            return None;
+        }
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let tick = self.next_tick();
         let bytes = {
-            let blob = inner.blobs.get_mut(&file_id)?;
-            inner.tick += 1;
-            blob.last_used = inner.tick;
+            let blob = inner.blobs.get(&file_id)?;
+            blob.last_used.store(tick, Ordering::Relaxed);
             blob.bytes.clone()
         };
-        let tick = inner.tick;
         let content_length = HeaderValue::from(bytes.len());
         inner.insert_path_entry(
             attempt,
@@ -252,7 +267,7 @@ impl PreviewCache {
                 content_type,
                 content_length: content_length.clone(),
                 immutable,
-                last_used: tick,
+                last_used: AtomicU64::new(tick),
             },
             self.max_entries,
         );
@@ -273,12 +288,11 @@ impl PreviewCache {
         content_type: &'static str,
         immutable: bool,
     ) -> CachedPreview {
-        let inner = &mut *self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.tick += 1;
-        let tick = inner.tick;
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let tick = self.next_tick();
 
-        let bytes = if let Some(existing) = inner.blobs.get_mut(&file_id) {
-            existing.last_used = tick;
+        let bytes = if let Some(existing) = inner.blobs.get(&file_id) {
+            existing.last_used.store(tick, Ordering::Relaxed);
             existing.bytes.clone()
         } else {
             let new_len = bytes.len();
@@ -294,7 +308,7 @@ impl PreviewCache {
                 file_id,
                 BlobEntry {
                     bytes: bytes.clone(),
-                    last_used: tick,
+                    last_used: AtomicU64::new(tick),
                 },
             );
             bytes
@@ -309,7 +323,7 @@ impl PreviewCache {
                 content_type,
                 content_length: content_length.clone(),
                 immutable,
-                last_used: tick,
+                last_used: AtomicU64::new(tick),
             },
             self.max_entries,
         );
@@ -331,17 +345,28 @@ impl PreviewCache {
         let is_html = content_type == "text/html";
         let immutable = req_path.starts_with("/assets/") || req_path.starts_with("/__vendor/");
 
-        let canonical_base = fs::canonicalize(base).ok()?;
         let candidate = base.join(&rel_path);
-        let canonical_file = fs::canonicalize(&candidate).ok()?;
-        if !canonical_file.starts_with(&canonical_base) {
-            return None;
-        }
-
-        let meta = fs::metadata(&canonical_file).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
+        // Fast path: when neither the file nor any intermediate component under
+        // `base` is a symlink, `candidate` is guaranteed inside `base` without
+        // walking the full ancestor path via two `fs::canonicalize` calls.
+        let (file_path, meta) = match fs::symlink_metadata(&candidate) {
+            Ok(sym_meta) if sym_meta.is_file() && parents_are_real_dirs(base, &rel_path) => {
+                (candidate, sym_meta)
+            }
+            Ok(sym_meta) if sym_meta.is_symlink() || sym_meta.is_file() => {
+                let canonical_base = fs::canonicalize(base).ok()?;
+                let canonical_file = fs::canonicalize(&candidate).ok()?;
+                if !canonical_file.starts_with(&canonical_base) {
+                    return None;
+                }
+                let meta = fs::metadata(&canonical_file).ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                (canonical_file, meta)
+            }
+            _ => return None,
+        };
 
         let file_len = usize::try_from(meta.len()).ok()?;
         let limit = self.max_file_bytes.min(self.max_bytes);
@@ -369,7 +394,7 @@ impl PreviewCache {
             return Some(cached);
         }
 
-        let raw = fs::read(&canonical_file).ok()?;
+        let raw = fs::read(&file_path).ok()?;
         if raw.len() as u64 != meta.len() {
             return None;
         }
@@ -384,6 +409,24 @@ impl PreviewCache {
 
         Some(self.insert(attempt, req_path, file_id, bytes, content_type, immutable))
     }
+}
+
+fn parents_are_real_dirs(base: &Path, rel_path: &Path) -> bool {
+    let mut cur = base.to_path_buf();
+    let mut comps = rel_path.components().peekable();
+    while let Some(comp) = comps.next() {
+        if comps.peek().is_none() {
+            break;
+        }
+        cur.push(comp.as_os_str());
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if !meta.is_dir() {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_safe_cache_path(req_path: &str) -> bool {
@@ -492,10 +535,7 @@ fn build_cached_response(entry: CachedPreview, is_head: bool) -> Response {
         )
         .header(header::CONTENT_LENGTH, entry.content_length);
     if entry.immutable {
-        builder = builder.header(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=3600, immutable"),
-        );
+        builder = builder.header(header::CACHE_CONTROL, IMMUTABLE_CACHE_CONTROL.clone());
     }
     let body = if is_head {
         Body::empty()
@@ -626,7 +666,19 @@ async fn call(
         }
     };
     let queued = Instant::now();
-    if op == "service.status" || (op == "task.get" && input["ifCursor"].is_null()) {
+    if matches!(
+        op.as_str(),
+        "service.status"
+            | "task.get"
+            | "studio.activity"
+            | "host.status"
+            | "host.next"
+            | "host.received"
+            | "task.candidates"
+            | "policy.get"
+            | "reference.list"
+            | "feature.inspect"
+    ) {
         return logs::scoped(Some(request_id), || {
             execute_api_call(&s, &op, name, &input, &token, compact, queued, start)
         });
@@ -699,14 +751,18 @@ async fn files(State(state): State<ServerState>, request: Request<Body>) -> Resp
         }
         let req_path = request.uri().path();
         if req_path == "/__design-bridge.js" {
-            return (
-                [
-                    (header::CONTENT_TYPE, "application/javascript"),
-                    (header::CACHE_CONTROL, "public, max-age=3600, immutable"),
-                ],
-                include_str!("../adapters/explorers/bridge.js"),
-            )
-                .into_response();
+            let is_head = *request.method() == Method::HEAD;
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, BRIDGE_CONTENT_TYPE.clone())
+                .header(header::CONTENT_LENGTH, BRIDGE_CONTENT_LENGTH.clone())
+                .header(header::CACHE_CONTROL, IMMUTABLE_CACHE_CONTROL.clone())
+                .body(if is_head {
+                    Body::empty()
+                } else {
+                    Body::from(Bytes::from_static(BRIDGE_JS_BYTES))
+                })
+                .unwrap();
         }
         let is_head = *request.method() == Method::HEAD;
         if is_cacheable_request(&request) {
@@ -861,7 +917,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn cache_stats(cache: &PreviewCache) -> (usize, usize, usize) {
-        let inner = cache.inner.lock().unwrap();
+        let inner = cache.inner.read().unwrap();
         (inner.total_bytes, inner.blobs.len(), inner.entry_count)
     }
 

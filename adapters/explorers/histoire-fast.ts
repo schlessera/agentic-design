@@ -1,11 +1,11 @@
 // Fast Histoire preview builder and preloader for both cold and warm worker runs.
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
-import { copyFile, link, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, link, mkdir, mkdtemp, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { cpus, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve as resolvePath } from 'node:path'
+import { basename, dirname, extname, join, relative, resolve as resolvePath } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { MessageChannel } from 'node:worker_threads'
 import { recordBuildTiming, runBuildCommandAsync } from './commands.ts'
@@ -120,6 +120,50 @@ type CachedBuildConfig = {
   hasMarkdownPlugins: boolean
 }
 
+type RolldownHistoirePlan = {
+  base: string
+  framework: 'vue' | 'react'
+  configRel: string
+  configKey: string
+}
+
+type RolldownHistoireModules = {
+  hnode: string
+  APP_PATH: string
+  histoireSharedPath: string
+  vendorsVuePath?: string
+  generateEntryHtml: any
+  defaultColors: any
+  defaultThemeFonts: Record<string, any>
+  matrixNumericValues: any[]
+  defaultCollectTimeout: number
+  defaultStoryCollectTimeout: number
+  defaultRunStallTimeout: number
+  leanVirtual: LeanVirtualSubmodules
+  previewRuntimeTrim?: PreviewRuntimeTrimSections
+}
+
+type CompiledVueSfcEntry = {
+  mtimeMs: number
+  size: number
+  code: string
+  moduleType: 'js' | 'ts'
+  styles: string[]
+}
+
+type RolldownHistoireSession = {
+  plan: RolldownHistoirePlan
+  rdMods: RolldownHistoireModules
+  rolldownMod: any
+  rolldownEntry: string
+  vueSfcMod?: any
+  vueSfcEntry?: string
+  optPlan: SandboxOptimizationPlan
+  prebundleSandbox: boolean
+  sfcCache: Map<string, CompiledVueSfcEntry>
+  cachedVendorKey?: string
+}
+
 type FastWarmHistoire = WarmHistoire & {
   hnode: string
   leanMods?: LeanHistoireModules
@@ -127,6 +171,8 @@ type FastWarmHistoire = WarmHistoire & {
   hasMarkdownDocs?: boolean
   loadedViteConfigFile?: { path?: string; config?: Record<string, any> } | null
   previewRuntimeCache?: { key: string; code: string }
+  rolldown?: RolldownHistoireSession
+  rolldownOnly?: boolean
 }
 
 type HistoireFound = {
@@ -171,12 +217,83 @@ const tinypoolCtorCache = new Map<string, any>()
 const fastCollectModCache = new Map<string, FastCollectModules>()
 const leanHistoireModCache = new Map<string, LeanHistoireModules>()
 const fallbackHistoireModCache = new Map<string, HistoireModules>()
+const rolldownModCache = new Map<string, any>()
+const vueSfcModCache = new Map<string, any>()
+const rolldownHstModCache = new Map<string, RolldownHistoireModules>()
+const rolldownDisabledKeyByState = new WeakMap<WarmState, string>()
 const storyInspectCache = new Map<string, { mtimeMs: number; size: number; info: StoryFileInspection }>()
 const sandboxIconAliasCache = new Map<string, string | null>()
 const directStaticCssCache = new Map<string, DirectStaticCssPlan | null>()
 const sandboxVueUseSafeCache = new Map<string, boolean>()
 const vue35CompatCache = new Map<string, { mtimeMs: number; compatible: boolean }>()
 let configLoadSeq = 0
+
+const ROLLDOWN_BAILOUT = Symbol('hst-rolldown-bailout')
+const ROLLDOWN_INVALIDATING = /(?:^|\/)(?:postcss\.config\.[^/]+|\.postcssrc(?:\.[^/]+)?|tailwind\.config\.[^/]+|\.env(?:\.[^/]+)?|public\/|histoire\.config\.[^/]+|vite\.config\.[^/]+)/
+const ROLLDOWN_UNSAFE_FILES = [
+  'postcss.config.js', 'postcss.config.cjs', 'postcss.config.mjs', 'postcss.config.ts', 'postcss.config.cts', 'postcss.config.mts',
+  '.postcssrc', '.postcssrc.json', '.postcssrc.js', '.postcssrc.cjs', '.postcssrc.mjs', '.postcssrc.yaml', '.postcssrc.yml',
+  'tailwind.config.js', 'tailwind.config.cjs', 'tailwind.config.mjs', 'tailwind.config.ts', 'tailwind.config.cts', 'tailwind.config.mts',
+  '.env', '.env.local', '.env.production', '.env.production.local', '.env.development', '.env.development.local',
+]
+const JS_FILE_EXT = /\.(?:[cm]?js|jsx|ts|tsx)$/i
+const NON_JS_ASSET_EXT = /\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|wasm|json|txt|md|html|vue|svelte)$/i
+const STATIC_ASSET_EXT = /\.(?:svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|ogg|mp3|wav|flac|aac)$/i
+const UNSUPPORTED_EXT = /\.(?:scss|sass|less|styl|stylus|pcss|postcss|wasm|svelte|mdx)$/i
+const ASSET_MIME: Record<string, string> = {
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.otf': 'font/otf',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.ogg': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.aac': 'audio/aac',
+}
+const JS_RESERVED = new Set([
+  'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger', 'default', 'delete', 'do',
+  'else', 'enum', 'export', 'extends', 'false', 'finally', 'for', 'function', 'if', 'import',
+  'in', 'instanceof', 'new', 'null', 'return', 'super', 'switch', 'this', 'throw', 'true',
+  'try', 'typeof', 'var', 'void', 'while', 'with', 'yield', 'let', 'static', 'implements',
+  'interface', 'package', 'private', 'protected', 'public', 'await', 'arguments', 'eval', '__esModule',
+])
+const VALID_IDENT = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u
+const MAX_CACHED_VENDORS = 48
+
+class RolldownBailoutError extends Error {
+  readonly [ROLLDOWN_BAILOUT] = true
+  constructor(reason: string) {
+    super(reason)
+  }
+}
+
+function isRolldownBailout(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  if ((err as any)[ROLLDOWN_BAILOUT]) return true
+  const errors = (err as any).errors
+  if (Array.isArray(errors) && errors.some(isRolldownBailout)) return true
+  const cause = (err as any).cause
+  if (cause && isRolldownBailout(cause)) return true
+  const msg = (err as any).message
+  if (typeof msg === 'string' && msg.includes('__DESIGN_HST_ROLLDOWN_BAILOUT__')) return true
+  return false
+}
+
+function bailoutRolldown(reason: string): never {
+  throw new RolldownBailoutError('__DESIGN_HST_ROLLDOWN_BAILOUT__:' + reason)
+}
 
 const HISTOIRE_CONTROLS_URL = new URL('./histoire-controls.html', import.meta.url)
 const COLLECT_WORKER_URL = new URL('./histoire-collect-worker.js', import.meta.url)
@@ -414,6 +531,7 @@ const SLIM_RUNTIME_SERVICE_CODE = `    const runtimeStates = new Map()
       }
       return state
     }
+    const runtimeLayout = { refresh() {}, schedule() {}, close() {} }
     async function handleRuntimeRequest() {}`
 
 // Fast <1ms directory scan checking whether any `.story.md` doc exists.
@@ -2498,6 +2616,11 @@ function trimPreviewRuntimeCode(code: string, ctx: any, trim?: PreviewRuntimeTri
   if (out.includes(trim.runtimeService)) {
     out = out.replace(trim.runtimeService, SLIM_RUNTIME_SERVICE_CODE)
   }
+  if (!ctx.config?.setupFile && !(Array.isArray(ctx.config?.setupCode) && ctx.config.setupCode.length > 0)) {
+    out = out
+      .replace("import('virtual:$histoire-generated-global-setup')", 'Promise.resolve({ hasSetupVanilla: false })')
+      .replace("import('virtual:$histoire-setup')", 'Promise.resolve({ default: () => {} })')
+  }
   return out
 }
 
@@ -3258,6 +3381,1908 @@ async function initHistoireSession(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Direct Rolldown Histoire Sandbox Builder
+// Bypasses `viteMod.build` (~43 plugins) and avoids importing `vite`,
+// `stories.js`, `config/merge.js`, and project config modules for standard
+// static Vue/React Histoire projects. Any unsupported feature bails out cleanly
+// via `RolldownBailoutError` to the full Vite Histoire pipeline.
+// ---------------------------------------------------------------------------
+
+function hasUnsupportedCssFeatures(css: string): boolean {
+  return /(?:^|[\s;{}])@import\b/i.test(css) || /\burl\(\s*['"]?(?!data:|https?:|#|\/\/)/i.test(css)
+}
+
+function hasProjectVitestFast(base: string): boolean {
+  try {
+    const req = createRequire(join(base, 'package.json'))
+    for (const id of ['vitest/node', 'vitest']) {
+      try {
+        req.resolve(id)
+        return true
+      } catch {}
+    }
+  } catch {}
+  return false
+}
+
+function parseStandardHistoireConfig(configPath: string): { framework: 'vue' | 'react'; stripped: string } | undefined {
+  if (!existsSync(configPath)) return undefined
+  if (configPath.endsWith('.cjs') || configPath.endsWith('.cts')) return undefined
+  let src: string
+  try {
+    const info = statSync(configPath)
+    if (info.size > 4096) return undefined
+    src = readFileSync(configPath, 'utf8')
+  } catch {
+    return undefined
+  }
+  const stripped = stripJsComments(src).trim()
+  const exportIdx = stripped.indexOf('export default')
+  if (exportIdx < 0) return undefined
+
+  const head = stripped.slice(0, exportIdx).trim()
+  const tail = stripped.slice(exportIdx + 'export default'.length).trim().replace(/;+\s*$/, '').trim()
+
+  let defineConfigIdent: string | undefined
+  let hstVueIdent: string | undefined
+  let hstReactIdent: string | undefined
+
+  if (head) {
+    const importRe = /^import\s+\{\s*(defineConfig|HstVue|HstReact)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*\}\s+from\s+['"](histoire|@histoire\/plugin-(?:vue|react))['"]\s*;?\s*/
+    let rem = head
+    while (rem.length > 0) {
+      const m = importRe.exec(rem)
+      if (!m) return undefined
+      const imported = m[1]
+      const local = m[2] ?? imported
+      const mod = m[3]
+      if (imported === 'defineConfig' && mod === 'histoire') defineConfigIdent = local
+      else if (imported === 'HstVue' && mod === '@histoire/plugin-vue') hstVueIdent = local
+      else if (imported === 'HstReact' && mod === '@histoire/plugin-react') hstReactIdent = local
+      else return undefined
+      rem = rem.slice(m[0].length)
+    }
+  }
+
+  let body = tail
+  if (defineConfigIdent && body.startsWith(defineConfigIdent)) {
+    const wrapped = new RegExp(`^${defineConfigIdent}\\s*\\(([\\s\\S]*)\\)$`).exec(body)
+    if (!wrapped) return undefined
+    body = wrapped[1].trim()
+  }
+  if (!body.startsWith('{') || !body.endsWith('}')) return undefined
+  const inner = body.slice(1, -1).trim().replace(/,\s*$/, '').trim()
+  const pluginsMatch = /^plugins\s*:\s*\[([\s\S]*)\]$/.exec(inner)
+  if (!pluginsMatch) return undefined
+  const pluginList = pluginsMatch[1].trim().replace(/,\s*$/, '').trim()
+  const callMatch = /^([A-Za-z_$][\w$]*)\s*\(\s*\)$/.exec(pluginList)
+  if (!callMatch) return undefined
+  const callee = callMatch[1]
+  if (callee === hstVueIdent) return { framework: 'vue', stripped }
+  if (callee === hstReactIdent) return { framework: 'react', stripped }
+  return undefined
+}
+
+function parseStandardViteConfigForHistoire(
+  base: string,
+  framework: 'vue' | 'react',
+): { key: string } | undefined {
+  const foundName = VITE_CONFIG_FILENAMES.find(name => existsSync(join(base, name)))
+  if (!foundName) {
+    return framework === 'react' ? { key: 'none' } : undefined
+  }
+  const cfgPath = join(base, foundName)
+  if (cfgPath.endsWith('.cjs') || cfgPath.endsWith('.cts')) return undefined
+
+  let src: string
+  try {
+    const info = statSync(cfgPath)
+    if (info.size > 4096) return undefined
+    src = readFileSync(cfgPath, 'utf8')
+  } catch {
+    return undefined
+  }
+  const stripped = stripJsComments(src).trim()
+  const exportIdx = stripped.indexOf('export default')
+  if (exportIdx < 0) return undefined
+
+  const head = stripped.slice(0, exportIdx).trim()
+  const tail = stripped.slice(exportIdx + 'export default'.length).trim().replace(/;+\s*$/, '').trim()
+
+  let defineConfigIdent: string | undefined
+  let reactIdent: string | undefined
+  let vueIdent: string | undefined
+
+  if (head) {
+    const importRe = /^import\s+(?:(\{\s*defineConfig(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*\})\s+from\s+['"]vite['"]|([A-Za-z_$][\w$]*)\s+from\s+['"](@vitejs\/plugin-(?:react|react-swc|vue))['"])\s*;?\s*/
+    let rem = head
+    while (rem.length > 0) {
+      const m = importRe.exec(rem)
+      if (!m) return undefined
+      if (m[1]) {
+        defineConfigIdent = m[2] ?? 'defineConfig'
+      } else if (m[3] && m[4]) {
+        if (m[4] === '@vitejs/plugin-vue') vueIdent = m[3]
+        else reactIdent = m[3]
+      }
+      rem = rem.slice(m[0].length)
+    }
+  }
+
+  let body = tail
+  if (defineConfigIdent && body.startsWith(defineConfigIdent)) {
+    const wrapped = new RegExp(`^${defineConfigIdent}\\s*\\(([\\s\\S]*)\\)$`).exec(body)
+    if (!wrapped) return undefined
+    body = wrapped[1].trim()
+  }
+  if (!body.startsWith('{') || !body.endsWith('}')) return undefined
+  const inner = body.slice(1, -1).trim().replace(/,\s*$/, '').trim()
+  if (!inner) return framework === 'react' ? { key: stripped } : undefined
+
+  const pluginsMatch = /^plugins\s*:\s*\[([\s\S]*)\]$/.exec(inner)
+  if (!pluginsMatch) return undefined
+  const pluginList = pluginsMatch[1].trim().replace(/,\s*$/, '').trim()
+  if (!pluginList) return framework === 'react' ? { key: stripped } : undefined
+
+  const callMatch = /^([A-Za-z_$][\w$]*)\s*\(\s*\)$/.exec(pluginList)
+  if (!callMatch) return undefined
+  const callee = callMatch[1]
+  if (framework === 'vue' && callee === vueIdent) return { key: stripped }
+  if (framework === 'react' && callee === reactIdent) return { key: stripped }
+  return undefined
+}
+
+function inspectRolldownHistoire(root: string, base: string, configRel: string): RolldownHistoirePlan | undefined {
+  if (process.env.HISTOIRE_DEV) return undefined
+  const dirs = root === base ? [base] : [base, root]
+  for (const dir of dirs) {
+    for (const file of ROLLDOWN_UNSAFE_FILES) {
+      if (existsSync(join(dir, file))) return undefined
+    }
+    const pkgPath = join(dir, 'package.json')
+    if (existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'))
+        if (pkg?.postcss) return undefined
+      } catch {
+        return undefined
+      }
+    }
+  }
+  const publicDir = join(base, 'public')
+  if (existsSync(publicDir)) {
+    try {
+      if (readdirSync(publicDir).length > 0) return undefined
+    } catch {
+      return undefined
+    }
+  }
+  const tsPath = join(base, 'tsconfig.json')
+  if (existsSync(tsPath)) {
+    try {
+      const rawTs = stripJsComments(readFileSync(tsPath, 'utf8')).replace(/,\s*([}\]])/g, '$1')
+      const tsCfg = JSON.parse(rawTs)
+      if (tsCfg?.extends) return undefined
+      const co = tsCfg?.compilerOptions
+      if (co && (
+        co.paths || co.baseUrl || co.jsxImportSource || co.jsxFactory ||
+        co.jsxFragmentFactory || co.experimentalDecorators || co.emitDecoratorMetadata ||
+        (co.jsx && co.jsx !== 'react-jsx' && co.jsx !== 'preserve')
+      )) {
+        return undefined
+      }
+    } catch {
+      return undefined
+    }
+  }
+  if (hasProjectVitestFast(base)) return undefined
+
+  const hstCfg = parseStandardHistoireConfig(join(base, configRel))
+  if (!hstCfg) return undefined
+  const viteCfg = parseStandardViteConfigForHistoire(base, hstCfg.framework)
+  if (!viteCfg) return undefined
+
+  return {
+    base,
+    framework: hstCfg.framework,
+    configRel,
+    configKey: `${hstCfg.framework}:${hstCfg.stripped}\0${viteCfg.key}`,
+  }
+}
+
+const DIRECT_STORY_SKIP_DIRS = new Set([
+  'node_modules', '.git', '.histoire', 'dist', 'build', 'coverage',
+  'histoire-dist', 'storybook-static', 'out', 'cache', 'vendor', '__snapshots__',
+])
+
+function scanDirectHistoireStories(base: string, framework: 'vue' | 'react'): string[] | undefined {
+  const rootAbs = resolvePath(base)
+  const found: string[] = []
+  const stack = [rootAbs]
+  while (stack.length) {
+    const dir = stack.pop()!
+    let entries
+    try { entries = readdirSync(dir, { withFileTypes: true }) }
+    catch { return undefined }
+    for (const e of entries) {
+      const name = e.name
+      if (e.isDirectory()) {
+        if (name.startsWith('.') || DIRECT_STORY_SKIP_DIRS.has(name)) continue
+        stack.push(join(dir, name))
+      } else if (e.isFile()) {
+        if (name.endsWith('.story.md') || name.endsWith('.story.svelte')) return undefined
+        if (name.endsWith('.story.vue')) {
+          if (framework !== 'vue') return undefined
+          found.push(join(dir, name))
+        } else if (name.endsWith('.story.jsx') || name.endsWith('.story.tsx')) {
+          if (framework === 'react') found.push(join(dir, name))
+        }
+      }
+    }
+  }
+  if (!found.length) return undefined
+  found.sort((a, b) => a.localeCompare(b))
+  return found
+}
+
+function buildDirectHistoireStories(
+  rootAbs: string,
+  storyPaths: string[],
+  framework: 'vue' | 'react',
+): { storyFiles: any[]; inspection: ReturnType<typeof inspectStoryList> } | undefined {
+  const inspection = inspectStoryList(storyPaths)
+  if (!inspection.allStatic || !inspection.controlsPruned || inspection.hasInlineDocs) return undefined
+
+  const supportPluginId = framework === 'vue' ? 'vue3' : 'react'
+  const storyFiles: any[] = []
+  for (const absPath of storyPaths) {
+    const spec = inspection.byPath.get(absPath)?.staticStory
+    if (!spec) return undefined
+    const relPath = relative(rootAbs, absPath).replaceAll('\\', '/')
+    if (!spec.id && /[^\x20-\x7e]/.test(relPath)) return undefined
+    const fileId = relPath.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    let fileName = basename(relPath)
+    if (fileName.includes('.')) fileName = fileName.substring(0, fileName.indexOf('.'))
+
+    const storyId = spec.id ?? fileId
+    const variants = spec.variants.length > 0
+      ? spec.variants.map((v, idx) => ({
+          id: v.id ?? `${storyId}-${idx}`,
+          title: v.title ?? 'untitled',
+          ...(v.icon !== undefined ? { icon: v.icon } : {}),
+          ...(v.iconColor !== undefined ? { iconColor: v.iconColor } : {}),
+        }))
+      : [{ id: '_default', title: 'default' }]
+    const rawTitle = spec.title ?? fileName
+    const treePath = rawTitle.split('/')
+    const storyData: Record<string, any> = {
+      id: storyId,
+      title: treePath[treePath.length - 1],
+      ...(spec.group !== undefined ? { group: spec.group } : {}),
+      ...(spec.icon !== undefined ? { icon: spec.icon } : {}),
+      ...(spec.iconColor !== undefined ? { iconColor: spec.iconColor } : {}),
+      ...(framework === 'react'
+        ? (spec.docsOnly !== undefined ? { docsOnly: spec.docsOnly } : {})
+        : { docsOnly: Boolean(spec.docsOnly), hasCustomControls: false }),
+      variants,
+      layoutExplicit: false,
+      layout: { type: 'single' },
+    }
+    storyFiles.push({
+      id: storyId,
+      path: absPath,
+      relativePath: relPath,
+      fileOrigin: 'project',
+      fileName,
+      moduleId: absPath,
+      supportPluginId,
+      virtual: false,
+      moduleCode: undefined,
+      story: storyData,
+      treeFile: { title: rawTitle, path: relPath },
+      treePath,
+    })
+  }
+  return { storyFiles, inspection }
+}
+
+function createDirectHistoireContext(
+  rootAbs: string,
+  configRel: string,
+  framework: 'vue' | 'react',
+  rdMods: RolldownHistoireModules,
+  storyFiles: any[],
+): any {
+  const supportPlugin = framework === 'vue'
+    ? { id: 'vue3', moduleName: '@histoire/plugin-vue', setupFn: 'setupVue3' }
+    : { id: 'react', moduleName: '@histoire/plugin-react', setupFn: 'setupReact' }
+  const primaryColor = framework === 'react'
+    ? (rdMods.defaultColors.sky ?? rdMods.defaultColors.emerald)
+    : rdMods.defaultColors.emerald
+  const storyMatch = framework === 'react'
+    ? ['**/*.story.vue', '**/*.story.svelte', '**/*.story.tsx', '**/*.story.jsx']
+    : ['**/*.story.vue', '**/*.story.svelte']
+  const supportMatch = framework === 'vue'
+    ? [{ id: 'vue', patterns: ['**/*.vue'], pluginIds: ['vue3'] }]
+    : [{ id: 'react', patterns: ['**/*.story.tsx', '**/*.story.jsx'], pluginIds: ['react'] }]
+
+  return {
+    root: rootAbs,
+    configFile: resolvePath(rootAbs, configRel),
+    mode: 'build',
+    storyFiles,
+    supportPlugins: [supportPlugin],
+    markdownFiles: [],
+    registeredCommands: [],
+    workbenchPlugins: [],
+    commandClientSetupFiles: new Map(),
+    pluginMetadata: [],
+    pluginInventory: [],
+    resolvedViteConfig: {
+      root: rootAbs,
+      base: '/',
+      publicDir: resolvePath(rootAbs, 'public'),
+    },
+    config: {
+      plugins: [
+        { name: 'builtin:vanilla-support' },
+        { name: 'builtin:tailwind-tokens' },
+        { name: framework === 'vue' ? '@histoire/plugin-vue' : '@histoire/plugin-react', supportPlugin },
+      ],
+      outDir: resolvePath(rootAbs, '.histoire/dist'),
+      mcp: true,
+      browser: { source: 'auto' },
+      embed: { enabled: false, allowedOrigins: [], channels: [], allowOpenInEditor: false, allowServerTests: false },
+      storyMatch,
+      storyIgnored: ['**/node_modules/**', '**/dist/**'],
+      supportMatch,
+      tree: { file: 'title', order: 'asc' },
+      theme: {
+        title: 'Histoire',
+        fonts: { ...rdMods.defaultThemeFonts },
+        colors: {
+          primary: primaryColor,
+          gray: rdMods.defaultColors.zinc,
+        },
+        defaultColorScheme: 'auto',
+        storeColorScheme: true,
+        darkClass: 'dark',
+      },
+      ui: {
+        defaultArrange: 'grid',
+        frameBudget: 6,
+        matrix: { numericValues: [...rdMods.matrixNumericValues] },
+      },
+      agents: { enabled: false, presets: [], permissions: { fileEdits: 'ask', terminal: 'ask' } },
+      comments: { enabled: true },
+      responsivePresets: [
+        { label: 'Mobile (Small)', width: 320, height: 560 },
+        { label: 'Mobile (Medium)', width: 360, height: 640 },
+        { label: 'Mobile (Large)', width: 414, height: 896 },
+        { label: 'Tablet', width: 768, height: 1024 },
+        { label: 'Laptop (Small)', width: 1024, height: null },
+        { label: 'Laptop (Large)', width: 1366, height: null },
+        { label: 'Desktop', width: 1920, height: null },
+        { label: '4K', width: 3840, height: null },
+      ],
+      backgroundPresets: [
+        { label: 'Transparent', color: 'transparent', contrastColor: '#333' },
+        { label: 'White', color: '#fff', contrastColor: '#333' },
+        { label: 'Light gray', color: '#aaa', contrastColor: '#000' },
+        { label: 'Dark gray', color: '#333', contrastColor: '#fff' },
+        { label: 'Black', color: '#000', contrastColor: '#eee' },
+      ],
+      routerMode: 'history',
+      build: {
+        target: 'static',
+        node: { includeSource: true },
+        excludeFromVendorsChunk: [],
+      },
+      test: {
+        buildCollection: 'hybrid',
+        collectTimeout: rdMods.defaultCollectTimeout,
+        storyCollectTimeout: rdMods.defaultStoryCollectTimeout,
+        runStallTimeout: rdMods.defaultRunStallTimeout,
+      },
+      viteIgnorePlugins: [],
+    },
+  }
+}
+
+function serializeDirectStories(ctx: any) {
+  return {
+    stories: (ctx.storyFiles ?? [])
+      .filter((sf: any) => Boolean(sf?.story))
+      .map((sf: any) => ({
+        ...sf.story,
+        relativePath: sf.relativePath,
+        fileOrigin: sf.fileOrigin ?? 'project',
+        supportPluginId: sf.supportPluginId,
+        treePath: sf.treePath,
+        virtual: Boolean(sf.virtual),
+        markdownFile: null,
+      })),
+    markdownFiles: [],
+  }
+}
+
+function resolveVueSfcEntry(base: string, root: string): string | undefined {
+  const direct = findInModules([base, root], 'vue/compiler-sfc/index.mjs')
+  if (direct) return direct
+  for (const dir of new Set([base, root])) {
+    try {
+      const req = createRequire(join(dir, 'package.json'))
+      return req.resolve('vue/compiler-sfc')
+    } catch {}
+  }
+  return undefined
+}
+
+// Loads ONLY the zero-Vite Histoire virtual modules + Rolldown (+ `vue/compiler-sfc` for Vue).
+async function loadRolldownHistoireDeps(
+  found: HistoireFound,
+  root: string,
+  base: string,
+  framework: 'vue' | 'react',
+): Promise<{
+  rdMods: RolldownHistoireModules
+  rolldownMod: any
+  rolldownEntry: string
+  vueSfcMod?: any
+  vueSfcEntry?: string
+} | undefined> {
+  const rolldownEntry = findInModules([base, root], 'rolldown/dist/index.mjs')
+  if (!rolldownEntry) return undefined
+
+  const vueSfcEntry = framework === 'vue' ? resolveVueSfcEntry(base, root) : undefined
+  if (framework === 'vue' && !vueSfcEntry) return undefined
+
+  const hnode = found.hnode
+  const required = [
+    'alias.js',
+    'build/html.js',
+    'colors.js',
+    'util/test-timeouts.js',
+    'virtual/preview-runtime/index.js',
+    'virtual/resolved-theme.js',
+    'virtual/resolved-support-plugins-client.js',
+    'virtual/util.js',
+  ]
+  if (!required.every(f => existsSync(join(hnode, f)))) return undefined
+
+  const loadRd = rolldownModCache.has(rolldownEntry)
+    ? Promise.resolve(rolldownModCache.get(rolldownEntry))
+    : import(pathToFileURL(rolldownEntry).href).then(mod => {
+        if (typeof mod?.rolldown !== 'function') return undefined
+        rolldownModCache.set(rolldownEntry, mod)
+        return mod
+      }).catch(() => undefined)
+
+  const loadVueSfc = vueSfcEntry
+    ? (vueSfcModCache.has(vueSfcEntry)
+        ? Promise.resolve(vueSfcModCache.get(vueSfcEntry))
+        : import(pathToFileURL(vueSfcEntry).href).then(mod => {
+            const sfc = typeof mod?.parse === 'function' ? mod : mod?.default
+            if (typeof sfc?.parse !== 'function' || typeof sfc?.compileScript !== 'function' || typeof sfc?.compileTemplate !== 'function' || typeof sfc?.compileStyle !== 'function' || typeof sfc?.rewriteDefault !== 'function') {
+              return undefined
+            }
+            vueSfcModCache.set(vueSfcEntry, sfc)
+            return sfc
+          }).catch(() => undefined))
+    : Promise.resolve(undefined)
+
+  const loadHstMods = rolldownHstModCache.has(hnode)
+    ? Promise.resolve(rolldownHstModCache.get(hnode))
+    : (async (): Promise<RolldownHistoireModules | undefined> => {
+        try {
+          const load = (p: string) => import(pathToFileURL(join(hnode, p)).href)
+          const req = createRequire(found.pkgPath)
+          const histoireSharedPath = req.resolve('@histoire/shared')
+          const protocolPath = req.resolve('@histoire/protocol')
+          let vendorsVuePath: string | undefined
+          try { vendorsVuePath = req.resolve('@histoire/vendors/vue') } catch {}
+
+          const prTrimFiles = [
+            'virtual/preview-runtime/frame-plugins.js',
+            'virtual/preview-runtime/element-inspection.js',
+            'virtual/preview-runtime/runtime-service.js',
+          ]
+          const hasTrimFiles = prTrimFiles.every(f => existsSync(join(hnode, f)))
+
+          const [
+            aliasMod,
+            htmlMod,
+            colorsMod,
+            timeoutsMod,
+            prMod,
+            themeMod,
+            supportMod,
+            utilMod,
+            sharedMod,
+            protocolMod,
+            trimMods,
+          ] = await Promise.all([
+            load('alias.js'),
+            load('build/html.js'),
+            load('colors.js'),
+            load('util/test-timeouts.js'),
+            load('virtual/preview-runtime/index.js'),
+            load('virtual/resolved-theme.js'),
+            load('virtual/resolved-support-plugins-client.js'),
+            load('virtual/util.js'),
+            import(pathToFileURL(histoireSharedPath).href),
+            import(pathToFileURL(protocolPath).href),
+            hasTrimFiles ? Promise.all(prTrimFiles.map(load)) : Promise.resolve(undefined),
+          ])
+
+          if (
+            !aliasMod?.APP_PATH ||
+            typeof htmlMod?.generateEntryHtml !== 'function' ||
+            !colorsMod?.defaultColors?.emerald ||
+            !colorsMod?.defaultColors?.zinc ||
+            typeof prMod?.previewRuntime !== 'function' ||
+            typeof themeMod?.resolvedTheme !== 'function' ||
+            typeof supportMod?.resolvedSupportPluginsClient !== 'function' ||
+            typeof utilMod?.ID_SEPARATOR !== 'string' ||
+            !sharedMod?.DEFAULT_THEME_FONTS ||
+            !Array.isArray(protocolMod?.HISTOIRE_MATRIX_NUMERIC_VALUES)
+          ) {
+            return undefined
+          }
+
+          let previewRuntimeTrim: PreviewRuntimeTrimSections | undefined
+          if (trimMods) {
+            const [fpMod, eiMod, rsMod] = trimMods
+            if (
+              typeof fpMod?.previewFramePlugins === 'function' &&
+              typeof eiMod?.previewElementInspection === 'function' &&
+              typeof rsMod?.previewRuntimeService === 'function'
+            ) {
+              const framePlugins = fpMod.previewFramePlugins()
+              const elementInspection = eiMod.previewElementInspection()
+              const runtimeService = rsMod.previewRuntimeService()
+              if (
+                typeof framePlugins === 'string' && framePlugins.length > 500 &&
+                typeof elementInspection === 'string' && elementInspection.length > 500 &&
+                typeof runtimeService === 'string' && runtimeService.length > 500
+              ) {
+                previewRuntimeTrim = { framePlugins, elementInspection, runtimeService }
+              }
+            }
+          }
+
+          const mods: RolldownHistoireModules = {
+            hnode,
+            APP_PATH: aliasMod.APP_PATH,
+            histoireSharedPath,
+            vendorsVuePath,
+            generateEntryHtml: htmlMod.generateEntryHtml,
+            defaultColors: colorsMod.defaultColors,
+            defaultThemeFonts: sharedMod.DEFAULT_THEME_FONTS,
+            matrixNumericValues: protocolMod.HISTOIRE_MATRIX_NUMERIC_VALUES,
+            defaultCollectTimeout: timeoutsMod.DEFAULT_COLLECT_TIMEOUT,
+            defaultStoryCollectTimeout: timeoutsMod.DEFAULT_STORY_COLLECT_TIMEOUT,
+            defaultRunStallTimeout: timeoutsMod.DEFAULT_RUN_STALL_TIMEOUT,
+            leanVirtual: {
+              previewRuntime: prMod.previewRuntime,
+              previewStoryEntry: typeof prMod.previewStoryEntry === 'function' ? prMod.previewStoryEntry : undefined,
+              resolvedTheme: themeMod.resolvedTheme,
+              resolvedSupportPluginsClient: supportMod.resolvedSupportPluginsClient,
+              idSeparator: utilMod.ID_SEPARATOR,
+              previewStoryEntryPrefix: prMod.PREVIEW_STORY_ENTRY_ID_PREFIX,
+              resolvedPreviewStoryEntryPrefix: prMod.RESOLVED_PREVIEW_STORY_ENTRY_ID_PREFIX,
+            },
+            previewRuntimeTrim,
+          }
+          rolldownHstModCache.set(hnode, mods)
+          return mods
+        } catch {
+          return undefined
+        }
+      })()
+
+  const [rolldownMod, vueSfcMod, rdMods] = await Promise.all([loadRd, loadVueSfc, loadHstMods])
+  if (!rolldownMod || !rdMods || (framework === 'vue' && !vueSfcMod)) return undefined
+  return { rdMods, rolldownMod, rolldownEntry, vueSfcMod, vueSfcEntry }
+}
+
+const VUE_STATIC_TEMPLATE_ASSET_RE = /(?:^|[\s<])(?:src|poster|xlink:href|href)\s*=\s*["'](?:\.|\/)/i
+const VUE_NAMED_TYPE_MACRO_RE = /\bdefine(?:Props|Emits|Slots|Model)\s*<\s*[A-Za-z_$]/
+
+// Compiles standard Vue 3 SFCs directly with `vue/compiler-sfc` (no `vite` or
+// `@vitejs/plugin-vue` import). Bails out cleanly via `RolldownBailoutError` on
+// any custom block, CSS preprocessor/module, `v-bind()` CSS, static template asset
+// URL, external type-based macro, or syntax/compiler error.
+function compileDirectVueSfc(
+  sfc: any,
+  id: string,
+  rootAbs: string,
+  cache: Map<string, CompiledVueSfcEntry>,
+): CompiledVueSfcEntry {
+  let st: ReturnType<typeof statSync>
+  try {
+    st = statSync(id)
+  } catch {
+    bailoutRolldown('vue-stat:' + id)
+  }
+  const hit = cache.get(id)
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return hit
+  }
+
+  const raw = readFileSync(id, 'utf8')
+  const parsed = sfc.parse(raw, { filename: id })
+  if (parsed.errors?.length) bailoutRolldown('vue-parse-error:' + id)
+  const { descriptor } = parsed
+  if (descriptor.customBlocks?.length) bailoutRolldown('vue-custom-block:' + id)
+  if (descriptor.script?.src || descriptor.scriptSetup?.src || descriptor.template?.src) {
+    bailoutRolldown('vue-src-attr:' + id)
+  }
+  if (descriptor.template?.lang) bailoutRolldown('vue-template-lang:' + id)
+  if (descriptor.script?.lang && descriptor.script.lang !== 'js' && descriptor.script.lang !== 'ts') {
+    bailoutRolldown('vue-script-lang:' + id)
+  }
+  if (descriptor.scriptSetup?.lang && descriptor.scriptSetup.lang !== 'js' && descriptor.scriptSetup.lang !== 'ts') {
+    bailoutRolldown('vue-script-setup-lang:' + id)
+  }
+  if (descriptor.scriptSetup?.attrs?.generic || descriptor.scriptSetup?.attrs?.vapor) {
+    bailoutRolldown('vue-script-setup-attr:' + id)
+  }
+  if (descriptor.cssVars?.length) bailoutRolldown('vue-css-vars:' + id)
+  if (descriptor.styles?.some((s: any) => s.src || s.lang || s.module)) {
+    bailoutRolldown('vue-style-feature:' + id)
+  }
+  if (descriptor.template?.content && VUE_STATIC_TEMPLATE_ASSET_RE.test(descriptor.template.content)) {
+    bailoutRolldown('vue-template-asset:' + id)
+  }
+  if (descriptor.scriptSetup?.content && VUE_NAMED_TYPE_MACRO_RE.test(descriptor.scriptSetup.content)) {
+    bailoutRolldown('vue-named-type-macro:' + id)
+  }
+
+  const relFile = relative(rootAbs, id).replaceAll('\\', '/')
+  const scopeId = createHash('sha256').update(relFile).digest('hex').slice(0, 8)
+  const hasScoped = Boolean(descriptor.styles?.some((s: any) => s.scoped))
+  const isTs = descriptor.scriptSetup?.lang === 'ts' || descriptor.script?.lang === 'ts'
+  const styles: string[] = []
+  for (const styleBlock of descriptor.styles ?? []) {
+    if (hasUnsupportedCssFeatures(styleBlock.content)) {
+      bailoutRolldown('vue-css-feature:' + id)
+    }
+    if (styleBlock.scoped) {
+      const styled = sfc.compileStyle({
+        source: styleBlock.content,
+        filename: id,
+        id: 'data-v-' + scopeId,
+        scoped: true,
+        isProd: true,
+      })
+      if (styled.errors?.length) bailoutRolldown('vue-style-compile:' + id)
+      styles.push(styled.code)
+    } else {
+      styles.push(styleBlock.content)
+    }
+  }
+
+  let code: string
+  try {
+    const parserPlugins = isTs ? ['typescript'] : undefined
+    if (descriptor.scriptSetup) {
+      const compiled = sfc.compileScript(descriptor, {
+        id: scopeId,
+        isProd: true,
+        inlineTemplate: true,
+        templateOptions: {
+          id: scopeId,
+          scoped: hasScoped,
+          isProd: true,
+          compilerOptions: { mode: 'module' },
+        },
+      })
+      const rewritten = sfc.rewriteDefault(compiled.content, '__sfc_main__', parserPlugins)
+      code = `${rewritten}\n__sfc_main__.__file = ${JSON.stringify(relFile)};\n${hasScoped ? `__sfc_main__.__scopeId = ${JSON.stringify('data-v-' + scopeId)};\n` : ''}export default __sfc_main__;\n`
+    } else {
+      let scriptCode = 'const __sfc_main__ = {};\n'
+      let bindings: any
+      if (descriptor.script) {
+        const compiled = sfc.compileScript(descriptor, { id: scopeId, isProd: true })
+        bindings = compiled.bindings
+        scriptCode = sfc.rewriteDefault(compiled.content, '__sfc_main__', parserPlugins) + '\n'
+      }
+      let tplCode = ''
+      if (descriptor.template) {
+        const tpl = sfc.compileTemplate({
+          source: descriptor.template.content,
+          filename: id,
+          id: scopeId,
+          scoped: hasScoped,
+          isProd: true,
+          compilerOptions: { mode: 'module', ...(bindings ? { bindingMetadata: bindings } : {}) },
+        })
+        if (tpl.errors?.length) bailoutRolldown('vue-template-compile:' + id)
+        if (!tpl.code.includes('export function render(')) {
+          bailoutRolldown('vue-template-shape:' + id)
+        }
+        tplCode = tpl.code.replace('export function render(', 'function __sfc_render(') + '\n__sfc_main__.render = __sfc_render;\n'
+      }
+      code = `${scriptCode}${tplCode}__sfc_main__.__file = ${JSON.stringify(relFile)};\n${hasScoped ? `__sfc_main__.__scopeId = ${JSON.stringify('data-v-' + scopeId)};\n` : ''}export default __sfc_main__;\n`
+    }
+  } catch (err) {
+    if (isRolldownBailout(err)) throw err
+    bailoutRolldown('vue-compile-throw:' + id)
+  }
+
+  if (code.includes('__HISTOIRE_DEV__')) {
+    code = code.replaceAll('_ctx.__HISTOIRE_DEV__', 'false').replaceAll('__HISTOIRE_DEV__', 'false')
+  }
+  if (code.includes('import.meta.')) {
+    if (
+      /\bimport\.meta\.(?:glob|hot|url)\b/.test(code) ||
+      /\bimport\.meta\.env(?!\.(?:MODE|BASE_URL|PROD|DEV|SSR)\b)/.test(code)
+    ) {
+      bailoutRolldown('vue-import-meta:' + id)
+    }
+  }
+
+  const entry: CompiledVueSfcEntry = {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    code,
+    moduleType: isTs ? 'ts' : 'js',
+    styles,
+  }
+  if (cache.size > 512) cache.clear()
+  cache.set(id, entry)
+  return entry
+}
+
+function createHistoireDirectGraphObservePlugin(
+  root: string,
+  base: string,
+  out: GraphObserveState,
+  prebundleSandbox: boolean,
+) {
+  const sourceToResolved = new Map<string, Set<string>>()
+  const nmRealCache = new Map<string, boolean>()
+  const isRealNmJs = (id: string): boolean => {
+    const cached = nmRealCache.get(id)
+    if (cached !== undefined) return cached
+    let ok = false
+    if (
+      !id.startsWith('\0') &&
+      !id.includes('?') &&
+      JS_FILE_EXT.test(id) &&
+      (id.includes('/node_modules/') || id.includes('\\node_modules\\'))
+    ) {
+      try {
+        const real = realpathSync(id)
+        ok = real.includes('/node_modules/') || real.includes('\\node_modules\\')
+      } catch {}
+    }
+    nmRealCache.set(id, ok)
+    return ok
+  }
+  const isHistoireSandboxInternalModule = (id: string): boolean =>
+    /[\\/]node_modules[\\/]@histoire[\\/](?:app[\\/]|plugin-vue[\\/]dist[\\/](?:bundled[\\/])?client[\\/])/.test(id)
+  const isNodeModuleImporterToSkip = (importer: string): boolean => {
+    if (!importer.includes('/node_modules/') && !importer.includes('\\node_modules\\')) return false
+    if (/[\\/]node_modules[\\/](?:@histoire|histoire)[\\/]/.test(importer)) return false
+    return true
+  }
+
+  const resolveHandler = async function (this: any, source: string, importer?: string, options?: any) {
+    if (!importer || source.startsWith('\0') || source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
+    if (isNodeModuleImporterToSkip(importer)) return null
+    if (source.startsWith('./') || source.startsWith('../')) return null
+    if (/^(?:virtual:|data:|https?:|node:|#)/.test(source)) return null
+    const isAbs = source.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(source)
+    if (isAbs && !source.includes('/node_modules/') && !source.includes('\\node_modules\\')) return null
+    const resolved = await this.resolve(source, importer, { ...options, skipSelf: true })
+    if (!resolved || resolved.external || !resolved.id || resolved.id.startsWith('\0') || resolved.id.includes('?')) return null
+    if (!JS_FILE_EXT.test(resolved.id)) return null
+    let set = sourceToResolved.get(resolved.id)
+    if (!set) {
+      set = new Set()
+      sourceToResolved.set(resolved.id, set)
+    }
+    set.add(source)
+    return null
+  }
+
+  return {
+    name: 'design-hst-direct-vendor-observe',
+    resolveId: {
+      filter: { id: /^(?:[^./#\0]|.*[/\\]node_modules[/\\])/ },
+      handler: resolveHandler,
+    },
+    buildEnd(this: any) {
+      if (typeof this.getModuleIds !== 'function') return
+      const allIds: string[] = [...this.getModuleIds()]
+      const infoMap = new Map<string, any>()
+      const pure = new Set<string>()
+      for (const id of allIds) {
+        const info = this.getModuleInfo(id)
+        if (!info) continue
+        infoMap.set(id, info)
+        if (!info.isEntry && isRealNmJs(id)) pure.add(id)
+      }
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const id of [...pure]) {
+          const info = infoMap.get(id)
+          const deps: string[] = [...(info?.importedIds ?? []), ...(info?.dynamicallyImportedIds ?? [])]
+          if (deps.some(d => !pure.has(d) && !d.startsWith('\0rolldown/') && d !== '\0vite/preload-helper.js' && d !== '\0commonjsHelpers.js')) {
+            pure.delete(id)
+            changed = true
+          }
+        }
+      }
+      const frontierImporters = new Map<string, Set<string>>()
+      for (const id of allIds) {
+        if (pure.has(id)) continue
+        const info = infoMap.get(id)
+        if (!info) continue
+        for (const dep of [...(info.importedIds ?? []), ...(info.dynamicallyImportedIds ?? [])]) {
+          if (!pure.has(dep)) continue
+          let imps = frontierImporters.get(dep)
+          if (!imps) {
+            imps = new Set()
+            frontierImporters.set(dep, imps)
+          }
+          imps.add(id)
+        }
+      }
+
+      const entries: any[] = []
+      for (const id of [...frontierImporters.keys()].sort()) {
+        // When `@histoire/app/sandbox` is prebundled into `__vendor/`, dependencies
+        // imported ONLY by `@histoire/app/*` or support-plugin client bundles (e.g.,
+        // `@histoire/protocol`'s 136 KB schemas, `@histoire/shared/inspection`,
+        // `MountStory.js`) stay internal to `__vendor/` so Rolldown treeshakes them
+        // instead of keeping full entry signatures.
+        if (prebundleSandbox) {
+          const imps = frontierImporters.get(id)!
+          if ([...imps].every(isHistoireSandboxInternalModule)) continue
+        }
+        const info = infoMap.get(id)
+        const isEsm = Boolean(info && Array.isArray(info.exports) && info.exports.length > 0)
+        const bareSpecs: string[] = []
+        const nmKeySet = new Set<string>()
+        const idKey = computeNodeModulesKey(id, root, base)
+        if (idKey) nmKeySet.add(idKey)
+        const sources = sourceToResolved.get(id)
+        if (sources) {
+          for (const src of sources) {
+            if (src.includes('/node_modules/') || src.includes('\\node_modules\\')) {
+              const k = computeNodeModulesKey(src, root, base)
+              if (k) nmKeySet.add(k)
+            } else if (!src.startsWith('/') && !src.startsWith('.') && !/^[a-zA-Z]:[\\/]/.test(src)) {
+              bareSpecs.push(src)
+            }
+          }
+        }
+        entries.push({ id, isEsm, bareSpecs: bareSpecs.sort(), nmKeys: [...nmKeySet].sort() })
+      }
+      out.frontier = entries
+    },
+  }
+}
+
+async function evictHstVendorCache(vendorRoot: string, keep: string) {
+  try {
+    const names = await readdir(vendorRoot)
+    const now = Date.now()
+    const ready: Array<{ name: string; path: string; mtimeMs: number }> = []
+    for (const name of names) {
+      const p = join(vendorRoot, name)
+      if (name.startsWith('.evicted-')) {
+        await rm(p, { recursive: true, force: true }).catch(() => {})
+        continue
+      }
+      if (name.startsWith('.tmp-')) {
+        try {
+          const info = await stat(p)
+          if (now - info.mtimeMs > 300_000) await rm(p, { recursive: true, force: true }).catch(() => {})
+        } catch {}
+        continue
+      }
+      if (existsSync(join(p, '.ready'))) {
+        try {
+          const info = await stat(p)
+          ready.push({ name, path: p, mtimeMs: info.mtimeMs })
+        } catch {}
+      }
+    }
+    const extra = ready.length - MAX_CACHED_VENDORS
+    if (extra <= 0) return
+    ready.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    let removed = 0
+    for (const item of ready) {
+      if (removed >= extra) break
+      if (item.name === keep || item.name.startsWith(keep + '-')) continue
+      const target = join(vendorRoot, '.evicted-' + randomBytes(6).toString('hex'))
+      try {
+        await rename(item.path, target)
+        await rm(target, { recursive: true, force: true }).catch(() => {})
+        removed++
+      } catch {}
+    }
+  } catch {}
+}
+
+function extractHstVendorStaticGraph(
+  outputs: any[],
+  files: string[],
+): { preloadFiles: string[]; staticDeps: Record<string, string[]> } {
+  const fileSet = new Set(files)
+  const chunkByFile = new Map<string, { isEntry: boolean; imports: string[]; facadeModuleId?: string | null; moduleIds?: string[] }>()
+  let sandboxEntryFile: string | undefined
+  const supportClientChunks: string[] = []
+
+  for (const r of outputs) {
+    for (const o of (r?.output ?? [])) {
+      if (!o || o.type !== 'chunk' || typeof o.fileName !== 'string') continue
+      const fileName = o.fileName.replace(/^\.\//, '')
+      if (!fileSet.has(fileName)) continue
+      const imports: string[] = []
+      if (Array.isArray(o.imports)) {
+        for (const imp of o.imports) {
+          if (typeof imp !== 'string') continue
+          const norm = imp.replace(/^\.\//, '')
+          if (norm !== fileName && fileSet.has(norm) && !imports.includes(norm)) {
+            imports.push(norm)
+          }
+        }
+      }
+      imports.sort()
+      const facade = typeof o.facadeModuleId === 'string' ? o.facadeModuleId : undefined
+      const modIds = Array.isArray(o.moduleIds) ? o.moduleIds : undefined
+      if (o.isEntry && facade && /[\\/]@histoire[\\/]app[\\/]dist[\\/]bundled[\\/]sandbox\.js$/.test(facade)) {
+        sandboxEntryFile = fileName
+      }
+      if (
+        !o.isEntry &&
+        ((facade && /@histoire[\\/]plugin-(?:vue|react)[\\/].*client/.test(facade)) ||
+          (modIds && modIds.some((m: any) => typeof m === 'string' && /@histoire[\\/]plugin-(?:vue|react)[\\/].*client/.test(m))))
+      ) {
+        supportClientChunks.push(fileName)
+      }
+      chunkByFile.set(fileName, { isEntry: Boolean(o.isEntry), imports, facadeModuleId: facade, moduleIds: modIds })
+    }
+  }
+
+  const staticDeps: Record<string, string[]> = {}
+  const stack: string[] = []
+  for (const [fileName, info] of chunkByFile) {
+    const deps = [...info.imports]
+    if (fileName === sandboxEntryFile && supportClientChunks.length) {
+      for (const sc of supportClientChunks) {
+        if (!deps.includes(sc)) deps.push(sc)
+      }
+      deps.sort()
+    }
+    if (deps.length) staticDeps[fileName] = deps
+    if (info.isEntry) stack.push(fileName)
+  }
+
+  const visited = new Set<string>()
+  while (stack.length) {
+    const f = stack.pop()!
+    if (visited.has(f)) continue
+    visited.add(f)
+    const deps = staticDeps[f]
+    if (deps) {
+      for (const d of deps) {
+        if (!visited.has(d)) stack.push(d)
+      }
+    }
+  }
+  const preloadFiles = visited.size > 0 ? [...visited].sort() : [...files]
+  return { preloadFiles, staticDeps }
+}
+
+// Pre-bundles observed Histoire vendor frontier directly with Rolldown (`minify: true`
+// strictly preserved!), bypassing `viteMod.build` so cold vendor prebundling finishes
+// in ~25-45ms during Chromium capture with zero `vite` import.
+async function prebundleHistoireVendorWithRolldown(
+  rolldownMod: any,
+  base: string,
+  opts: {
+    define: Record<string, string>
+    extraPlugins: any[]
+    vendorRoot: string
+    key: string
+    frontier: any[]
+    onReady: (entry: VendorCacheEntry) => void
+    onDisable: (key: string) => void
+  },
+): Promise<void> {
+  const existing = loadVendorFromDisk(opts.vendorRoot, opts.key)
+  if (existing) {
+    opts.onReady(existing)
+    return
+  }
+
+  const prevNodeEnv = process.env.NODE_ENV
+  process.env.NODE_ENV = 'production'
+  let tmpDir: string | undefined
+  let bundle: any
+  try {
+    const req = createRequire(join(base, 'package.json'))
+    const inputMap: Record<string, string> = {}
+    const virtualEntries = new Map<string, string>()
+    const specToFile: Record<string, string> = {}
+    const nmPathToFile: Record<string, string> = {}
+    let idx = 0
+
+    for (const entry of opts.frontier) {
+      const chunkName = 'v' + idx++
+      const fileName = chunkName + '.js'
+      if (entry.isEsm) {
+        inputMap[chunkName] = entry.id
+      } else {
+        let keys: string[] = []
+        try {
+          const mod = req(entry.id)
+          if (mod && (typeof mod === 'object' || typeof mod === 'function')) {
+            keys = Object.keys(mod).filter(k => VALID_IDENT.test(k) && !JS_RESERVED.has(k))
+          }
+        } catch {
+          continue
+        }
+        const vid = '\0design-vendor:' + chunkName
+        const lines = [
+          'import _mod from ' + JSON.stringify(entry.id) + ';',
+          'export default _mod;',
+          ...keys.map(k => 'export const ' + k + ' = _mod[' + JSON.stringify(k) + '];'),
+        ]
+        virtualEntries.set(vid, lines.join('\n'))
+        inputMap[chunkName] = vid
+      }
+      for (const spec of entry.bareSpecs) specToFile[spec] = fileName
+      for (const nmKey of entry.nmKeys) nmPathToFile[nmKey] = fileName
+    }
+
+    if (!Object.keys(inputMap).length) {
+      opts.onDisable(opts.key)
+      return
+    }
+
+    await mkdir(opts.vendorRoot, { recursive: true, mode: 0o700 })
+    tmpDir = join(opts.vendorRoot, '.tmp-' + randomBytes(6).toString('hex'))
+    const finalDir = join(opts.vendorRoot, opts.key)
+    const virtualPlugin = {
+      name: 'design-vendor-virtual',
+      resolveId: {
+        filter: { id: /^\0design-vendor:/ },
+        handler(id: string) { return virtualEntries.has(id) ? id : null },
+      },
+      load: {
+        filter: { id: /^\0design-vendor:/ },
+        handler(id: string) { return virtualEntries.get(id) ?? null },
+      },
+    }
+    const plugins = [
+      ...(virtualEntries.size ? [virtualPlugin] : []),
+      ...opts.extraPlugins,
+    ]
+
+    bundle = await rolldownMod.rolldown({
+      input: inputMap,
+      cwd: base,
+      platform: 'browser',
+      onwarn() {},
+      preserveEntrySignatures: 'allow-extension',
+      treeshake: true,
+      transform: { define: opts.define },
+      plugins,
+    })
+    const res = await bundle.write({
+      dir: tmpDir,
+      format: 'es',
+      minify: true,
+      entryFileNames: '[name].js',
+      chunkFileNames: 'chunk-[name]-[hash].js',
+      assetFileNames: 'asset-[name]-[hash][extname]',
+    })
+    const outputs = [res]
+    const allChunks = outputs.every((r: any) => Array.isArray(r?.output) && r.output.every((o: any) => o.type === 'chunk'))
+    if (!allChunks) {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+      opts.onDisable(opts.key)
+      return
+    }
+    const files = (await readdir(tmpDir)).filter(f => f.endsWith('.js')).sort()
+    if (!files.length) {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+      opts.onDisable(opts.key)
+      return
+    }
+    const { preloadFiles, staticDeps } = extractHstVendorStaticGraph(outputs, files)
+    await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({
+      specToFile,
+      nmPathToFile,
+      files,
+      preloadFiles,
+      staticDeps,
+    }))
+    await writeFile(join(tmpDir, '.ready'), 'ok')
+    try {
+      await rename(tmpDir, finalDir)
+    } catch {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    }
+    const loaded = loadVendorFromDisk(opts.vendorRoot, opts.key)
+    if (loaded) opts.onReady(loaded)
+    void evictHstVendorCache(opts.vendorRoot, opts.key)
+  } catch {
+    if (tmpDir) await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    opts.onDisable(opts.key)
+  } finally {
+    await bundle?.close?.().catch(() => {})
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV
+    else process.env.NODE_ENV = prevNodeEnv
+  }
+}
+
+async function emptyOutputDir(dir: string): Promise<void> {
+  try {
+    const names = await readdir(dir)
+    await Promise.all(names.map(name => rm(join(dir, name), { recursive: true, force: true })))
+  } catch {}
+}
+
+function buildDirectHistoireDefines(framework: 'vue' | 'react'): Record<string, string> {
+  return {
+    'process.env.NODE_ENV': '"production"',
+    'process.env.HST_COLLECT': '"false"',
+    __HST_COLLECT__: 'false',
+    'import.meta.env.MODE': '"production"',
+    'import.meta.env.BASE_URL': '"/"',
+    'import.meta.env.PROD': 'true',
+    'import.meta.env.DEV': 'false',
+    'import.meta.env.SSR': 'false',
+    'import.meta.hot': 'undefined',
+    __VUE_OPTIONS_API__: 'true',
+    __VUE_PROD_DEVTOOLS__: 'false',
+    __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+    ...(framework === 'vue' ? {} : {}),
+  }
+}
+
+async function createOrRefreshRolldownHistoireSession(
+  root: string,
+  base: string,
+  pkg: Package,
+  found: HistoireFound,
+  configOrDepsChanged: boolean,
+  storyTopologyChanged: boolean,
+  existing: FastWarmHistoire | undefined,
+): Promise<FastWarmHistoire | undefined> {
+  const rootAbs = resolvePath(base)
+  let plan: RolldownHistoirePlan | undefined
+  if (!configOrDepsChanged && existing?.rolldown && existing.rolldown.plan.base === base && existing.rolldown.plan.configRel === pkg.config) {
+    plan = existing.rolldown.plan
+  } else {
+    plan = inspectRolldownHistoire(root, base, pkg.config!)
+  }
+  if (!plan) return undefined
+
+  let rdSession = !configOrDepsChanged && existing?.rolldown && existing.rolldown.plan.configKey === plan.configKey
+    ? existing.rolldown
+    : undefined
+
+  let ctx = existing?.rolldown && rdSession ? existing.ctx : undefined
+  if (!rdSession) {
+    const storyPaths = scanDirectHistoireStories(base, plan.framework)
+    if (!storyPaths) return undefined
+    const builtStories = buildDirectHistoireStories(rootAbs, storyPaths, plan.framework)
+    if (!builtStories) return undefined
+
+    const deps = await loadRolldownHistoireDeps(found, root, base, plan.framework)
+    if (!deps) return undefined
+
+    const directCss = inspectDirectStaticCss(deps.rdMods.APP_PATH)
+    if (!directCss) return undefined
+    const sandboxVendorPruned = isSandboxVueUseMinimal(deps.rdMods.APP_PATH)
+    if (!sandboxVendorPruned) return undefined
+    const dedupeVue = Boolean(plan.framework === 'vue' && hasCompatibleVue35(base, root, undefined))
+
+    const optPlan: SandboxOptimizationPlan = {
+      controlsPruned: true,
+      jsonEditorPruned: true,
+      sandboxVendorPruned,
+      dedupeVue,
+      directCss,
+    }
+    ctx = createDirectHistoireContext(rootAbs, plan.configRel, plan.framework, deps.rdMods, builtStories.storyFiles)
+    const prebundleSandbox = canPrebundleSandboxRuntime(ctx, optPlan)
+    rdSession = {
+      plan,
+      rdMods: deps.rdMods,
+      rolldownMod: deps.rolldownMod,
+      rolldownEntry: deps.rolldownEntry,
+      vueSfcMod: deps.vueSfcMod,
+      vueSfcEntry: deps.vueSfcEntry,
+      optPlan,
+      prebundleSandbox,
+      sfcCache: new Map(),
+    }
+    return {
+      base,
+      hnode: found.hnode,
+      ctx,
+      watcher: new EventEmitter(),
+      collected: true,
+      hasMarkdownDocs: false,
+      mods: {
+        APP_PATH: deps.rdMods.APP_PATH,
+        generateEntryHtml: deps.rdMods.generateEntryHtml,
+      },
+      rolldown: rdSession,
+      rolldownOnly: true,
+    }
+  }
+
+  // Warm reuse: re-scan stories only if story files or markdown docs changed.
+  if (storyTopologyChanged || !ctx?.storyFiles?.length) {
+    const storyPaths = scanDirectHistoireStories(base, plan.framework)
+    if (!storyPaths) return undefined
+    const builtStories = buildDirectHistoireStories(rootAbs, storyPaths, plan.framework)
+    if (!builtStories) return undefined
+    ctx.storyFiles = builtStories.storyFiles
+  }
+  return existing
+}
+
+function prewarmVueSfcCacheForPreload(
+  rootAbs: string,
+  storyFiles: any[],
+  sfc: any,
+  cache: Map<string, CompiledVueSfcEntry>,
+): void {
+  const seen = new Set<string>()
+  const queue: string[] = storyFiles.map(sf => sf.path).filter((p: any) => typeof p === 'string' && p.endsWith('.vue'))
+  const importRe = /from\s+['"](\.[^'"]+\.vue)['"]/g
+  while (queue.length && seen.size < 32) {
+    const file = queue.pop()!
+    if (seen.has(file)) continue
+    seen.add(file)
+    try {
+      const entry = compileDirectVueSfc(sfc, file, rootAbs, cache)
+      const dir = dirname(file)
+      let m: RegExpExecArray | null
+      importRe.lastIndex = 0
+      while ((m = importRe.exec(entry.code)) !== null) {
+        const dep = resolvePath(dir, m[1])
+        if (!seen.has(dep) && existsSync(dep)) queue.push(dep)
+      }
+    } catch {
+      // Bailout or read error during speculative preload is ignored; actual build will handle it.
+    }
+  }
+}
+
+function buildDirectHistoireRolldownConfig(
+  root: string,
+  base: string,
+  session: FastWarmHistoire,
+  rd: RolldownHistoireSession,
+  vendorEntry: VendorCacheEntry | undefined,
+  observeState: GraphObserveState | undefined,
+  previewRuntimeCode: string,
+): { rolldownConfig: Record<string, any>; define: Record<string, string> } {
+  const ctx = session.ctx
+  const rootAbs = resolvePath(base)
+  const cssChunks: string[] = []
+  const cssSeen = new Set<string>()
+  const cssIdToPath = new Map<string, string>()
+  const assetIdToPath = new Map<string, string>()
+  const vendorVueFile = rd.optPlan.dedupeVue ? vendorEntry?.specToFile?.['vue'] : undefined
+  const plugins: any[] = []
+
+  // 1. Sandbox dead-code pruning & Vue deduplication (before vendor externalization).
+  plugins.push(createHistoireSandboxOptimizePlugin(rd.optPlan, base, [], true, vendorVueFile))
+
+  // 2. Vendor externalization (warm) or graph frontier observation (cold).
+  if (vendorEntry) {
+    plugins.push(createVendorExternalPlugin(vendorEntry, '/__vendor/', root, base, {
+      allowVirtualImporters: true,
+      injectModulePreload: false,
+    }))
+  } else if (observeState) {
+    plugins.push(createHistoireDirectGraphObservePlugin(root, base, observeState, rd.prebundleSandbox))
+  }
+
+  // 3. Direct Histoire virtual files & `@histoire/shared` / `@histoire/vendors/vue` resolution.
+  const themeCssId = '\0virtual:$histoire-theme.js'
+  plugins.push({
+    name: 'design-hst-direct-virtual',
+    resolveId: {
+      filter: { id: /^(?:virtual:|@histoire\/(?:shared$|vendors\/vue$))/ },
+      handler(source: string) {
+        if (source === '@histoire/shared') return rd.rdMods.histoireSharedPath
+        if (source === '@histoire/vendors/vue' && !rd.optPlan.dedupeVue && rd.rdMods.vendorsVuePath) {
+          return rd.rdMods.vendorsVuePath
+        }
+        if (source.startsWith('virtual:$histoire-preview-runtime')) return '/__resolved__virtual:$histoire-preview-runtime'
+        if (source.startsWith('virtual:$histoire-config')) return '\0virtual:$histoire-config'
+        if (source.startsWith('virtual:$histoire-theme')) return themeCssId
+        if (source.startsWith('virtual:$histoire-support-plugins-client')) return '\0virtual:$histoire-support-plugins-client'
+        if (source.startsWith('virtual:$histoire-setup') || source === 'virtual:$histoire-noop') return '\0virtual:$histoire-noop'
+        if (source.startsWith('virtual:$histoire-generated-global-setup')) return '\0virtual:$histoire-generated-global-setup'
+        if (source.startsWith('virtual:')) bailoutRolldown('unknown-virtual:' + source)
+        return null
+      },
+    },
+    load: {
+      filter: { id: /^(?:\/__resolved__virtual:|\0virtual:)/ },
+      handler(id: string) {
+        if (id === '/__resolved__virtual:$histoire-preview-runtime') {
+          return { code: previewRuntimeCode, moduleType: 'js' }
+        }
+        if (id === '\0virtual:$histoire-config') {
+          return { code: resolvedSandboxConfigCode(ctx), moduleType: 'js' }
+        }
+        if (id === themeCssId) {
+          if (!cssSeen.has(themeCssId)) {
+            cssSeen.add(themeCssId)
+            cssChunks.push(rd.rdMods.leanVirtual.resolvedTheme(ctx))
+          }
+          return { code: '', moduleType: 'js' }
+        }
+        if (id === '\0virtual:$histoire-support-plugins-client') {
+          return { code: rd.rdMods.leanVirtual.resolvedSupportPluginsClient(ctx), moduleType: 'js' }
+        }
+        if (id === '\0virtual:$histoire-noop') {
+          return { code: 'export default () => {}\n', moduleType: 'js' }
+        }
+        if (id === '\0virtual:$histoire-generated-global-setup') {
+          return { code: 'export const hasSetupVanilla = false\n', moduleType: 'js' }
+        }
+        return null
+      },
+    },
+  })
+
+  // 4. Direct Vue SFC compiler (for Vue projects) with per-file mtime+size cache.
+  if (rd.plan.framework === 'vue' && rd.vueSfcMod) {
+    const vueSfc = rd.vueSfcMod
+    plugins.push({
+      name: 'design-hst-direct-vue-sfc',
+      load: {
+        filter: { id: /\.vue$/ },
+        handler(id: string) {
+          if (id.startsWith('\0')) return null
+          const compiled = compileDirectVueSfc(vueSfc, id, rootAbs, rd.sfcCache)
+          if (compiled.styles.length && !cssSeen.has('vue:' + id)) {
+            cssSeen.add('vue:' + id)
+            for (const s of compiled.styles) cssChunks.push(s)
+          }
+          return { code: compiled.code, moduleType: compiled.moduleType }
+        },
+      },
+    })
+  }
+
+  // 5. CSS, static assets, `__HISTOIRE_DEV__`, `import.meta.*` guard, and style emission.
+  plugins.push({
+    name: 'design-hst-direct-assets',
+    resolveId: {
+      filter: {
+        id: /\?|\.(?:css|scss|sass|less|styl|stylus|pcss|postcss|wasm|svelte|mdx|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|eot|otf|mp4|webm|ogg|mp3|wav|flac|aac)$/i,
+      },
+      handler(this: any, source: string, importer?: string) {
+        if (source.startsWith('\0')) return null
+        if (source.includes('?')) bailoutRolldown('query:' + source)
+        if (UNSUPPORTED_EXT.test(source) || /\.module\.css$/i.test(source)) {
+          bailoutRolldown('ext:' + source)
+        }
+        const isCss = /\.css$/i.test(source)
+        const isAsset = !isCss && STATIC_ASSET_EXT.test(source)
+        if (!isCss && !isAsset) return null
+
+        const finish = (resolvedPath: string | undefined) => {
+          if (!resolvedPath || !existsSync(resolvedPath)) return null
+          if (isCss) {
+            const vid = '\0design-hst-css:' + resolvedPath.replace(/\.css$/i, '.js')
+            cssIdToPath.set(vid, resolvedPath)
+            return { id: vid, moduleSideEffects: true }
+          }
+          const vid = '\0design-hst-asset:' + resolvedPath + '.js'
+          assetIdToPath.set(vid, resolvedPath)
+          return { id: vid, moduleSideEffects: false }
+        }
+
+        if (source.startsWith('.')) {
+          if (!importer || importer.startsWith('\0')) bailoutRolldown('rel-no-importer:' + source)
+          return finish(resolvePath(dirname(importer), source))
+        }
+        if (source.startsWith('/')) {
+          return finish(existsSync(source) ? source : join(base, source.slice(1)))
+        }
+        return this.resolve(source, importer, { skipSelf: true }).then((res: any) => {
+          if (!res || res.external || !res.id || res.id.startsWith('\0')) return null
+          return finish(res.id)
+        })
+      },
+    },
+    load: {
+      filter: { id: /^\0design-hst-(?:css|asset):/ },
+      handler(this: any, id: string) {
+        const cssPath = cssIdToPath.get(id)
+        if (cssPath) {
+          const cssText = readFileSync(cssPath, 'utf8')
+          if (hasUnsupportedCssFeatures(cssText)) bailoutRolldown('css-feature:' + cssPath)
+          if (!cssSeen.has(cssPath)) {
+            cssSeen.add(cssPath)
+            cssChunks.push(cssText)
+          }
+          return { code: '', moduleType: 'js' }
+        }
+        const assetPath = assetIdToPath.get(id)
+        if (assetPath) {
+          const buf = readFileSync(assetPath)
+          const ext = extname(assetPath).toLowerCase()
+          if (buf.length < 4096) {
+            const mime = ASSET_MIME[ext] ?? 'application/octet-stream'
+            return {
+              code: `export default ${JSON.stringify(`data:${mime};base64,${buf.toString('base64')}`)};\n`,
+              moduleType: 'js',
+            }
+          }
+          const hash = createHash('sha256').update(buf).digest('base64url').slice(0, 8)
+          const stem = basename(assetPath, extname(assetPath))
+          const fileName = `assets/${stem}-${hash}${ext}`
+          this.emitFile({ type: 'asset', fileName, source: buf })
+          return {
+            code: `export default ${JSON.stringify('/' + fileName)};\n`,
+            moduleType: 'js',
+          }
+        }
+        return null
+      },
+    },
+    transform: {
+      filter: { id: { exclude: [/^\0/, /^\/__resolved__virtual:/, /[\\/]node_modules[\\/]/] }, code: /(?:import\.meta\.|__HISTOIRE_DEV__)/ },
+      handler(code: string, id: string) {
+        if (code.includes('import.meta.')) {
+          if (
+            /\bimport\.meta\.(?:glob|hot|url)\b/.test(code) ||
+            /\bimport\.meta\.env(?!\.(?:MODE|BASE_URL|PROD|DEV|SSR)\b)/.test(code)
+          ) {
+            bailoutRolldown('import-meta:' + id)
+          }
+        }
+        if (code.includes('__HISTOIRE_DEV__') && /\.(?:vue|[cm]?[jt]sx?)(?:$|\?)/.test(id)) {
+          return code.replaceAll('_ctx.__HISTOIRE_DEV__', 'false').replaceAll('__HISTOIRE_DEV__', 'false')
+        }
+        return null
+      },
+    },
+    generateBundle(this: any) {
+      if (cssChunks.length > 0) {
+        const combinedCss = cssChunks.join('\n')
+        const cssHash = createHash('sha256').update(combinedCss).digest('base64url').slice(0, 8)
+        this.emitFile({
+          type: 'asset',
+          fileName: `assets/style-${cssHash}.css`,
+          name: 'style.css',
+          source: combinedCss,
+        })
+      }
+    },
+  })
+
+  const sandboxEntry = join(rd.rdMods.APP_PATH, 'bundle-sandbox.js')
+  const define = buildDirectHistoireDefines(rd.plan.framework)
+  return {
+    define,
+    rolldownConfig: {
+      input: { 'bundle-sandbox': sandboxEntry },
+      cwd: base,
+      platform: 'browser',
+      onwarn() {},
+      preserveEntrySignatures: 'allow-extension',
+      treeshake: !vendorEntry,
+      transform: {
+        define,
+        ...(rd.plan.framework === 'react'
+          ? { jsx: { runtime: 'automatic', importSource: 'react' } }
+          : {}),
+      },
+      plugins,
+    },
+  }
+}
+
+async function tryPreloadRolldownHistoire(
+  root: string,
+  base: string,
+  pkg: Package,
+  found: HistoireFound,
+  state: WarmState,
+  cacheDir?: string,
+): Promise<boolean | undefined> {
+  if (!pkg.config) return undefined
+  const existing = state.histoire && state.histoire.base === base
+    ? (state.histoire as FastWarmHistoire)
+    : undefined
+  if (existing && !existing.rolldownOnly) return undefined
+
+  const session = await createOrRefreshRolldownHistoireSession(root, base, pkg, found, false, false, existing)
+  if (!session?.rolldown) return undefined
+
+  if (state.histoire && state.histoire !== session) {
+    await destroyWarmHistoire(state.histoire)
+  }
+  state.histoire = session
+
+  const rd = session.rolldown
+  const viteVersion = viteVersionFromEntry(found.viteEntry, state.viteMod)
+  const vendorKey = rd.cachedVendorKey ?? (rd.cachedVendorKey = computeHistoireVendorKey(
+    root,
+    base,
+    pkg.config,
+    found.pkgPath,
+    viteVersion,
+    rd.optPlan,
+    rd.prebundleSandbox,
+  ))
+  if (rolldownDisabledKeyByState.get(state) === vendorKey) return undefined
+
+  const vendorRoot = sharedWorkspaceVendorDir(root, cacheDir)
+  if (!state.hstVendor || state.hstVendor.key !== vendorKey) {
+    const loaded = loadVendorFromDisk(vendorRoot, vendorKey)
+    if (loaded) state.hstVendor = loaded
+  }
+
+  // Warm `previewRuntime` string cache too so parallel builds hit in 0ms.
+  const prKey = previewRuntimeCacheKey(session.ctx)
+  let previewRuntimeCode: string
+  if (session.previewRuntimeCache && session.previewRuntimeCache.key === prKey) {
+    previewRuntimeCode = session.previewRuntimeCache.code
+  } else {
+    previewRuntimeCode = trimPreviewRuntimeCode(
+      rd.rdMods.leanVirtual.previewRuntime(session.ctx),
+      session.ctx,
+      rd.rdMods.previewRuntimeTrim,
+    )
+    session.previewRuntimeCache = { key: prKey, code: previewRuntimeCode }
+  }
+
+  const vendorEntry = state.hstVendor && state.hstVendor.key === vendorKey ? state.hstVendor : undefined
+  if (vendorEntry) {
+    // Run a zero-disk-write in-memory `bundle.generate()` dry run while the peer
+    // slot warms up in the background. This initializes Rolldown's Tokio pool,
+    // warms V8 JIT across every JS plugin + `vue/compiler-sfc`, and populates
+    // `sfcCache` across the real dependency graph so the first parallel-4 build
+    // completes in ~12-18ms instead of ~50ms.
+    let warmupBundle: any
+    try {
+      const { rolldownConfig } = buildDirectHistoireRolldownConfig(
+        root,
+        base,
+        session,
+        rd,
+        vendorEntry,
+        undefined,
+        previewRuntimeCode,
+      )
+      warmupBundle = await rd.rolldownMod.rolldown(rolldownConfig)
+      await warmupBundle.generate({
+        format: 'es',
+        minify: false,
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      })
+    } catch (err) {
+      if (isRolldownBailout(err)) {
+        rolldownDisabledKeyByState.set(state, vendorKey)
+        return undefined
+      }
+      // Non-bailout error (e.g. transiently invalid file) — still keep session ready.
+    } finally {
+      await warmupBundle?.close?.().catch(() => {})
+    }
+  } else if (rd.plan.framework === 'vue' && rd.vueSfcMod) {
+    prewarmVueSfcCacheForPreload(resolvePath(base), session.ctx.storyFiles, rd.vueSfcMod, rd.sfcCache)
+  }
+
+  return Boolean(vendorEntry)
+}
+
+// Runs a direct Rolldown build of Histoire's `__sandbox.html` without importing
+// `vite` or invoking `viteMod.build`. Returns serialized story data on success,
+// or `undefined` to fall back cleanly to the existing Vite Histoire build path.
+async function tryRunRolldownHistoireBuild(
+  root: string,
+  base: string,
+  pkg: Package,
+  output: string,
+  options: Options,
+  found: HistoireFound,
+  state: WarmState | undefined,
+  changes: FileChanges | undefined,
+  cacheDir: string | undefined,
+  configOrDepsChanged: boolean,
+): Promise<any | undefined> {
+  const existing = state?.histoire && state.histoire.base === base
+    ? (state.histoire as FastWarmHistoire)
+    : undefined
+  // If an existing full-Vite session is already warm for a non-Rolldown project, keep using it
+  // unless config/deps changed.
+  if (existing && !existing.rolldownOnly && !configOrDepsChanged) return undefined
+
+  const changedList = changes && !changes.all ? [...changes.changed, ...changes.deleted] : []
+  const rolldownInvalidated = configOrDepsChanged || changedList.some(f => ROLLDOWN_INVALIDATING.test(f.replaceAll('\\', '/')))
+  if (rolldownInvalidated && state) {
+    rolldownDisabledKeyByState.delete(state)
+  }
+  const storyTopologyChanged = Boolean(
+    !changes || changes.all || changedList.some(f => /\.(?:story|stories)\.|(\.md$)/.test(f)),
+  )
+
+  const session = await createOrRefreshRolldownHistoireSession(
+    root,
+    base,
+    pkg,
+    found,
+    rolldownInvalidated,
+    storyTopologyChanged,
+    existing,
+  )
+  if (!session?.rolldown) return undefined
+
+  const rd = session.rolldown
+  const ctx = session.ctx
+  ctx.config.outDir = output
+  const allowVendor = Boolean(state)
+  const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, cacheDir) : undefined
+  if (rolldownInvalidated) rd.cachedVendorKey = undefined
+  const vendorKey = rd.cachedVendorKey ?? (rd.cachedVendorKey = computeHistoireVendorKey(
+    root,
+    base,
+    pkg.config!,
+    found.pkgPath,
+    viteVersionFromEntry(found.viteEntry, state?.viteMod),
+    rd.optPlan,
+    rd.prebundleSandbox,
+  ))
+  if (state && rolldownDisabledKeyByState.get(state) === vendorKey) return undefined
+
+  // Invalidate cached SFC compilations for any edited files (or all on TS/JSON/full edits).
+  if (!changes || changes.all || rolldownInvalidated) {
+    rd.sfcCache.clear()
+  } else {
+    const edited = editedFiles(base, changes)
+    if (edited.some(f => /\.(?:[cm]?tsx?|json)$/.test(f))) {
+      rd.sfcCache.clear()
+      forgetVueTypes([base], edited)
+    } else {
+      for (const f of edited) {
+        rd.sfcCache.delete(f)
+        try { rd.sfcCache.delete(realpathSync(f)) } catch {}
+      }
+    }
+  }
+
+  let vendorEntry: VendorCacheEntry | undefined
+  if (allowVendor && vendorRoot && state!.hstVendorDisabledKey !== vendorKey) {
+    vendorEntry = state!.hstVendor?.key === vendorKey ? state!.hstVendor : loadVendorFromDisk(vendorRoot, vendorKey)
+    if (vendorEntry) state!.hstVendor = vendorEntry
+  }
+
+  const shouldObserve = Boolean(
+    allowVendor && !vendorEntry && vendorRoot && state!.hstVendorDisabledKey !== vendorKey,
+  )
+  const observeState: GraphObserveState | undefined = shouldObserve ? { frontier: [] } : undefined
+
+  const prKey = previewRuntimeCacheKey(ctx)
+  let previewRuntimeCode: string
+  if (session.previewRuntimeCache && session.previewRuntimeCache.key === prKey) {
+    previewRuntimeCode = session.previewRuntimeCache.code
+  } else {
+    previewRuntimeCode = trimPreviewRuntimeCode(
+      rd.rdMods.leanVirtual.previewRuntime(ctx),
+      ctx,
+      rd.rdMods.previewRuntimeTrim,
+    )
+    session.previewRuntimeCache = { key: prKey, code: previewRuntimeCode }
+  }
+
+  const { rolldownConfig, define } = buildDirectHistoireRolldownConfig(
+    root,
+    base,
+    session,
+    rd,
+    vendorEntry,
+    observeState,
+    previewRuntimeCode,
+  )
+
+  const hasArgs = Boolean(options.args && Object.keys(options.args).length)
+  const serializedStories = serializeDirectStories(ctx)
+
+  await mkdir(output, { recursive: true })
+  const ioTask = Promise.all([
+    vendorEntry ? copyVendorFiles(vendorEntry, output) : Promise.resolve(),
+    linkDirectAssets(output, rd.optPlan.directCss),
+    writeFile(join(output, 'histoire.json'), JSON.stringify(serializedStories), 'utf8'),
+    copyFile(HISTOIRE_CONTROLS_URL, join(output, hasArgs ? '__sandbox.html' : '__design-controls.html')),
+  ])
+
+  let bundle: any
+  let result: any
+  try {
+    bundle = await rd.rolldownMod.rolldown(rolldownConfig)
+    ;[result] = await Promise.all([
+      bundle.write({
+        dir: output,
+        format: 'es',
+        minify: false,
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash][extname]',
+      }),
+      ioTask,
+    ])
+  } catch (err) {
+    await ioTask.catch(() => {})
+    if (isRolldownBailout(err)) {
+      if (state) rolldownDisabledKeyByState.set(state, vendorKey)
+      await emptyOutputDir(output)
+      return undefined
+    }
+    throw err
+  } finally {
+    await bundle?.close?.().catch(() => {})
+  }
+
+  const styleOutput = result.output.find((o: any) => o.name === 'style.css' && o.type === 'asset')
+  const sandboxOutput = result.output.find((o: any) => o.name === 'bundle-sandbox' && o.type === 'chunk')
+  if (!sandboxOutput) {
+    if (state) rolldownDisabledKeyByState.set(state, vendorKey)
+    await emptyOutputDir(output)
+    return undefined
+  }
+
+  let sandboxHtml: string = rd.rdMods.generateEntryHtml(sandboxOutput.fileName, styleOutput?.fileName ?? '', {}, ctx)
+  const htmlBase = '/'
+  if (!styleOutput) {
+    sandboxHtml = sandboxHtml.replace(`<link rel="stylesheet" href="${htmlBase}">`, '')
+  }
+
+  const extraCssTags: string[] = []
+  if (rd.optPlan.directCss) {
+    for (const rel of rd.optPlan.directCss.cssLinks) {
+      extraCssTags.push(`  <link rel="stylesheet" href="${rd.optPlan.directCss.urlBase}${rel}">`)
+    }
+  }
+  if (extraCssTags.length) {
+    const cssBlock = extraCssTags.join('\n')
+    if (sandboxHtml.includes('<link rel="stylesheet"')) {
+      sandboxHtml = sandboxHtml.replace('<link rel="stylesheet"', cssBlock.trimStart() + '\n  <link rel="stylesheet"')
+    } else if (sandboxHtml.includes('</head>')) {
+      sandboxHtml = sandboxHtml.replace('</head>', cssBlock + '\n</head>')
+    } else {
+      sandboxHtml = cssBlock + '\n' + sandboxHtml
+    }
+  }
+
+  const preloadHrefs = new Set<string>()
+  const localStoryChunks = result.output.filter((o: any) =>
+    o &&
+    o.type === 'chunk' &&
+    typeof o.fileName === 'string' &&
+    o.fileName !== sandboxOutput.fileName &&
+    !/(?:^|\/)(?:events|HstJsonEditor)(?:-|.)/.test(o.fileName),
+  )
+  const shouldPreloadLocal = localStoryChunks.length > 0 && localStoryChunks.length <= 12
+  if (vendorEntry) {
+    for (const vf of collectVendorPreloadsForEntry(result.output, sandboxOutput, '/__vendor/', vendorEntry)) {
+      preloadHrefs.add(`/__vendor/${vf}`)
+    }
+    if (shouldPreloadLocal) {
+      for (const chunk of localStoryChunks) {
+        for (const vf of collectVendorPreloadsForEntry(result.output, chunk, '/__vendor/', vendorEntry)) {
+          preloadHrefs.add(`/__vendor/${vf}`)
+        }
+      }
+    }
+  }
+  if (shouldPreloadLocal) {
+    for (const chunk of localStoryChunks) {
+      preloadHrefs.add(`${htmlBase}${chunk.fileName}`)
+    }
+  }
+  if (preloadHrefs.size) {
+    const preloads = [...preloadHrefs]
+      .sort()
+      .map(href => `  <link rel="modulepreload" href="${href}">`)
+      .join('\n')
+    sandboxHtml = sandboxHtml.includes('</head>')
+      ? sandboxHtml.replace('</head>', preloads + '\n</head>')
+      : preloads + '\n' + sandboxHtml
+  }
+
+  await writeFile(join(output, hasArgs ? '__design-story.html' : '__sandbox.html'), sandboxHtml, 'utf8')
+
+  if (state) {
+    if (state.histoire && state.histoire !== session) {
+      await destroyWarmHistoire(state.histoire)
+    }
+    state.histoire = session
+  }
+
+  if (shouldObserve && observeState && observeState.frontier.length > 0 && state && vendorRoot) {
+    const vendorExtraPlugins: any[] = []
+    const vendorFrontier = [...observeState.frontier]
+
+    if (rd.prebundleSandbox) {
+      const sandboxReal = realpathOrSelf(join(rd.rdMods.APP_PATH, 'bundled', 'sandbox.js'))
+      const sandboxOrig = join(rd.rdMods.APP_PATH, 'bundled', 'sandbox.js')
+      if (existsSync(sandboxReal)) {
+        const nmKeys = new Set<string>()
+        const kReal = computeNodeModulesKey(sandboxReal, root, base)
+        const kOrig = computeNodeModulesKey(sandboxOrig, root, base)
+        if (kReal) nmKeys.add(kReal)
+        if (kOrig) nmKeys.add(kOrig)
+        if (nmKeys.size) {
+          vendorFrontier.push({
+            id: sandboxReal,
+            isEsm: true,
+            bareSpecs: ['@histoire/app/sandbox'],
+            nmKeys: [...nmKeys].sort(),
+          })
+          vendorExtraPlugins.push(
+            createHistoireSandboxOptimizePlugin(rd.optPlan, base, [], true),
+            {
+              name: 'design-hst-vendor-shared-alias',
+              resolveId: {
+                filter: { id: /^@histoire\/(?:shared$|vendors\/vue$)/ },
+                handler(source: string) {
+                  if (source === '@histoire/shared') return rd.rdMods.histoireSharedPath
+                  if (source === '@histoire/vendors/vue' && !rd.optPlan.dedupeVue && rd.rdMods.vendorsVuePath) {
+                    return rd.rdMods.vendorsVuePath
+                  }
+                  return null
+                },
+              },
+            },
+            createLeanSandboxVirtualPlugin(
+              ctx,
+              found.hnode,
+              rd.rdMods.leanVirtual,
+              rd.rdMods.previewRuntimeTrim,
+              true,
+            ),
+          )
+        }
+      }
+    } else if (rd.optPlan.dedupeVue) {
+      vendorExtraPlugins.push(createVendorVueDedupePlugin(base, true))
+    }
+
+    const pending = prebundleHistoireVendorWithRolldown(rd.rolldownMod, base, {
+      define,
+      extraPlugins: vendorExtraPlugins,
+      vendorRoot,
+      key: vendorKey,
+      frontier: vendorFrontier,
+      onReady: entry => { state.hstVendor = entry },
+      onDisable: key => { state.hstVendorDisabledKey = key },
+    }).catch(() => {}).finally(() => {
+      if (state.hstVendorPending === pending) state.hstVendorPending = undefined
+    })
+    state.hstVendorPending = pending
+  }
+
+  return serializedStories
+}
+
 export async function destroyWarmHistoire(h?: WarmHistoire) {
   if (!h) return
   await h.collector?.destroy?.().catch(() => {})
@@ -3286,9 +5311,18 @@ export async function preloadHistoire(
       const prevNodeEnv = process.env.NODE_ENV
       if (prevCwd !== base) process.chdir(base)
       try {
+        // Fast path: pre-warm Direct Rolldown Histoire session without importing Vite.
+        const rdWarm = await tryPreloadRolldownHistoire(root, base, pkg, found, state, cacheDir)
+        if (rdWarm !== undefined) return rdWarm
+
         let session = state.histoire && state.histoire.base === base
           ? (state.histoire as FastWarmHistoire)
           : undefined
+        if (session?.rolldownOnly) {
+          await destroyWarmHistoire(session)
+          state.histoire = undefined
+          session = undefined
+        }
 
         if (!session) {
           if (state.histoire) {
@@ -3402,6 +5436,7 @@ export async function buildHistoireFast(
   if (configOrDepsChanged && state) {
     state.hstVendor = undefined
     state.hstVendorDisabledKey = undefined
+    rolldownDisabledKeyByState.delete(state)
     if (state.histoire) {
       const warm = state.histoire as FastWarmHistoire
       warm.buildCfg = undefined
@@ -3423,9 +5458,34 @@ export async function buildHistoireFast(
       const prevCwd = process.cwd()
       if (prevCwd !== base) process.chdir(base)
       try {
+        // Fast path: Direct Rolldown Histoire sandbox build (no `vite` import,
+        // no `viteMod.build`). Bails out cleanly via `undefined` on any dynamic
+        // story, controls, docs, custom Vite/Histoire config, or unsupported CSS/asset.
+        const directSerialized = await tryRunRolldownHistoireBuild(
+          root,
+          base,
+          pkg,
+          output,
+          options,
+          found,
+          state,
+          changes,
+          cacheDir,
+          configOrDepsChanged,
+        )
+        if (directSerialized !== undefined) {
+          serializedStories = directSerialized
+          return
+        }
+
         let session = state?.histoire && state.histoire.base === base
           ? (state.histoire as FastWarmHistoire)
           : undefined
+        if (session?.rolldownOnly) {
+          await destroyWarmHistoire(session)
+          if (state?.histoire === session) state.histoire = undefined
+          session = undefined
+        }
 
         if (!session) {
           if (state?.histoire) {

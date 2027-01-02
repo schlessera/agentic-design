@@ -199,6 +199,7 @@ struct MaterializedRefresh {
     source_dir: PathBuf,
     manifest: source::Manifest,
     observed: HashMap<PathBuf, source::FileMetaKey>,
+    verify_meta: Option<source::RefreshVerifyMeta>,
     scope: Option<crate::scope::Scope>,
     branch: String,
     changed_files: Value,
@@ -310,7 +311,7 @@ fn refresh(
                         .context(InterruptedRefresh)?;
                     fs::create_dir(dir_ref)?;
                     let branch = prep.branch.clone();
-                    let (manifest, observed) = source::materialize_refresh_unverified(
+                    let (manifest, observed, verify_meta) = source::materialize_refresh_unverified(
                         checkout_ref,
                         prev_snapshot_ref,
                         prev,
@@ -322,10 +323,11 @@ fn refresh(
                         let (verified, scope) = std::thread::scope(|s2| {
                             let v = s2.spawn(|| {
                                 crate::logs::scoped(inner_req, || {
-                                    source::verify_observed(
+                                    source::verify_observed_fast(
                                         checkout_ref,
                                         &manifest,
                                         Some(&observed),
+                                        verify_meta.as_ref(),
                                     )
                                 })
                             });
@@ -348,6 +350,7 @@ fn refresh(
                         source_dir: source_dir_ref.clone(),
                         manifest,
                         observed,
+                        verify_meta,
                         scope,
                         branch,
                         changed_files,
@@ -786,56 +789,62 @@ fn rebuild(
     claim: Option<&str>,
     input: RefreshInput,
 ) -> Result<Task> {
-    let (target, dir, manifest, scope, branch, captured_changed_files, observed) = match input {
-        RefreshInput::Materialized(mat_res) => {
-            let mat = (*mat_res)?;
-            if mat.target.is_some() && task.input_scope.is_some() && task.input_scope != mat.scope {
-                return Err(anyhow::anyhow!(
+    let (target, dir, manifest, scope, branch, captured_changed_files, observed, verify_meta) =
+        match input {
+            RefreshInput::Materialized(mat_res) => {
+                let mat = (*mat_res)?;
+                if mat.target.is_some()
+                    && task.input_scope.is_some()
+                    && task.input_scope != mat.scope
+                {
+                    return Err(anyhow::anyhow!(
                     "Server preview scope changed. Check dependencies or reopen with options.fullProject."
                 )
                 .context(InterruptedRefresh));
+                }
+                (
+                    mat.target,
+                    mat.dir,
+                    mat.manifest,
+                    mat.scope,
+                    mat.branch,
+                    mat.changed_files,
+                    Some(mat.observed),
+                    mat.verify_meta,
+                )
             }
-            (
-                mat.target,
-                mat.dir,
-                mat.manifest,
-                mat.scope,
-                mat.branch,
-                mat.changed_files,
-                Some(mat.observed),
-            )
-        }
-        RefreshInput::Legacy => {
-            let target =
-                crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
-            let dir = store.root(task).join(&next[0].id);
-            fs::create_dir(&dir)?;
-            let source_dir = dir.join("source");
-            let manifest = source::capture(&task.checkout, &source_dir)?;
-            let scope = crate::packages::plan(task, &source_dir);
-            if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
-                return Err(anyhow::anyhow!(
+            RefreshInput::Legacy => {
+                let target = crate::offload::target(&store.home, &task.checkout)
+                    .context(InterruptedRefresh)?;
+                let dir = store.root(task).join(&next[0].id);
+                fs::create_dir(&dir)?;
+                let source_dir = dir.join("source");
+                let manifest = source::capture(&task.checkout, &source_dir)?;
+                let scope = crate::packages::plan(task, &source_dir);
+                if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
+                    return Err(anyhow::anyhow!(
                     "Server preview scope changed. Check dependencies or reopen with options.fullProject."
                 )
                 .context(InterruptedRefresh));
+                }
+                let branch = checkout_branch(&task.checkout)?;
+                let captured = compare(store, task, &manifest, &branch)?;
+                ensure!(
+                    captured["changed"] == true,
+                    "Source edit was reverted. Retry."
+                );
+                (
+                    target,
+                    dir,
+                    manifest,
+                    scope,
+                    branch,
+                    captured["changedFiles"].clone(),
+                    None,
+                    None,
+                )
             }
-            let branch = checkout_branch(&task.checkout)?;
-            let captured = compare(store, task, &manifest, &branch)?;
-            ensure!(
-                captured["changed"] == true,
-                "Source edit was reverted. Retry."
-            );
-            (
-                target,
-                dir,
-                manifest,
-                scope,
-                branch,
-                captured["changedFiles"].clone(),
-                None,
-            )
-        }
-    };
+        };
     let mut staged = task.clone();
     staged.revisions[0] = next[0].clone();
     staged.input_scope = scope.clone();
@@ -979,7 +988,12 @@ fn rebuild(
     {
         return Err(anyhow::anyhow!("Build permission changed").context(InterruptedRefresh));
     }
-    source::verify_observed(&task.checkout, &manifest, observed.as_ref())?;
+    source::verify_observed_fast(
+        &task.checkout,
+        &manifest,
+        observed.as_ref(),
+        verify_meta.as_ref(),
+    )?;
     ensure!(
         branch == checkout_branch(&task.checkout)?,
         "Branch changed during refresh. Retry."

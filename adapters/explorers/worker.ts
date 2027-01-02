@@ -73,9 +73,15 @@ for await (const line of rl) {
   if (req.op === 'ping') {
     if (idleTimer) clearTimeout(idleTimer)
     send({ id: req.id, ok: true, result: { pong: true } })
-    // Preload build.ts asynchronously after responding so cold warmup slots
-    // have discover/catalog/settings ready before the first build arrives.
-    if (!buildModPromise) setImmediate(() => { void loadBuild().catch(() => {}) })
+    // Preload build.ts asynchronously after responding, and if still idle once
+    // build.ts loads, also warm deferred bundler modules before the first build arrives.
+    if (!buildModPromise) {
+      setImmediate(() => {
+        void loadBuild().then(mod => {
+          if (!busy && !closing) mod.warmupBuildModules?.()
+        }).catch(() => {})
+      })
+    }
     if (!closing && !process.stdin.readableEnded) armIdle()
     continue
   }

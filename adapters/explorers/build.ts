@@ -1,33 +1,77 @@
 // This adapter runs in a disposable copy. It never writes to the selected checkout.
 import { execFileSync, spawn } from 'node:child_process'
 import { printBuild, recordBuildTiming, runBuildCommand } from './commands.ts'
-import {
-  AppBuildWorker,
-  buildViteAppFast,
-  cleanEnv,
-  findInModules,
-  preloadViteAppEntry,
-  withStdoutToStderr,
-  type FileChanges,
-  type WarmState,
-} from './vite-app-fast.ts'
+import type { AppBuildWorker, FileChanges, WarmState } from './vite-app-fast.ts'
 import { accessSync, constants as fsConstants, existsSync, statSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
 import { basename, delimiter, dirname, join, posix, relative, resolve, sep } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { discover, selectPackage, type Package } from './discover.ts'
-import { histoireCatalog, selectExample, storybookCatalog, type Built, type Example, type Options } from './catalog.ts'
-import { previewSettings, type PreviewSettings } from './settings.ts'
+import type { Built, Example, Options } from './catalog.ts'
+import type { PreviewSettings } from './settings.ts'
 
 // Capture and immediately scrub internal cache path before any project code runs.
 const envCacheDir = process.env.DESIGN_PREVIEW_CACHE
 if (envCacheDir !== undefined) delete process.env.DESIGN_PREVIEW_CACHE
+
+let viteAppFastMod: typeof import('./vite-app-fast.ts') | undefined
+let viteAppFastModPromise: Promise<typeof import('./vite-app-fast.ts')> | undefined
+const loadViteAppFast = () => (viteAppFastModPromise ??= import('./vite-app-fast.ts').then(m => (viteAppFastMod = m)))
+
+let catalogMod: typeof import('./catalog.ts') | undefined
+let catalogModPromise: Promise<typeof import('./catalog.ts')> | undefined
+const loadCatalog = () => (catalogModPromise ??= import('./catalog.ts').then(m => (catalogMod = m)))
+
+let settingsModPromise: Promise<typeof import('./settings.ts')> | undefined
+const loadSettings = () => (settingsModPromise ??= import('./settings.ts'))
 
 let fastModPromise: Promise<typeof import('./fast.ts')> | undefined
 const loadFast = () => (fastModPromise ??= import('./fast.ts'))
 
 let histoireModPromise: Promise<typeof import('./histoire-fast.ts')> | undefined
 const loadHistoireFast = () => (histoireModPromise ??= import('./histoire-fast.ts'))
+
+let hostRolldownUrl: string | null | undefined
+let hostRolldownPreload: Promise<unknown> | undefined
+function preloadHostRolldownEarly(): Promise<unknown> {
+  if (hostRolldownPreload) return hostRolldownPreload
+  if (hostRolldownUrl === undefined) {
+    try {
+      const p = fileURLToPath(new URL('../../node_modules/rolldown/dist/index.mjs', import.meta.url))
+      hostRolldownUrl = existsSync(p) ? pathToFileURL(p).href : null
+    } catch {
+      hostRolldownUrl = null
+    }
+  }
+  if (!hostRolldownUrl) return Promise.resolve()
+  hostRolldownPreload = import(hostRolldownUrl).catch(() => undefined)
+  return hostRolldownPreload
+}
+
+// Preload deferred modules during idle ping warmup so pre-spawned slots have
+// everything parsed before the first build arrives without delaying installAsync
+// when a cold build arrives immediately after worker spawn.
+export function warmupBuildModules() {
+  void loadViteAppFast().catch(() => {})
+  void loadCatalog().catch(() => {})
+  void preloadHostRolldownEarly()
+}
+
+function cleanEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  delete env.NODE_ENV
+  delete env.DESIGN_HOME
+  delete env.DESIGN_BUILD_TIMINGS
+  delete env.DESIGN_PREVIEW_CACHE
+  env.CI = '1'
+  env.STORYBOOK_DISABLE_TELEMETRY = '1'
+  env.HST_DISABLE_TELEMETRY = '1'
+  for (const [k, v] of Object.entries(extra)) {
+    if (v === undefined) delete env[k]
+    else env[k] = v
+  }
+  return env
+}
 
 export type BuildRuntime = {
   skipInstall?: boolean
@@ -47,8 +91,18 @@ function run(cwd: string, command: string, ...args: string[]) {
 
 const OFFLINE_MISS = /ENOTCACHED|ERR_OFFLINE|EAI_AGAIN|ENOTFOUND|not in cache|no cached|only-if-cached|\boffline\b/i
 
+let cachedPathEnv: string | undefined
+const cachedPathLookups = new Map<string, { path: string; index: number } | undefined>()
+
 function findInPath(cmd: string): { path: string; index: number } | undefined {
-  const dirs = (process.env.PATH ?? '').split(delimiter)
+  const pathEnv = process.env.PATH ?? ''
+  if (pathEnv !== cachedPathEnv) {
+    cachedPathEnv = pathEnv
+    cachedPathLookups.clear()
+  } else if (cachedPathLookups.has(cmd)) {
+    return cachedPathLookups.get(cmd)
+  }
+  const dirs = pathEnv.split(delimiter)
   for (let index = 0; index < dirs.length; index++) {
     const dir = dirs[index]
     if (!dir) continue
@@ -56,10 +110,13 @@ function findInPath(cmd: string): { path: string; index: number } | undefined {
     try {
       if (statSync(candidate).isFile()) {
         accessSync(candidate, fsConstants.X_OK)
-        return { path: candidate, index }
+        const hit = { path: candidate, index }
+        cachedPathLookups.set(cmd, hit)
+        return hit
       }
     } catch {}
   }
+  cachedPathLookups.set(cmd, undefined)
   return undefined
 }
 
@@ -427,7 +484,7 @@ export function temporarySubject(pkg: Package, options: Options) {
 // Storybook. The Vite project retains its aliases, CSS, and rendering plugins.
 async function temporaryStorybook(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
   const { component, componentName } = temporarySubject(pkg, options)
-  const { buildTemporaryStorybookFast } = await loadFast()
+  const [{ buildTemporaryStorybookFast }, { storybookCatalog }] = await Promise.all([loadFast(), loadCatalog()])
   await buildTemporaryStorybookFast(
     root, base, pkg, output, component, componentName,
     dir => install(dir),
@@ -495,7 +552,9 @@ function histoireCatalogFromData(
 async function nativeHistoire(root: string, base: string, pkg: Package, output: string, options: Options, runtime: BuildRuntime) {
   const { buildHistoireFast } = await loadHistoireFast()
   const serialized = await buildHistoireFast(root, base, pkg, output, options, runtime.state, scopeChanges(runtime.changes, pkg.path), runtime.cacheDir)
-  return serialized ? histoireCatalogFromData(serialized, options) : await histoireCatalog(output, options)
+  if (serialized) return histoireCatalogFromData(serialized, options)
+  const { histoireCatalog } = await loadCatalog()
+  return await histoireCatalog(output, options)
 }
 
 async function application(
@@ -507,18 +566,21 @@ async function application(
   runtime: BuildRuntime,
   isolateThread = false,
   appWorker?: AppBuildWorker,
+  destEmpty = false,
 ) {
   const prefix = nested ? '/__app/' : '/'
   if (
     existsSync(join(base, 'package.json')) &&
     (existsSync(join(root, 'node_modules/.bin/vite')) || (base !== root && existsSync(join(base, 'node_modules/.bin/vite'))))
   ) {
+    const { buildViteAppFast } = viteAppFastMod ?? await loadViteAppFast()
     await buildViteAppFast(root, base, destination, prefix, {
       state: runtime.state,
       isolateThread,
       appWorker,
       changes: runtime.changes,
       cacheDir: runtime.cacheDir,
+      destEmpty,
     })
   } else {
     const files = await readdir(base)
@@ -535,6 +597,16 @@ async function application(
 }
 
 const packageScreensCache = new WeakMap<Package, Record<string, unknown>>()
+
+async function preloadAppScreens(base: string, pkg: Package): Promise<void> {
+  if (packageScreensCache.has(pkg)) return
+  const pkgPath = join(base, 'package.json')
+  if (!existsSync(pkgPath)) return
+  try {
+    const manifest = JSON.parse(await readFile(pkgPath, 'utf8'))
+    packageScreensCache.set(pkg, (manifest.agenticDesign?.screens ?? {}) as Record<string, unknown>)
+  } catch {}
+}
 
 // Only an explicit native route can claim that a component state has a
 // corresponding app screen. Keep route resolution inside its built app.
@@ -588,8 +660,10 @@ function cacheDiscovery(state: WarmState | undefined, root: string, packages: Pa
   state.discovery = { root, packages, knownFiles }
 }
 
-function resolveSelection(packages: Package[], options: Options) {
-  const project = previewSettings(options.previewSettings)
+async function resolveSelection(packages: Package[], options: Options) {
+  const project = options.previewSettings !== undefined
+    ? (await loadSettings()).previewSettings(options.previewSettings)
+    : undefined
   // A named component can belong to another package. Find its owner as usual.
   const requested = options.package ?? (options.component ? undefined : project?.package)
   // An accepted installation can add Storybook to an initially temporary
@@ -616,12 +690,17 @@ export async function preload(
     packages = (await discover(root)).packages
     cacheDiscovery(runtime.state, root, packages)
   }
-  const { pkg, explorer } = resolveSelection(packages, options)
+  const { pkg, explorer } = await resolveSelection(packages, options)
   const base = join(root, pkg.path)
   const cacheDir = runtime.cacheDir ?? envCacheDir
   if (explorer === 'app' || !explorer) {
     const state = runtime.state
     if (!state) return false
+    const [{ findInModules, preloadViteAppEntry, withStdoutToStderr }] = await Promise.all([
+      viteAppFastMod ? Promise.resolve(viteAppFastMod) : loadViteAppFast(),
+      loadCatalog(),
+      preloadAppScreens(base, pkg),
+    ])
     const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
     if (!viteEntry) return false
     try {
@@ -644,15 +723,15 @@ export async function preload(
     )
     let appPromise: Promise<void> | undefined
     if (pkg.application && options.useApp !== false && !options.screen) {
-      const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
-      if (viteEntry) {
-        appPromise = (async () => {
-          if (!state.appWorker || !state.appWorker.isAlive()) {
-            state.appWorker = new AppBuildWorker()
-          }
-          await state.appWorker.preload(viteEntry, root, base, cacheDir)
-        })().catch(() => {})
-      }
+      appPromise = (async () => {
+        const { AppBuildWorker, findInModules } = viteAppFastMod ?? await loadViteAppFast()
+        const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
+        if (!viteEntry) return
+        if (!state.appWorker || !state.appWorker.isAlive()) {
+          state.appWorker = new AppBuildWorker()
+        }
+        await state.appWorker.preload(viteEntry, root, base, cacheDir)
+      })().catch(() => {})
     }
     const [warm] = await Promise.all([hstPromise, appPromise])
     return Boolean(warm)
@@ -678,9 +757,13 @@ export async function build(
   const effectiveRuntime: BuildRuntime = { ...runtime, cacheDir: runtime.cacheDir ?? envCacheDir }
   const root = await realpath(source)
   if (existsSync(join(root, '.git'))) throw new Error('Use a disposable source copy without Git metadata')
-  await mkdir(resolve(destination), { recursive: true })
-  const output = await realpath(destination)
-  if (!relative(root, output).startsWith('..' + sep) || (await readdir(output)).length) {
+  const resolvedDest = resolve(destination)
+  if (!relative(root, resolvedDest).startsWith('..' + sep)) {
+    throw new Error('Expected an empty preview directory outside the source copy')
+  }
+  const createdDest = await mkdir(resolvedDest, { recursive: true })
+  const output = await realpath(resolvedDest)
+  if (!relative(root, output).startsWith('..' + sep) || (createdDest === undefined && (await readdir(output)).length > 0)) {
     throw new Error('Expected an empty preview directory outside the source copy')
   }
   let packages: Package[]
@@ -690,65 +773,110 @@ export async function build(
   } else {
     packages = effectiveRuntime.state!.discovery!.packages
   }
-  const { pkg, explorer, settings } = resolveSelection(packages, options)
+  const { pkg, explorer, settings } = await resolveSelection(packages, options)
   const base = join(root, pkg.path)
-  const installAt = existsSync(join(root, 'package.json')) ? root : base
   const needApp = Boolean(explorer !== 'app' && pkg.application && !options.screen && options.useApp !== false)
+  const hasViteDep = Boolean(pkg.versions?.vite)
+  const maybeVite8 = Boolean(pkg.versions?.vite && !/^(?:[\^~>=<]*\s*)?[0-7]\./.test(pkg.versions.vite))
 
-  // Run dependency installation asynchronously so dynamic adapter imports and
-  // eager AppBuildWorker thread boot overlap behind `bun install` / `npm install`.
+  // Fast path for warm `explorer === 'app'` builds with skipInstall and modules already loaded.
+  if (explorer === 'app' && effectiveRuntime.skipInstall && viteAppFastMod && catalogMod) {
+    prepare(root, settings?.prepare, effectiveRuntime)
+    const path = await application(root, base, output, false, options, effectiveRuntime, false, undefined, true)
+    const appCatalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path, pkg)]
+    return { path: catalogMod.selectExample(appCatalog, story).path, explorer, framework: pkg.framework, catalog: appCatalog }
+  }
+
+  const installAt = existsSync(join(root, 'package.json')) ? root : base
+
+  // Start dependency installation asynchronously BEFORE loading heavy adapters
+  // so `bun install` / `npm install` overlaps with vite-app-fast.ts, catalog.ts,
+  // host Rolldown preloading, plan inspection, and AppBuildWorker thread boot.
   const installTask = (async () => {
     if (!options.staticPackage && !effectiveRuntime.skipInstall) {
       await installAsync(installAt, options.workspaceFilters)
     }
     // A nested example with its own lockfile can coexist with a non-workspace
     // root package. Its unhoisted explorer must resolve from its own project.
-    const independent = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb']
-      .some(file => existsSync(join(base, file)))
-    if (!effectiveRuntime.skipInstall && !options.workspaceFilters?.length && installAt !== base && !existsSync(join(base, 'node_modules')) &&
-      (independent || !existsSync(join(root, 'node_modules'))) && existsSync(join(base, 'package.json'))) {
-      await installAsync(base)
+    if (!effectiveRuntime.skipInstall && !options.workspaceFilters?.length && installAt !== base &&
+      !existsSync(join(base, 'node_modules')) && existsSync(join(base, 'package.json'))) {
+      const independent = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb']
+        .some(file => existsSync(join(base, file)))
+      if (independent || !existsSync(join(root, 'node_modules'))) {
+        await installAsync(base)
+      }
     }
   })()
 
-  const overlapTasks: Promise<unknown>[] = []
-  if (explorer === 'storybook' || explorer === 'temporary') {
-    overlapTasks.push(loadFast())
-  } else if (explorer === 'histoire') {
-    overlapTasks.push(loadHistoireFast())
+  const overlapTasks: Promise<unknown>[] = [loadCatalog()]
+  let eagerWorker: AppBuildWorker | undefined
+  let appTmp: string | undefined
+
+  if (explorer === 'app') {
+    if (hasViteDep || existsSync(join(base, 'package.json'))) {
+      if (maybeVite8 && !effectiveRuntime.state?.rolldownMod) {
+        overlapTasks.push(preloadHostRolldownEarly())
+      }
+      overlapTasks.push(
+        loadViteAppFast().then(mod => {
+          if (effectiveRuntime.state && maybeVite8) {
+            mod.prepareRolldownAppPlan(root, base, effectiveRuntime.state, effectiveRuntime.changes)
+          }
+        }),
+      )
+      overlapTasks.push(preloadAppScreens(base, pkg))
+    }
+  } else {
+    if (explorer === 'storybook' || explorer === 'temporary') {
+      overlapTasks.push(loadFast())
+    } else if (explorer === 'histoire') {
+      overlapTasks.push(loadHistoireFast())
+    }
+    if (needApp) {
+      overlapTasks.push(
+        mkdtemp(join(dirname(output), '.design-app-')).then(dir => { appTmp = dir }),
+      )
+      if (existsSync(join(base, 'package.json'))) {
+        overlapTasks.push(preloadAppScreens(base, pkg))
+        overlapTasks.push(
+          loadViteAppFast().then(({ AppBuildWorker }) => {
+            const state = effectiveRuntime.state
+            let worker: AppBuildWorker
+            if (state) {
+              if (!state.appWorker || !state.appWorker.isAlive()) {
+                state.appWorker = new AppBuildWorker()
+              }
+              worker = state.appWorker
+            } else {
+              eagerWorker = new AppBuildWorker()
+              worker = eagerWorker
+            }
+            if (maybeVite8) worker.warmHostRolldown?.()
+          }),
+        )
+      }
+    }
   }
   for (const task of overlapTasks) task.catch(() => {})
 
-  let eagerWorker: AppBuildWorker | undefined
-  if (needApp) {
-    const state = effectiveRuntime.state
-    if (state) {
-      if (!state.appWorker || !state.appWorker.isAlive()) {
-        state.appWorker = new AppBuildWorker()
-      }
-    } else {
-      eagerWorker = new AppBuildWorker()
-    }
-  }
-
-  let appTmp: string | undefined
   let catalog: Example[]
   let appPath: string | undefined
   // The task keeps 'auto', so a renamed default never breaks a saved design.
   const wanted = story === 'auto' && settings?.story ? settings.story : story
   try {
     await Promise.all([installTask, ...overlapTasks])
+    const { selectExample, storybookCatalog } = catalogMod ?? await loadCatalog()
     prepare(root, settings?.prepare, effectiveRuntime)
     if (explorer === 'app') {
-      const path = await application(root, base, output, false, options, effectiveRuntime, false)
+      const path = await application(root, base, output, false, options, effectiveRuntime, false, undefined, true)
       const appCatalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path, pkg)]
       return { path: selectExample(appCatalog, story).path, explorer, framework: pkg.framework, catalog: appCatalog }
     }
 
     let appPathPromise: Promise<string> | undefined
     if (needApp) {
-      appTmp = await mkdtemp(join(dirname(output), '.design-app-'))
-      appPathPromise = application(root, base, appTmp, true, options, effectiveRuntime, true, eagerWorker)
+      appTmp ??= await mkdtemp(join(dirname(output), '.design-app-'))
+      appPathPromise = application(root, base, appTmp, true, options, effectiveRuntime, true, eagerWorker, true)
     }
 
     const explorerPromise = (async () => {
@@ -786,6 +914,7 @@ export async function build(
       entry.title = entry.title.trim()
     }
   }
+  const { selectExample } = catalogMod ?? await loadCatalog()
   const selected = selectExample(catalog, catalog.some(row => row.id === wanted) ? wanted : story, options.variant)
   // A real application must build successfully. Only a package without a
   // consumer can use the generated settings form as its Screen observation.
