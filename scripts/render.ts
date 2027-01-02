@@ -279,9 +279,11 @@ const READY_HARNESS_SCRIPT = `(() => {
   const MC = globalThis.MessageChannel;
   const stringify = JSON.stringify;
   const defaultSelectors = ${JSON.stringify(CONTROL_SELECTORS)};
+  let started = false;
   const trigger = () => {
     const opts = globalThis.__dcOpts;
-    if (!opts) return;
+    if (!opts || started) return;
+    started = true;
     if (opts.wantControls && !opts.selectors) opts.selectors = defaultSelectors;
     const emit = payload => {
       const fn = globalThis.__designReady;
@@ -302,11 +304,17 @@ const READY_HARNESS_SCRIPT = `(() => {
       setTimeout(run, 0);
     }
   };
-  if (document.readyState === 'loading') {
-    window.addEventListener('DOMContentLoaded', trigger, { once: true });
-  } else {
-    trigger();
-  }
+  const arm = () => {
+    if (started || !globalThis.__dcOpts) return;
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', trigger, { once: true });
+      if (document.readyState !== 'loading') trigger();
+    } else {
+      trigger();
+    }
+  };
+  globalThis.__dcArm = arm;
+  arm();
 })();`
 
 async function navigateAndCheckReady(
@@ -354,7 +362,7 @@ async function navigateAndCheckReady(
       context.on('close', onClose)
     })
     ready.catch(() => {})
-    const optsScript = `globalThis.__dcOpts=${JSON.stringify({ ...opts, id })};`
+    const optsScript = `globalThis.__dcOpts=${JSON.stringify({ ...opts, id })};globalThis.__dcArm?.();`
     const navRes = await Promise.all([
       ...setupOps,
       cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: optsScript }),
@@ -537,7 +545,10 @@ async function render(
       }
       check = readyRes.value
     } else {
-      if (!blank?.pageEnabled) setup.push(cdp.send('Page.enable'))
+      // Always await Page.enable before Page.navigate on fresh sessions so
+      // fast local documents cannot fire DOMContentLoaded before InspectorPageAgent
+      // is armed to emit Page.domContentEventFired.
+      if (!blank?.pageEnabled) await cdp.send('Page.enable')
       // CDP executes commands in FIFO order on the session, so emulation
       // and navigation can be pipelined without extra round-trip waits.
       if (setup.length) {
