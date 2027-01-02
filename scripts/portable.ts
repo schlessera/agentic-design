@@ -1,12 +1,9 @@
 import { randomBytes } from 'node:crypto'
-import { readFileSync, realpathSync } from 'node:fs'
-import { copyFile, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { promisify } from 'node:util'
-import { crc32, deflateSync, inflate, inflateSync } from 'node:zlib'
-
-const inflateAsync = promisify(inflate)
+import { crc32, deflateSync, inflateSync } from 'node:zlib'
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright'
 import { selectedPreview, type Replay } from '../sdk/explorer.ts'
 import { LAUNCH_ARGS } from './render.ts'
@@ -45,13 +42,14 @@ export interface PortableHooks {
     cdp: CDPSession
     frameId?: string
     readyBinding?: boolean
+    readyHarnessId?: string
     slot?: unknown
   } | undefined>
   deferClose?: (ctx: BrowserContext, slot?: unknown) => void
   register?: (ctx: BrowserContext, slot?: unknown, pixels?: number) => void
   unregister?: (ctx: BrowserContext, slot?: unknown) => void
 }
-type Capture = { data: string; width: number; height: number }
+type Capture = { data: string; png: Buffer; width: number; height: number }
 
 const BOARD_HTML = `<!doctype html><meta charset="utf-8"><style>
   *{box-sizing:border-box} @page{margin:0}
@@ -65,6 +63,7 @@ const BOARD_HTML = `<!doctype html><meta charset="utf-8"><style>
 // Each render gets an empty browser context and a single static site. No
 // service token, other preview origins, checkout or live network is available.
 const origin = 'http://prototype.localhost'
+const originPrefix = origin + '/'
 const bridge = fileURLToPath(new URL('../adapters/explorers/bridge.js',import.meta.url))
 let cachedBridgeBody: Buffer | undefined
 let cachedBridgeBase64: string | undefined
@@ -97,6 +96,20 @@ const MIME_TYPES: Record<string, string> = {
   '.xml': 'application/xml; charset=utf-8',
 }
 
+type CdpHeaders = [{ name: 'content-type'; value: string }]
+const HEADER_CACHE = new Map<string, CdpHeaders>()
+function contentTypeHeaders(contentType: string): CdpHeaders {
+  let headers = HEADER_CACHE.get(contentType)
+  if (!headers) {
+    headers = [{ name: 'content-type', value: contentType }]
+    HEADER_CACHE.set(contentType, headers)
+  }
+  return headers
+}
+const JS_HEADERS = contentTypeHeaders('text/javascript; charset=utf-8')
+const HTML_HEADERS = contentTypeHeaders('text/html; charset=utf-8')
+const PLAIN_404_HEADERS = contentTypeHeaders('text/plain')
+
 function contentTypeFor(filePath: string): string {
   return MIME_TYPES[extname(filePath).toLowerCase()] ?? 'application/octet-stream'
 }
@@ -110,8 +123,8 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;')
 }
 
-type CachedAsset = { path: string; body: Buffer; base64: string; contentType: string }
-type AssetCache = Map<string, Promise<CachedAsset>>
+type CachedAsset = { path: string; body: Buffer; base64: string; headers: CdpHeaders }
+type AssetCache = Map<string, CachedAsset | Promise<CachedAsset>>
 const GLOBAL_ASSET_MAX_FILE = 2 * 1024 * 1024
 const GLOBAL_ASSET_MAX_TOTAL = 32 * 1024 * 1024
 const GLOBAL_ASSET_MAX_ENTRIES = 256
@@ -155,6 +168,8 @@ function encodeWinAnsiPdfString(text: string): Buffer | undefined {
   return Buffer.from(out)
 }
 
+type ParsedPdfImg = { width: number; height: number; idat: Buffer }
+
 function buildFastPdf(
   items: Array<{
     r: number
@@ -165,12 +180,14 @@ function buildFastPdf(
     label: string
     dimensions: string
     data: string
+    png?: Buffer
+    parsedPdf?: ParsedPdfImg
   }>,
   rowCount: number,
 ): Buffer | undefined {
   const parsed: Array<{
     item: (typeof items)[number]
-    img: { width: number; height: number; idat: Buffer }
+    img: ParsedPdfImg
     labelPdf: Buffer
     dimsPdf: Buffer
   }> = []
@@ -186,7 +203,7 @@ function buildFastPdf(
     const labelPdf = encodeWinAnsiPdfString(item.label)
     const dimsPdf = encodeWinAnsiPdfString(item.dimensions)
     if (!labelPdf || !dimsPdf) return undefined
-    const img = parsePngRgb(Buffer.from(item.data, 'base64'))
+    const img = item.parsedPdf ?? parsePngRgb(item.png ?? Buffer.from(item.data, 'base64'))
     if (!img) return undefined
     parsed.push({ item, img, labelPdf, dimsPdf })
   }
@@ -605,6 +622,100 @@ type ParsedPngTile = {
   bpp: 3 | 4
   idat: Buffer
   inflated?: Buffer
+  unfiltered?: boolean
+}
+
+function unfilterPngTileInPlace(parsed: ParsedPngTile, inflated: Buffer): ParsedPngTile {
+  const { width, height, bpp } = parsed
+  if (bpp !== 3) return { ...parsed, inflated }
+  const rowBytes = width * 3
+  const srcStride = 1 + rowBytes
+  if (inflated.length !== height * srcStride) return { ...parsed, inflated }
+  const src = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength)
+  const end4 = rowBytes - 3
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * srcStride
+    const filter = src[rowOff]
+    if (filter === 0) continue
+    const s = rowOff + 1
+    const p = s - srcStride
+    if (filter === 1) {
+      for (let x = 3; x < rowBytes; x++) {
+        src[s + x] = src[s + x] + src[s + x - 3]
+      }
+    } else if (filter === 2) {
+      if (y > 0) {
+        let allZero = true
+        let k = 0
+        for (; k < end4; k += 4) {
+          if ((src[s + k] | src[s + k + 1] | src[s + k + 2] | src[s + k + 3]) !== 0) {
+            allZero = false
+            break
+          }
+        }
+        if (allZero) {
+          for (; k < rowBytes; k++) {
+            if (src[s + k] !== 0) {
+              allZero = false
+              break
+            }
+          }
+        }
+        if (allZero) {
+          inflated.copy(inflated, s, p, p + rowBytes)
+        } else {
+          let x = 0
+          for (; x < end4; x += 4) {
+            src[s + x] = src[s + x] + src[p + x]
+            src[s + x + 1] = src[s + x + 1] + src[p + x + 1]
+            src[s + x + 2] = src[s + x + 2] + src[p + x + 2]
+            src[s + x + 3] = src[s + x + 3] + src[p + x + 3]
+          }
+          for (; x < rowBytes; x++) {
+            src[s + x] = src[s + x] + src[p + x]
+          }
+        }
+      }
+    } else if (filter === 3) {
+      if (y === 0) {
+        for (let x = 3; x < rowBytes; x++) {
+          src[s + x] = src[s + x] + (src[s + x - 3] >>> 1)
+        }
+      } else {
+        src[s] = src[s] + (src[p] >>> 1)
+        src[s + 1] = src[s + 1] + (src[p + 1] >>> 1)
+        src[s + 2] = src[s + 2] + (src[p + 2] >>> 1)
+        for (let x = 3; x < rowBytes; x++) {
+          src[s + x] = src[s + x] + ((src[s + x - 3] + src[p + x]) >>> 1)
+        }
+      }
+    } else if (filter === 4) {
+      if (y === 0) {
+        for (let x = 3; x < rowBytes; x++) {
+          src[s + x] = src[s + x] + src[s + x - 3]
+        }
+      } else {
+        src[s] = src[s] + src[p]
+        src[s + 1] = src[s + 1] + src[p + 1]
+        src[s + 2] = src[s + 2] + src[p + 2]
+        for (let x = 3; x < rowBytes; x++) {
+          const a = src[s + x - 3]
+          const b = src[p + x]
+          const c = src[p + x - 3]
+          const pr = a + b - c
+          const pa = pr >= a ? pr - a : a - pr
+          const pb = pr >= b ? pr - b : b - pr
+          const pc = pr >= c ? pr - c : c - pr
+          const pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+          src[s + x] = src[s + x] + pred
+        }
+      }
+    } else {
+      return { ...parsed, inflated }
+    }
+    src[rowOff] = 0
+  }
+  return { ...parsed, inflated, unfiltered: true }
 }
 
 function parsePngForFastComposite(png: Buffer): ParsedPngTile | undefined {
@@ -658,6 +769,13 @@ function compositePngTile(
   const dst = new Uint8Array(canvas.buffer, canvas.byteOffset, canvas.byteLength)
 
   if (bpp === 3) {
+    if (parsed.unfiltered) {
+      const dstBase = tileY * canvasStride + 1 + tileX * 3
+      for (let y = 0, s = 1, d = dstBase; y < height; y++, s += srcStride, d += canvasStride) {
+        inflated.copy(canvas, d, s, s + rowBytes)
+      }
+      return true
+    }
     // Zero-copy 5-type PNG scanline unfiltering directly into the output board buffer.
     const end4 = rowBytes - 3
     for (let y = 0; y < height; y++) {
@@ -830,15 +948,6 @@ function compositePngTile(
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const PNG_IEND_CHUNK = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
 
-function makePngChunk(type: string, data: Buffer): Buffer {
-  const out = Buffer.allocUnsafe(12 + data.length)
-  out.writeUInt32BE(data.length, 0)
-  out.write(type, 4, 4, 'ascii')
-  data.copy(out, 8)
-  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)) >>> 0, 8 + data.length)
-  return out
-}
-
 function fillHorizontalRun(buf: Buffer, off: number, pixels: number, r: number, g: number, b: number): void {
   if (r === g && g === b) {
     buf.fill(r, off, off + pixels * 3)
@@ -862,6 +971,7 @@ function buildFastPng(
     label: string
     dimensions: string
     data: string
+    png?: Buffer
     parsedPng?: ParsedPngTile
   }>,
   rowCount: number,
@@ -874,7 +984,7 @@ function buildFastPng(
     if (!canRenderFastPngHeader(item.label, item.dimensions, item.innerWidth)) {
       return undefined
     }
-    const img = item.parsedPng ?? parsePngForFastComposite(Buffer.from(item.data, 'base64'))
+    const img = item.parsedPng ?? parsePngForFastComposite(item.png ?? Buffer.from(item.data, 'base64'))
     if (!img || img.width !== item.capW || img.height !== item.capH) {
       return undefined
     }
@@ -968,23 +1078,26 @@ function buildFastPng(
     rowX[item.r] += item.panelWidth + 24
   }
 
-  const ihdr = Buffer.allocUnsafe(13)
-  ihdr.writeUInt32BE(boardW, 0)
-  ihdr.writeUInt32BE(boardH, 4)
-  ihdr[8] = 8  // bit depth
-  ihdr[9] = 2  // color type: Truecolor RGB
-  ihdr[10] = 0 // compression: deflate
-  ihdr[11] = 0 // filter: adaptive
-  ihdr[12] = 0 // interlace: none
   const idat = deflateSync(raw, { level: 1 })
-  return {
-    data: Buffer.concat([
-      PNG_SIGNATURE,
-      makePngChunk('IHDR', ihdr),
-      makePngChunk('IDAT', idat),
-      PNG_IEND_CHUNK,
-    ]),
-  }
+  // Single-allocation PNG assembly: 8B sig + 25B IHDR + (12 + idat.length)B IDAT + 12B IEND.
+  const out = Buffer.allocUnsafe(57 + idat.length)
+  PNG_SIGNATURE.copy(out, 0)
+  out.writeUInt32BE(13, 8)
+  out.write('IHDR', 12, 4, 'ascii')
+  out.writeUInt32BE(boardW, 16)
+  out.writeUInt32BE(boardH, 20)
+  out[24] = 8  // bit depth
+  out[25] = 2  // color type: Truecolor RGB
+  out[26] = 0  // compression: deflate
+  out[27] = 0  // filter: adaptive
+  out[28] = 0  // interlace: none
+  out.writeUInt32BE(crc32(out.subarray(12, 29)) >>> 0, 29)
+  out.writeUInt32BE(idat.length, 33)
+  out.write('IDAT', 37, 4, 'ascii')
+  idat.copy(out, 41)
+  out.writeUInt32BE(crc32(out.subarray(37, 41 + idat.length)) >>> 0, 41 + idat.length)
+  PNG_IEND_CHUNK.copy(out, 45 + idat.length)
+  return { data: out }
 }
 
 function wsInitScript(wsKey: string, theme: Tile['theme']): string {
@@ -1068,7 +1181,7 @@ const PORTABLE_CHECK_FN = `async function(opts) {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const waitUntil = (pred, message, poll = false) => {
+  const waitUntil = (pred, message, poll = false, target = document.documentElement, obsOpts = { childList: true, subtree: true, characterData: true, attributes: true }) => {
     if (pred()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let done = false;
@@ -1081,14 +1194,19 @@ const PORTABLE_CHECK_FN = `async function(opts) {
       const tick = () => { if (!done && pred()) { cleanup(); resolve(); } };
       const timer = setTimeout(() => { if (!done) { cleanup(); reject(new Error(message)); } }, remaining());
       const obs = new MutationObserver(tick);
-      obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+      obs.observe(target || document.documentElement, obsOpts);
       const interval = poll ? setInterval(tick, 4) : undefined;
       tick();
     });
   };
   if (opts.checkExplorer) {
     if (opts.isStorybook && document.querySelector('#storybook-root')) {
-      await waitUntil(() => !!document.querySelector('#storybook-root > *'), 'Timed out waiting for Storybook root');
+      const sbRoot = document.getElementById('storybook-root');
+      if (sbRoot) {
+        await waitUntil(() => sbRoot.childElementCount > 0, 'Timed out waiting for Storybook root', false, sbRoot, { childList: true });
+      } else {
+        await waitUntil(() => !!document.querySelector('#storybook-root > *'), 'Timed out waiting for Storybook root');
+      }
       if (opts.wantPicker) {
         await waitUntil(() => isVisible(document.querySelector('[data-model-trigger][aria-expanded=true]')), 'Timed out waiting for picker', true);
       }
@@ -1096,7 +1214,13 @@ const PORTABLE_CHECK_FN = `async function(opts) {
         throw new Error('Storybook failed to render this example');
       }
     } else if (opts.isHistoire) {
-      await waitUntil(() => isVisible(document.querySelector('.histoire-generic-render-story')), 'Timed out waiting for Histoire story', true);
+      await waitUntil(
+        () => isVisible(document.querySelector('.histoire-generic-render-story')),
+        'Timed out waiting for Histoire story',
+        true,
+        document.body || document.documentElement,
+        { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] },
+      );
       if (opts.hasDesignArgs) {
         if (document.body?.getAttribute('data-design-controls') !== 'applied') {
           const st = document.querySelector('[role=status]');
@@ -1128,14 +1252,14 @@ const PORTABLE_CHECK_FN = `async function(opts) {
   }
   if (opts.format === 'png' || opts.format === 'pdf') {
     const hasBody = () => !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe') ||
-      !!document.body?.innerText.trim();
+      (!!document.body?.textContent?.trim() && !!document.body.innerText.trim());
     if (!hasBody()) {
       await new Promise(resolve => {
         let done = false;
         const finish = () => { if (!done) { done = true; clearTimeout(t); obs.disconnect(); resolve(); } };
         const t = setTimeout(finish, remaining());
         const obs = new MutationObserver(() => { if (hasBody()) finish(); });
-        obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+        obs.observe(document.body || document.documentElement, { childList: true, subtree: true, characterData: true });
         if (hasBody()) finish();
       });
     }
@@ -1146,20 +1270,22 @@ const PORTABLE_CHECK_FN = `async function(opts) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), remaining())),
     ]);
   }
-  const nonLazy = Array.from(document.images).filter(img => img.loading !== 'lazy');
-  const pending = nonLazy.filter(img => !img.complete);
-  if (pending.length) {
-    await Promise.race([
-      Promise.all(pending.map(img => new Promise(resolve => {
-        if (img.complete) return resolve();
-        img.addEventListener('load', () => resolve(), { once: true });
-        img.addEventListener('error', () => resolve(), { once: true });
-      }))),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), remaining())),
-    ]);
-  }
-  if (nonLazy.length && opts.format !== 'html') {
-    await Promise.all(nonLazy.map(img => img.decode().catch(() => undefined)));
+  if (document.images.length) {
+    const nonLazy = Array.from(document.images).filter(img => img.loading !== 'lazy');
+    const pending = nonLazy.filter(img => !img.complete);
+    if (pending.length) {
+      await Promise.race([
+        Promise.all(pending.map(img => new Promise(resolve => {
+          if (img.complete) return resolve();
+          img.addEventListener('load', () => resolve(), { once: true });
+          img.addEventListener('error', () => resolve(), { once: true });
+        }))),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), remaining())),
+      ]);
+    }
+    if (nonLazy.length && opts.format !== 'html') {
+      await Promise.all(nonLazy.map(img => img.decode().catch(() => undefined)));
+    }
   }
   const wsOrigins = [];
   if (opts.wsKey) {
@@ -1359,16 +1485,18 @@ const PORTABLE_HTML_CHECK_FN = `async function(opts) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), remaining())),
     ]);
   }
-  const pending = Array.from(document.images).filter(img => img.loading !== 'lazy' && !img.complete);
-  if (pending.length) {
-    await Promise.race([
-      Promise.all(pending.map(img => new Promise(resolve => {
-        if (img.complete) return resolve();
-        img.addEventListener('load', () => resolve(), { once: true });
-        img.addEventListener('error', () => resolve(), { once: true });
-      }))),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), remaining())),
-    ]);
+  if (document.images.length) {
+    const pending = Array.from(document.images).filter(img => img.loading !== 'lazy' && !img.complete);
+    if (pending.length) {
+      await Promise.race([
+        Promise.all(pending.map(img => new Promise(resolve => {
+          if (img.complete) return resolve();
+          img.addEventListener('load', () => resolve(), { once: true });
+          img.addEventListener('error', () => resolve(), { once: true });
+        }))),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), remaining())),
+      ]);
+    }
   }
   const wsOrigins = [];
   if (opts.wsKey) {
@@ -1384,10 +1512,79 @@ const PORTABLE_HTML_CHECK_FN = `async function(opts) {
   return { visible: true, width: 0, needsBabel: false, links: [], w: 0, h: 0, wsOrigins };
 }`
 
+const PORTABLE_VISUAL_CHECK_FN = `async function(opts) {
+  const deadline = Date.now() + 10_000;
+  const remaining = () => Math.max(1, deadline - Date.now());
+  const hasBody = () => !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe') ||
+    (!!document.body?.textContent?.trim() && !!document.body.innerText.trim());
+  if (!hasBody()) {
+    await new Promise(resolve => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; clearTimeout(t); obs.disconnect(); resolve(); } };
+      const t = setTimeout(finish, remaining());
+      const obs = new MutationObserver(() => { if (hasBody()) finish(); });
+      obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+      if (hasBody()) finish();
+    });
+  }
+  if (document.fonts.status !== 'loaded') {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), remaining())),
+    ]);
+  }
+  if (document.images.length) {
+    const nonLazy = Array.from(document.images).filter(img => img.loading !== 'lazy');
+    const pending = nonLazy.filter(img => !img.complete);
+    if (pending.length) {
+      await Promise.race([
+        Promise.all(pending.map(img => new Promise(resolve => {
+          if (img.complete) return resolve();
+          img.addEventListener('load', () => resolve(), { once: true });
+          img.addEventListener('error', () => resolve(), { once: true });
+        }))),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), remaining())),
+      ]);
+    }
+    if (nonLazy.length) {
+      await Promise.all(nonLazy.map(img => img.decode().catch(() => undefined)));
+    }
+  }
+  const wsOrigins = [];
+  if (opts.wsKey) {
+    const grab = win => {
+      try {
+        const list = win?.[opts.wsKey];
+        if (Array.isArray(list)) for (const o of list) wsOrigins.push(o);
+      } catch {}
+    };
+    grab(window);
+    for (const f of document.querySelectorAll('iframe')) grab(f.contentWindow);
+  }
+  const anims = typeof document.getAnimations === 'function' ? document.getAnimations() : [];
+  const activeEl = document.activeElement;
+  const focused = activeEl && activeEl !== document.body && activeEl !== document.documentElement;
+  if (anims.length || focused) {
+    const style = document.createElement('style');
+    style.textContent = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important}';
+    (document.head || document.documentElement)?.appendChild(style);
+  }
+  return {
+    visible: true,
+    width: 0,
+    needsBabel: false,
+    links: [],
+    w: document.documentElement.scrollWidth,
+    h: document.documentElement.scrollHeight,
+    wsOrigins,
+  };
+}`
+
 function portableReadyInitScript(wsKey: string, theme: Tile['theme'], opts: Record<string, unknown>, id: number): string {
   const base = wsInitScript(wsKey, theme)
   const simpleHtml = opts.format === 'html' && !opts.checkExplorer
-  const checkFn = simpleHtml ? PORTABLE_HTML_CHECK_FN : PORTABLE_CHECK_FN
+  const simpleVisual = (opts.format === 'png' || opts.format === 'pdf') && !opts.checkExplorer
+  const checkFn = simpleHtml ? PORTABLE_HTML_CHECK_FN : simpleVisual ? PORTABLE_VISUAL_CHECK_FN : PORTABLE_CHECK_FN
   const waitEvent = simpleHtml
     ? `if(document.readyState==='complete')kick();else window.addEventListener('load',kick,{once:true})`
     : `if(document.readyState==='loading')window.addEventListener('DOMContentLoaded',kick,{once:true});else kick()`
@@ -1477,9 +1674,9 @@ async function navigateAndCheckPortable<T>(
   }
 }
 
-async function localFile(site: string, url: URL) {
-  const path = decodeURIComponent(url.pathname)
-  const file = await realpath(resolve(site, '.' + path + (path.endsWith('/') ? 'index.html' : '')))
+function localFileSync(site: string, pathname: string): string {
+  const path = decodeURIComponent(pathname)
+  const file = realpathSync(resolve(site, '.' + path + (path.endsWith('/') ? 'index.html' : '')))
   const rel = relative(site, file)
   if (rel === '..' || rel.startsWith('..' + sep)) throw new Error('Outside the preview')
   return file
@@ -1493,10 +1690,11 @@ async function render(
   closingContexts?: Promise<void>[],
   assetCache?: AssetCache,
   hooks?: PortableHooks,
+  preResolvedSite?: string,
 ): Promise<Capture | undefined> {
   const {width, height, theme, label} = tile
   const url = entry(tile)
-  const site = await realpath(tile.site)
+  const site = preResolvedSite ?? realpathSync(tile.site)
   const blank = await hooks?.acquireBlank?.(width, height, theme === 'system' ? undefined : theme, false)
   const slot = blank?.slot
   const context = blank?.context ?? await browser.newContext({
@@ -1521,57 +1719,60 @@ async function render(
   let mainDocStatus = 200
   let mainFrameId = blank?.frameId ?? ''
   const wsKey = '__dws_' + randomBytes(8).toString('hex')
-  const loadAsset = (reqUrl: URL): Promise<CachedAsset> => {
-    const load = async (): Promise<CachedAsset> => {
-      const path = await localFile(site, reqUrl)
-      const st = await stat(path, { bigint: true })
-      const statKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
-      const hit = globalAssetCache.get(statKey)
-      if (hit) {
-        // Refresh LRU order.
-        globalAssetCache.delete(statKey)
-        globalAssetCache.set(statKey, hit)
-        return { path, body: hit.body, base64: hit.base64, contentType: contentTypeFor(path) }
-      }
-      let inflight = globalAssetInFlight.get(statKey)
-      if (!inflight) {
-        inflight = readFile(path).then(body => {
-          const base64 = body.toString('base64')
-          const entry = { body, base64, size: body.length + base64.length }
-          if (body.length <= GLOBAL_ASSET_MAX_FILE) {
-            while (
-              globalAssetCache.size >= GLOBAL_ASSET_MAX_ENTRIES ||
-              (globalAssetCacheBytes + entry.size > GLOBAL_ASSET_MAX_TOTAL && globalAssetCache.size > 0)
-            ) {
-              const oldestKey = globalAssetCache.keys().next().value
-              if (oldestKey === undefined) break
-              const evicted = globalAssetCache.get(oldestKey)
-              globalAssetCache.delete(oldestKey)
-              if (evicted) globalAssetCacheBytes -= evicted.size
-            }
-            globalAssetCache.set(statKey, entry)
-            globalAssetCacheBytes += entry.size
+  const loadAsset = (pathname: string): CachedAsset | Promise<CachedAsset> => {
+    const key = assetCache ? site + '\0' + pathname : ''
+    if (assetCache) {
+      const hit = assetCache.get(key)
+      if (hit) return hit
+    }
+    const path = localFileSync(site, pathname)
+    const st = statSync(path, { bigint: true })
+    const statKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`
+    const headers = contentTypeHeaders(contentTypeFor(path))
+    const globalHit = globalAssetCache.get(statKey)
+    if (globalHit) {
+      // Refresh LRU order synchronously — zero libuv threadpool round-trip.
+      globalAssetCache.delete(statKey)
+      globalAssetCache.set(statKey, globalHit)
+      const asset: CachedAsset = { path, body: globalHit.body, base64: globalHit.base64, headers }
+      if (assetCache && assetCache.size < 256) assetCache.set(key, asset)
+      return asset
+    }
+    let inflight = globalAssetInFlight.get(statKey)
+    if (!inflight) {
+      inflight = readFile(path).then(body => {
+        const base64 = body.toString('base64')
+        const entry = { body, base64, size: body.length + base64.length }
+        if (body.length <= GLOBAL_ASSET_MAX_FILE) {
+          while (
+            globalAssetCache.size >= GLOBAL_ASSET_MAX_ENTRIES ||
+            (globalAssetCacheBytes + entry.size > GLOBAL_ASSET_MAX_TOTAL && globalAssetCache.size > 0)
+          ) {
+            const oldestKey = globalAssetCache.keys().next().value
+            if (oldestKey === undefined) break
+            const evicted = globalAssetCache.get(oldestKey)
+            globalAssetCache.delete(oldestKey)
+            if (evicted) globalAssetCacheBytes -= evicted.size
           }
-          return entry
-        }).finally(() => {
-          globalAssetInFlight.delete(statKey)
-        })
-        globalAssetInFlight.set(statKey, inflight)
-      }
-      const entry = await inflight
-      return { path, body: entry.body, base64: entry.base64, contentType: contentTypeFor(path) }
+          globalAssetCache.set(statKey, entry)
+          globalAssetCacheBytes += entry.size
+        }
+        return entry
+      }).finally(() => {
+        globalAssetInFlight.delete(statKey)
+      })
+      globalAssetInFlight.set(statKey, inflight)
     }
-    if (!assetCache) return load()
-    const key = site + '\0' + reqUrl.pathname
-    let cached = assetCache.get(key)
-    if (!cached) {
-      cached = load()
-      if (assetCache.size < 256) {
-        assetCache.set(key, cached)
-        cached.catch(() => { assetCache.delete(key) })
-      }
+    const p = inflight.then(entry => {
+      const asset: CachedAsset = { path, body: entry.body, base64: entry.base64, headers }
+      if (assetCache && assetCache.size < 256) assetCache.set(key, asset)
+      return asset
+    })
+    if (assetCache && assetCache.size < 256) {
+      assetCache.set(key, p)
+      p.catch(() => { assetCache.delete(key) })
     }
-    return cached
+    return p
   }
   let cdp: CDPSession | undefined
   let onPaused: ((event: {
@@ -1599,79 +1800,112 @@ async function render(
       mainFrameId = frameTree.frame.id
     }
     const activeCdp = cdp
+    const fulfillAsset = (requestId: string, isHead: boolean, isNav: boolean, asset: CachedAsset) => {
+      // Use the same preview bridge in this offline page and its native
+      // Histoire child. Nothing is written to the site or HTML download.
+      if (inject && isNav && /\.html?$/i.test(asset.path)) {
+        const html = asset.body.toString('utf8') + '<script src="/__design-bridge.js" defer></script>'
+        void activeCdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: HTML_HEADERS,
+          body: isHead ? '' : Buffer.from(html, 'utf8').toString('base64'),
+        }).catch(() => {})
+        return
+      }
+      void activeCdp.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 200,
+        responseHeaders: asset.headers,
+        body: isHead ? '' : asset.base64,
+      }).catch(() => {})
+    }
+    const handleMissing = (requestId: string, isNav: boolean, frameId: string | undefined, pathname: string) => {
+      if (isNav && frameId === mainFrameId) mainDocStatus = 404
+      warn('Missing local resource ' + pathname)
+      void activeCdp.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 404,
+        responseHeaders: PLAIN_404_HEADERS,
+        body: '',
+      }).catch(() => {})
+    }
     onPaused = ({ requestId, request, frameId, resourceType }) => {
-      void (async () => {
-        try {
-          const reqUrl = new URL(request.url)
+      try {
+        const rawUrl = request.url
+        if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) {
+          void activeCdp.send('Fetch.continueRequest', { requestId }).catch(() => {})
+          return
+        }
+        const isNav = resourceType === 'Document'
+        if (replaying && isNav) {
+          void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+          return
+        }
+        let pathname: string
+        if (rawUrl.startsWith(originPrefix) && !rawUrl.includes('..') && !rawUrl.includes('\\')) {
+          const pathStart = origin.length
+          const q = rawUrl.indexOf('?', pathStart)
+          const h = rawUrl.indexOf('#', pathStart)
+          const end = q === -1 ? h : (h === -1 ? q : (q < h ? q : h))
+          pathname = end === -1 ? rawUrl.slice(pathStart) : rawUrl.slice(pathStart, end)
+        } else {
+          const reqUrl = new URL(rawUrl)
           if (reqUrl.protocol === 'data:' || reqUrl.protocol === 'blob:') {
-            await activeCdp.send('Fetch.continueRequest', { requestId }).catch(() => {})
-            return
-          }
-          const isNav = resourceType === 'Document'
-          if (replaying && isNav) {
-            await activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+            void activeCdp.send('Fetch.continueRequest', { requestId }).catch(() => {})
             return
           }
           if (reqUrl.origin !== origin) {
             warn('External ' + (resourceType || 'other').toLowerCase() + ' blocked offline at ' + reqUrl.origin)
-            await activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+            void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
             return
           }
-          if (request.method !== 'GET' && request.method !== 'HEAD') {
-            warn('Requires a server for ' + request.method + ' ' + reqUrl.pathname)
-            await activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
-            return
-          }
-          const isHead = request.method === 'HEAD'
-          try {
-            if (inject && reqUrl.pathname === '/__design-bridge.js') {
-              await activeCdp.send('Fetch.fulfillRequest', {
-                requestId,
-                responseCode: 200,
-                responseHeaders: [{ name: 'content-type', value: 'text/javascript; charset=utf-8' }],
-                body: isHead ? '' : bridgeBodyBase64(),
-              }).catch(() => {})
-              return
-            }
-            const asset = await loadAsset(reqUrl)
-            // Use the same preview bridge in this offline page and its native
-            // Histoire child. Nothing is written to the site or HTML download.
-            if (inject && isNav && /\.html?$/i.test(asset.path)) {
-              const html = asset.body.toString('utf8') + '<script src="/__design-bridge.js" defer></script>'
-              await activeCdp.send('Fetch.fulfillRequest', {
-                requestId,
-                responseCode: 200,
-                responseHeaders: [{ name: 'content-type', value: 'text/html; charset=utf-8' }],
-                body: isHead ? '' : Buffer.from(html, 'utf8').toString('base64'),
-              }).catch(() => {})
-              return
-            }
-            await activeCdp.send('Fetch.fulfillRequest', {
-              requestId,
-              responseCode: 200,
-              responseHeaders: [{ name: 'content-type', value: asset.contentType }],
-              body: isHead ? '' : asset.base64,
-            }).catch(() => {})
-          } catch {
-            if (isNav && frameId === mainFrameId) mainDocStatus = 404
-            warn('Missing local resource ' + reqUrl.pathname)
-            await activeCdp.send('Fetch.fulfillRequest', {
-              requestId,
-              responseCode: 404,
-              responseHeaders: [{ name: 'content-type', value: 'text/plain' }],
-              body: '',
-            }).catch(() => {})
+          pathname = reqUrl.pathname
+        }
+        if (request.method !== 'GET' && request.method !== 'HEAD') {
+          warn('Requires a server for ' + request.method + ' ' + pathname)
+          void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+          return
+        }
+        const isHead = request.method === 'HEAD'
+        if (inject && pathname === '/__design-bridge.js') {
+          void activeCdp.send('Fetch.fulfillRequest', {
+            requestId,
+            responseCode: 200,
+            responseHeaders: JS_HEADERS,
+            body: isHead ? '' : bridgeBodyBase64(),
+          }).catch(() => {})
+          return
+        }
+        try {
+          const loaded = loadAsset(pathname)
+          if (loaded instanceof Promise) {
+            void loaded.then(
+              asset => fulfillAsset(requestId, isHead, isNav, asset),
+              () => handleMissing(requestId, isNav, frameId, pathname),
+            )
+          } else {
+            fulfillAsset(requestId, isHead, isNav, loaded)
           }
         } catch {
-          await activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+          handleMissing(requestId, isNav, frameId, pathname)
         }
-      })()
+      } catch {
+        void activeCdp.send('Fetch.failRequest', { requestId, errorReason: 'Aborted' }).catch(() => {})
+      }
     }
     activeCdp.on('Fetch.requestPaused', onPaused)
     page.setDefaultTimeout(10_000)
     page.on('pageerror', error => warn('Script error — ' + error.message))
     const setupOps: Promise<unknown>[] = []
     if (blank) {
+      // Remove render.ts's pre-installed READY_HARNESS_SCRIPT so portable tiles
+      // and their iframes do not parse/execute two readiness init scripts.
+      if (blank.readyHarnessId) {
+        setupOps.push(activeCdp.send('Page.removeScriptToEvaluateOnNewDocument', {
+          identifier: blank.readyHarnessId,
+        }))
+      }
       if (width !== 390 || height !== 640) {
         setupOps.push(activeCdp.send('Emulation.setDeviceMetricsOverride', {
           width,
@@ -1680,10 +1914,11 @@ async function render(
           mobile: false,
         }))
       }
-      if (theme !== 'system') {
+      // Blank spares already default to prefers-color-scheme: light and reduced-motion: reduce.
+      if (theme === 'dark') {
         setupOps.push(activeCdp.send('Emulation.setEmulatedMedia', {
           features: [
-            { name: 'prefers-color-scheme', value: theme },
+            { name: 'prefers-color-scheme', value: 'dark' },
             { name: 'prefers-reduced-motion', value: 'reduce' },
           ],
         }))
@@ -1786,7 +2021,7 @@ async function render(
       for (const link of state.links) {
         const target = new URL(link, url)
         if (target.origin === origin) {
-          try { await localFile(site, target) } catch { warn('Missing linked page ' + target.pathname) }
+          try { localFileSync(site, target.pathname) } catch { warn('Missing linked page ' + target.pathname) }
         } else if (['http:', 'https:'].includes(target.protocol)) {
           warn('External link requires ' + target.origin)
         }
@@ -1806,8 +2041,8 @@ async function render(
             captureBeyondViewport: true,
             clip: { x: 0, y: 0, width: fullW, height: fullH, scale: 1 },
           })
-      const header = Buffer.from(data.slice(0, 32), 'base64')
-      return { data, width: header.readUInt32BE(16), height: header.readUInt32BE(20) }
+      const png = Buffer.from(data, 'base64')
+      return { data, png, width: png.readUInt32BE(16), height: png.readUInt32BE(20) }
     }
   } finally {
     if (onPaused && cdp) cdp.off('Fetch.requestPaused', onPaused)
@@ -1879,7 +2114,8 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
 
     const tileWarnings = input.tiles.map(() => new Set<string>())
     const captures = new Array<Capture | undefined>(input.tiles.length)
-    const preParsedPng = new Array<Promise<ParsedPngTile | undefined> | undefined>(input.tiles.length)
+    const preParsedPng = new Array<ParsedPngTile | undefined>(input.tiles.length)
+    const preParsedPdf = new Array<ParsedPdfImg | undefined>(input.tiles.length)
     const tileErrors = new Array<unknown>(input.tiles.length)
     let next = 0
     let failed = false
@@ -1899,15 +2135,21 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
           )
           captures[idx] = cap
           finishedTiles++
-          // Overlap libuv zlib.inflate of finished PNG tiles while remaining
-          // slower tiles are still finishing in Chromium.
+          // Inflate & unfilter finished PNG tiles synchronously on the idle main
+          // thread while slower tiles are still rendering in Chromium (avoids
+          // libuv worker-thread wakeup latency under multi-browser CPU load).
           if (canTryFastPng && cap && !failed) {
-            const tileParsed = parsePngForFastComposite(Buffer.from(cap.data, 'base64'))
+            const tileParsed = parsePngForFastComposite(cap.png)
             if (tileParsed) {
-              preParsedPng[idx] = inflateAsync(tileParsed.idat)
-                .then(inflated => ({ ...tileParsed, inflated }))
-                .catch(() => undefined)
+              try {
+                const inflated = inflateSync(tileParsed.idat)
+                preParsedPng[idx] = finishedTiles < input.tiles.length
+                  ? unfilterPngTileInPlace(tileParsed, inflated)
+                  : { ...tileParsed, inflated }
+              } catch {}
             }
+          } else if (input.format === 'pdf' && cap && !failed) {
+            preParsedPdf[idx] = parsePngRgb(cap.png)
           }
           // Overlap PNG tile image transfer & decoding onto the board context while
           // remaining slower tiles are still finishing.
@@ -1956,11 +2198,10 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       label: string
       dimensions: string
       data: string
+      png: Buffer
       parsedPng?: ParsedPngTile
+      parsedPdf?: ParsedPdfImg
     }
-    const resolvedPngs = canTryFastPng
-      ? await Promise.all(preParsedPng.map(p => p ?? Promise.resolve(undefined)))
-      : undefined
     const items: BoardItem[] = []
     let rowIdx = 0
     let currentRowLen = 0
@@ -1992,14 +2233,17 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
         label: tile.label,
         dimensions: tile.width + ' × ' + tile.height + ' · ' + tile.theme,
         data: cap.data,
-        parsedPng: resolvedPngs?.[idx],
+        png: cap.png,
+        parsedPng: preParsedPng[idx],
+        parsedPdf: preParsedPdf[idx],
       })
     }
     const rowCount = rowIdx + 1
     if (input.format === 'pdf') {
       const fastPdf = buildFastPdf(items, rowCount)
       if (fastPdf) {
-        await writeFile(input.output, fastPdf)
+        if (fastPdf.length <= 1024 * 1024) writeFileSync(input.output, fastPdf)
+        else await writeFile(input.output, fastPdf)
         return
       }
     }
@@ -2010,7 +2254,8 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
           throw new Error('Board too large for one PNG. Export fewer tiles or use PDF.')
         }
         if (fastPng.data) {
-          await writeFile(input.output, fastPng.data)
+          if (fastPng.data.length <= 1024 * 1024) writeFileSync(input.output, fastPng.data)
+          else await writeFile(input.output, fastPng.data)
           return
         }
       }
@@ -2180,18 +2425,18 @@ async function prototype(browser: Browser, tile: Tile, warnings: Set<string>, ho
   const redirectScript = prependRedirect
     ? '<script>if(!document.referrer&&!location.search&&!location.hash)location.replace(' + route + ')</script>'
     : ''
-  const realSite = await realpath(site)
+  const realSite = realpathSync(site)
   const htmlCache: AssetCache = new Map()
   const cacheHtml = (filePath: string, content: string) => {
     const rel = relative(site, filePath).split(sep).join('/')
     const pathname = '/' + rel.split('/').map(encodeURIComponent).join('/')
     const body = Buffer.from(content, 'utf8')
-    const cached: Promise<CachedAsset> = Promise.resolve({
+    const cached: CachedAsset = {
       path: join(realSite, rel),
       body,
       base64: body.toString('base64'),
-      contentType: contentTypeFor(filePath),
-    })
+      headers: contentTypeHeaders(contentTypeFor(filePath)),
+    }
     htmlCache.set(realSite + '\0' + pathname, cached)
     if (pathname.endsWith('/index.html')) {
       htmlCache.set(realSite + '\0' + pathname.slice(0, -10), cached)
@@ -2224,11 +2469,11 @@ async function prototype(browser: Browser, tile: Tile, warnings: Set<string>, ho
     }
   }
   if (fileOps.length) await Promise.all(fileOps)
-  await render(browser, tile, 'html', warnings, undefined, htmlCache, hooks)
+  await render(browser, tile, 'html', warnings, undefined, htmlCache, hooks, realSite)
   if (story || histoire(url))
     warnings.add('Shared compiled assets may contain code for other examples.')
   warnings.add('Serve the extracted folder over local HTTP. Live APIs and sign-in still require their original services.')
-  await writeFile(join(site, 'RUN.txt'), [
+  writeFileSync(join(site, 'RUN.txt'), [
     'From the extracted folder run python3 -m http.server 8000 --bind 127.0.0.1',
     'Open http://127.0.0.1:8000/ in a browser.',
     'Selected page ' + target, ...warnings,

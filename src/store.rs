@@ -239,10 +239,9 @@ pub struct Store {
 }
 
 fn load_with_raw(db: &Connection, id: &str) -> Result<(String, Task)> {
-    let raw: String = db
-        .query_row("SELECT state FROM tasks WHERE id=?1", [id], |row| {
-            row.get(0)
-        })
+    let mut stmt = db.prepare_cached("SELECT state FROM tasks WHERE id=?1")?;
+    let raw: String = stmt
+        .query_row([id], |row| row.get(0))
         .context("Unknown task")?;
     let task = Task::parse(&raw)?;
     Ok((raw, task))
@@ -266,11 +265,11 @@ fn serialize_compact(task: &Task) -> Result<String> {
 }
 
 fn save_raw(db: &Connection, id: &str, raw: &str) -> Result<()> {
-    db.execute(
+    let mut stmt = db.prepare_cached(
         "INSERT INTO tasks(id,state) VALUES(?1,?2)
         ON CONFLICT(id) DO UPDATE SET state=excluded.state",
-        [id, raw],
     )?;
+    stmt.execute([id, raw])?;
     Ok(())
 }
 
@@ -292,6 +291,7 @@ impl Store {
         let mut db = Connection::open(home.join("design.sqlite"))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+            PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY, root TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS assigned_tasks ON tasks(json_extract(state,'$.handoff.listener'));",
@@ -470,6 +470,27 @@ impl Store {
         self.get_versioned(task).map(|(t, _)| t)
     }
 
+    /// Borrow a cached task directly without cloning when its implementation
+    /// deadline has not expired. Falls back to `get` on cache miss or expiry.
+    pub(crate) fn inspect<R>(&self, task: &str, f: impl FnOnce(&Task) -> R) -> Result<R> {
+        {
+            let cache = self.cache.read().unwrap();
+            if let Some(entry) = cache.get(task) {
+                let maybe_expired = entry
+                    .task
+                    .implementation
+                    .get("deadlineMs")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|deadline| deadline <= candidate::now());
+                if !maybe_expired {
+                    return Ok(f(&entry.task));
+                }
+            }
+        }
+        let current = self.get(task)?;
+        Ok(f(&current))
+    }
+
     /// Every task except this one.
     pub fn others(&self, task: &str) -> Result<Vec<Task>> {
         let db = self.db.lock().unwrap();
@@ -565,7 +586,7 @@ impl Store {
     // The receipt, inbox entry and response reservation are all in this same
     // transaction. No host wake-up may happen before the commit succeeds.
     pub fn update<R>(&self, task: &str, change: impl FnOnce(&mut Task) -> Result<R>) -> Result<R> {
-        let mut db = self.db.lock().unwrap();
+        let db = self.db.lock().unwrap();
         let (was_cached, old_raw, mut t) = match self.cache_get(task) {
             Some(entry) => (true, entry.raw, entry.task),
             None => {
@@ -578,9 +599,7 @@ impl Store {
         retire_stale(&mut t);
         let new_raw = serialize_compact(&t)?;
         if new_raw != *old_raw {
-            let tx = db.transaction()?;
-            save_raw(&tx, &t.id, &new_raw)?;
-            tx.commit()?;
+            save_raw(&db, &t.id, &new_raw)?;
             self.note_handoff(&t);
             let ver = self.next_ver();
             self.cache_put(task.to_owned(), ver, Arc::new(new_raw), t);

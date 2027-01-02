@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'n
 import { copyFile, link, mkdir, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { basename, dirname, extname, join, relative, resolve as resolvePath } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { recordBuildTiming, runBuildCommandAsync } from './commands.ts'
 
@@ -46,6 +46,12 @@ export type RolldownAppPlan = {
   configKey: string
 }
 
+export type ParsedSimpleHtml = {
+  raw: string
+  entryFile: string
+  scriptTagMatch: string
+}
+
 export type WarmState = {
   prepared?: boolean
   discovery?: DiscoveryCache
@@ -64,8 +70,11 @@ export type WarmState = {
   pluginVueMod?: any
   pluginVueEntry?: string
   rolldownPlan?: RolldownAppPlan
+  rolldownHtml?: { base: string; html: ParsedSimpleHtml }
+  rolldownPreppedBase?: string
   rolldownDisabledKey?: string
   vendor?: VendorCacheEntry
+  vendorKey?: string
   vendorDisabledKey?: string
   vendorPending?: Promise<void>
   histoire?: any
@@ -213,6 +222,11 @@ export class AppBuildWorker {
 
   isAlive() { return !this.closed }
 
+  warmHostRolldown() {
+    if (this.closed) return
+    this.worker.postMessage({ id: 0, type: 'warm-rolldown' })
+  }
+
   preload(viteEntry: string, workspaceRoot: string, root: string, cacheDir?: string): Promise<void> {
     if (this.closed) return Promise.resolve()
     const id = this.nextId++
@@ -233,6 +247,7 @@ export class AppBuildWorker {
     cacheDir?: string,
     changes?: FileChanges,
     skipPrebundle?: boolean,
+    destEmpty?: boolean,
   ): Promise<void> {
     if (this.closed) return Promise.reject(new Error('App build worker is closed'))
     const id = this.nextId++
@@ -251,6 +266,7 @@ export class AppBuildWorker {
         cacheDir,
         changes,
         skipPrebundle,
+        destEmpty,
       })
     })
   }
@@ -526,12 +542,6 @@ function inspectRolldownApp(root: string, base: string): RolldownAppPlan | undef
   if (callee === reactIdent) return { base, framework: 'react', configKey: stripped }
   if (callee === vueIdent) return { base, framework: 'vue', configKey: stripped }
   return undefined
-}
-
-type ParsedSimpleHtml = {
-  raw: string
-  entryFile: string
-  scriptTagMatch: string
 }
 
 function parseSimpleIndexHtml(base: string): ParsedSimpleHtml | undefined {
@@ -934,39 +944,83 @@ async function evictVendorCache(vendorRoot: string, keep: string) {
   } catch {}
 }
 
+function extractCjsExportsStatic(entryPath: string): string[] | undefined {
+  try {
+    let filePath = entryPath
+    let code = readFileSync(filePath, 'utf8')
+    if (code.length < 4096) {
+      const prodMatch = /if\s*\(\s*process\.env\.NODE_ENV\s*===\s*['"]production['"]\s*\)\s*\{[^}]*module\.exports\s*=\s*require\(\s*['"](\.[^'"]+)['"]\s*\)/s.exec(code)
+      if (prodMatch) {
+        const nextPath = resolvePath(dirname(filePath), prodMatch[1])
+        if (!existsSync(nextPath)) return undefined
+        filePath = nextPath
+        code = readFileSync(filePath, 'utf8')
+      }
+    }
+    if (/\bmodule\.exports\b|\bObject\.(?:defineProperty|defineProperties|assign)\s*\(\s*exports\b|\bexports\s*\[|\bdelete\s+exports\./.test(code)) {
+      return undefined
+    }
+    const keys = new Set<string>()
+    for (const m of code.matchAll(/(?:^|[;,\n\r{}()!])exports\.([A-Za-z_$][\w$]*)\s*=/g)) {
+      const k = m[1]
+      if (VALID_IDENT.test(k) && !JS_RESERVED.has(k)) keys.add(k)
+    }
+    return keys.size > 0 ? [...keys] : undefined
+  } catch {
+    return undefined
+  }
+}
+
 function buildVendorInputs(
   base: string,
   observed: Map<string, ObservedBareDep>,
 ): { inputMap: Record<string, string>; virtualEntries: Map<string, string>; specToFile: Record<string, string> } {
-  const req = createRequire(join(base, 'package.json'))
+  let req: NodeJS.Require | undefined
   const inputMap: Record<string, string> = {}
   const virtualEntries = new Map<string, string>()
   const specToFile: Record<string, string> = {}
   let idx = 0
-  for (const [spec, entry] of [...observed.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    const chunkName = 'v' + idx++
-    if (entry.isEsm) {
-      inputMap[chunkName] = entry.id
-      specToFile[spec] = chunkName + '.js'
-    } else {
-      let keys: string[] = []
-      try {
-        const mod = req(entry.id)
-        if (mod && (typeof mod === 'object' || typeof mod === 'function')) {
-          keys = Object.keys(mod).filter(k => VALID_IDENT.test(k) && !JS_RESERVED.has(k))
+  const prevNodeEnv = process.env.NODE_ENV
+  let changedNodeEnv = false
+  try {
+    for (const [spec, entry] of [...observed.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      const chunkName = 'v' + idx++
+      if (entry.isEsm) {
+        inputMap[chunkName] = entry.id
+        specToFile[spec] = chunkName + '.js'
+      } else {
+        let keys = extractCjsExportsStatic(entry.id)
+        if (!keys) {
+          keys = []
+          try {
+            if (!changedNodeEnv) {
+              process.env.NODE_ENV = 'production'
+              changedNodeEnv = true
+            }
+            req ??= createRequire(join(base, 'package.json'))
+            const mod = req(entry.id)
+            if (mod && (typeof mod === 'object' || typeof mod === 'function')) {
+              keys = Object.keys(mod).filter(k => VALID_IDENT.test(k) && !JS_RESERVED.has(k))
+            }
+          } catch {
+            continue
+          }
         }
-      } catch {
-        continue
+        const vid = '\0design-vendor:' + chunkName
+        const lines = [
+          'import _mod from ' + JSON.stringify(entry.id) + ';',
+          'export default _mod;',
+          ...keys.map(k => 'export const ' + k + ' = _mod[' + JSON.stringify(k) + '];'),
+        ]
+        virtualEntries.set(vid, lines.join('\n'))
+        inputMap[chunkName] = vid
+        specToFile[spec] = chunkName + '.js'
       }
-      const vid = '\0design-vendor:' + chunkName
-      const lines = [
-        'import _mod from ' + JSON.stringify(entry.id) + ';',
-        'export default _mod;',
-        ...keys.map(k => 'export const ' + k + ' = _mod[' + JSON.stringify(k) + '];'),
-      ]
-      virtualEntries.set(vid, lines.join('\n'))
-      inputMap[chunkName] = vid
-      specToFile[spec] = chunkName + '.js'
+    }
+  } finally {
+    if (changedNodeEnv) {
+      if (prevNodeEnv === undefined) delete process.env.NODE_ENV
+      else process.env.NODE_ENV = prevNodeEnv
     }
   }
   return { inputMap, virtualEntries, specToFile }
@@ -988,22 +1042,39 @@ async function finalizeVendorBundle(
     state.vendorDisabledKey = key
     return
   }
-  const files = (await readdir(tmpDir)).filter(f => f.endsWith('.js')).sort()
+  const fileSet = new Set<string>()
+  for (const r of outputs) {
+    for (const o of (r?.output ?? [])) {
+      if (o?.type === 'chunk' && typeof o.fileName === 'string') {
+        const f = o.fileName.replace(/^\.\//, '')
+        if (f.endsWith('.js')) fileSet.add(f)
+      }
+    }
+  }
+  const files = [...fileSet].sort()
   if (!files.length) {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
     state.vendorDisabledKey = key
     return
   }
   const { preloadFiles, staticDeps } = extractVendorStaticGraph(outputs, files)
-  await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({ specToFile, files, preloadFiles, staticDeps }))
-  await writeFile(join(tmpDir, '.ready'), 'ok')
+  await Promise.all([
+    writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({ specToFile, files, preloadFiles, staticDeps })),
+    writeFile(join(tmpDir, '.ready'), 'ok'),
+  ])
+  let publishedSelf = false
   try {
     await rename(tmpDir, finalDir)
+    publishedSelf = true
   } catch {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
   }
-  const loaded = loadVendorFromDisk(vendorRoot, key)
-  if (loaded) state.vendor = loaded
+  if (publishedSelf) {
+    state.vendor = { key, dir: finalDir, specToFile, files, preloadFiles, staticDeps }
+  } else {
+    const loaded = loadVendorFromDisk(vendorRoot, key)
+    if (loaded) state.vendor = loaded
+  }
   void evictVendorCache(vendorRoot, key)
 }
 
@@ -1040,6 +1111,8 @@ async function prebundleVendorWithRolldown(
       handler(id: string) { return virtualEntries.get(id) ?? null },
     },
   }
+  const supportsCodeSplitting = typeof rolldownMod.VERSION === 'string' &&
+    /^(?:[1-9]\d*\.[1-9]|[2-9]\d*\.)/.test(rolldownMod.VERSION)
   let bundle: any
   try {
     bundle = await rolldownMod.rolldown({
@@ -1059,6 +1132,7 @@ async function prebundleVendorWithRolldown(
       entryFileNames: '[name].js',
       chunkFileNames: 'chunk-[name]-[hash].js',
       assetFileNames: 'asset-[name]-[hash][extname]',
+      ...(supportsCodeSplitting ? { codeSplitting: { groups: [{ name: 'shared', minShareCount: 2 }] } } : {}),
     })
     await finalizeVendorBundle([res], tmpDir, finalDir, vendorRoot, key, specToFile, state)
   } catch {
@@ -1171,6 +1245,77 @@ async function prebundleVendor(
   }
 }
 
+let hostRolldownChecked = false
+let hostRolldownInfo: { entry: string; version: string } | undefined
+let hostRolldownPromise: Promise<any> | undefined
+const rolldownVersionCache = new Map<string, string>()
+
+function getRolldownVersion(rolldownEntry: string): string {
+  const cached = rolldownVersionCache.get(rolldownEntry)
+  if (cached !== undefined) return cached
+  try {
+    const pkgPath = join(dirname(dirname(rolldownEntry)), 'package.json')
+    const version = String(JSON.parse(readFileSync(pkgPath, 'utf8'))?.version ?? '')
+    rolldownVersionCache.set(rolldownEntry, version)
+    return version
+  } catch {
+    return ''
+  }
+}
+
+function getHostRolldownInfo(): { entry: string; version: string } | undefined {
+  if (!hostRolldownChecked) {
+    hostRolldownChecked = true
+    try {
+      const entry = fileURLToPath(new URL('../../node_modules/rolldown/dist/index.mjs', import.meta.url))
+      if (existsSync(entry)) {
+        const version = getRolldownVersion(entry)
+        if (version) hostRolldownInfo = { entry, version }
+      }
+    } catch {}
+  }
+  return hostRolldownInfo
+}
+
+export function preloadHostRolldown(): Promise<any> {
+  if (hostRolldownPromise) return hostRolldownPromise
+  const info = getHostRolldownInfo()
+  if (!info) return Promise.resolve(undefined)
+  hostRolldownPromise = import(pathToFileURL(info.entry).href)
+    .then(mod => (typeof mod?.rolldown === 'function' ? mod : undefined))
+    .catch(() => undefined)
+  return hostRolldownPromise
+}
+
+export function prepareRolldownAppPlan(
+  root: string,
+  base: string,
+  state: WarmState,
+  changes?: FileChanges,
+): RolldownAppPlan | undefined {
+  const changedFiles = changes ? [...changes.changed, ...changes.deleted].map(f => f.replaceAll('\\', '/')) : []
+  const rolldownEnvChanged = !changes || changes.all ||
+    changedFiles.some(f => VENDOR_INVALIDATING.test(f) || ROLLDOWN_INVALIDATING.test(f))
+  if (!rolldownEnvChanged && state.rolldownPlan && state.rolldownPlan.base === base) {
+    if (!state.rolldownHtml || state.rolldownHtml.base !== base || changedFiles.some(f => f === 'index.html' || f.endsWith('/index.html'))) {
+      const html = parseSimpleIndexHtml(base)
+      state.rolldownHtml = html ? { base, html } : undefined
+    }
+    state.rolldownPreppedBase = base
+    return state.rolldownPlan
+  }
+  const plan = inspectRolldownApp(root, base)
+  state.rolldownPlan = plan
+  if (plan) {
+    const html = parseSimpleIndexHtml(base)
+    state.rolldownHtml = html ? { base, html } : undefined
+  } else {
+    state.rolldownHtml = undefined
+  }
+  state.rolldownPreppedBase = base
+  return plan
+}
+
 async function ensureRolldownModules(
   root: string,
   base: string,
@@ -1189,16 +1334,36 @@ async function ensureRolldownModules(
     : undefined
   if (framework === 'vue' && !pluginVueEntry) return undefined
 
-  const loadRd = state?.rolldownEntry === rolldownEntry && state.rolldownMod
-    ? Promise.resolve(state.rolldownMod)
-    : import(pathToFileURL(rolldownEntry).href).then(mod => {
-        if (typeof mod?.rolldown !== 'function') return undefined
-        if (state) {
-          state.rolldownMod = mod
-          state.rolldownEntry = rolldownEntry
+  const loadProjectRd = () =>
+    import(pathToFileURL(rolldownEntry).href).then(mod => {
+      if (typeof mod?.rolldown !== 'function') return undefined
+      if (state) {
+        state.rolldownMod = mod
+        state.rolldownEntry = rolldownEntry
+      }
+      return mod
+    })
+
+  let loadRd: Promise<any>
+  if (state?.rolldownEntry === rolldownEntry && state.rolldownMod) {
+    loadRd = Promise.resolve(state.rolldownMod)
+  } else {
+    const hostInfo = getHostRolldownInfo()
+    if (hostInfo && getRolldownVersion(rolldownEntry) === hostInfo.version) {
+      loadRd = preloadHostRolldown().then(hostMod => {
+        if (hostMod) {
+          if (state) {
+            state.rolldownMod = hostMod
+            state.rolldownEntry = rolldownEntry
+          }
+          return hostMod
         }
-        return mod
+        return loadProjectRd()
       })
+    } else {
+      loadRd = loadProjectRd()
+    }
+  }
 
   const loadVue = pluginVueEntry
     ? (state?.pluginVueEntry === pluginVueEntry && state.pluginVueMod
@@ -1224,11 +1389,15 @@ async function tryRunRolldownAppBuild(
   destination: string,
   prefix: string,
   configOrDepsChanged: boolean,
-  opts: { state?: WarmState; cacheDir?: string; skipPrebundle?: boolean },
+  opts: { state?: WarmState; cacheDir?: string; skipPrebundle?: boolean; htmlChanged?: boolean; destEmpty?: boolean },
 ): Promise<boolean> {
-  const { state, cacheDir, skipPrebundle } = opts
+  const { state, cacheDir, skipPrebundle, htmlChanged, destEmpty } = opts
+  const prepped = Boolean(state && state.rolldownPreppedBase === base)
+  if (state) state.rolldownPreppedBase = undefined
   let plan: RolldownAppPlan | undefined
-  if (!configOrDepsChanged && state?.rolldownPlan && state.rolldownPlan.base === base) {
+  if (prepped) {
+    plan = state!.rolldownPlan
+  } else if (!configOrDepsChanged && state?.rolldownPlan && state.rolldownPlan.base === base) {
     plan = state.rolldownPlan
   } else {
     plan = inspectRolldownApp(root, base)
@@ -1236,14 +1405,24 @@ async function tryRunRolldownAppBuild(
   }
   if (!plan) return false
 
-  const html = parseSimpleIndexHtml(base)
+  let html: ParsedSimpleHtml | undefined
+  if (prepped) {
+    html = state!.rolldownHtml?.base === base ? state!.rolldownHtml.html : undefined
+  } else if (!configOrDepsChanged && !htmlChanged && state?.rolldownHtml && state.rolldownHtml.base === base) {
+    html = state.rolldownHtml.html
+  } else {
+    html = parseSimpleIndexHtml(base)
+    if (state) state.rolldownHtml = html ? { base, html } : undefined
+  }
   if (!html) return false
 
   const allowVendor = Boolean(state)
   const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, cacheDir) : undefined
   const viteVersion = getViteVersion(viteEntry)
   const vendorKey = allowVendor
-    ? (!configOrDepsChanged && state!.vendor ? state!.vendor.key : computeVendorKey(VENDOR_KEY_NAMESPACE, root, base, viteVersion))
+    ? (!configOrDepsChanged && (state!.vendor?.key ?? state!.vendorKey)
+        ? (state!.vendor?.key ?? state!.vendorKey)
+        : (state!.vendorKey = computeVendorKey(VENDOR_KEY_NAMESPACE, root, base, viteVersion)))
     : undefined
 
   if (state && vendorKey && state.rolldownDisabledKey === vendorKey) return false
@@ -1266,6 +1445,29 @@ async function tryRunRolldownAppBuild(
   const cssSeen = new Set<string>()
   const cssChunks: string[] = []
   const plugins: any[] = []
+  let vendorPrebundleStarted = false
+
+  const startVendorPrebundle = () => {
+    if (vendorPrebundleStarted || !shouldObserve || observed.size === 0 || !state || !vendorRoot || !vendorKey) return
+    vendorPrebundleStarted = true
+    const snapshot = new Map(observed)
+    const vendorDefine = normalizeRolldownDefines(
+      undefined,
+      plan!.framework === 'vue'
+        ? {
+            __VUE_OPTIONS_API__: 'true',
+            __VUE_PROD_DEVTOOLS__: 'false',
+            __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
+          }
+        : {},
+    )
+    const pending = prebundleVendorWithRolldown(
+      mods.rolldownMod, base, vendorDefine, vendorRoot, vendorKey, snapshot, state,
+    ).catch(() => {}).finally(() => {
+      if (state.vendorPending === pending) state.vendorPending = undefined
+    })
+    state.vendorPending = pending
+  }
 
   if (vendorEntry) {
     plugins.push({
@@ -1291,24 +1493,32 @@ async function tryRunRolldownAppBuild(
           if (/^[./#\0]|^[a-zA-Z]:[\\/]|^(?:virtual:|data:|https?:|node:)/.test(source)) return null
           if (source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
           return this.resolve(source, importer, { ...options, skipSelf: true }).then((resolved: any) => {
-            if (!resolved || resolved.external || !resolved.id || resolved.id.includes('?') || resolved.id.startsWith('\0')) return null
-            if (!JS_FILE_EXT.test(resolved.id)) return null
-            try {
-              const real = realpathSync(resolved.id)
-              if (!real.includes('/node_modules/') && !real.includes('\\node_modules\\')) return null
-              observed.set(source, { id: resolved.id, real, isEsm: false })
-            } catch {}
-            return null
+            if (!resolved || resolved.external || !resolved.id || resolved.id.includes('?') || resolved.id.startsWith('\0')) {
+              return resolved ?? null
+            }
+            if (JS_FILE_EXT.test(resolved.id)) {
+              try {
+                const real = realpathSync(resolved.id)
+                if (real.includes('/node_modules/') || real.includes('\\node_modules\\')) {
+                  observed.set(source, { id: resolved.id, real, isEsm: false })
+                }
+              } catch {}
+            }
+            return resolved
           })
         },
       },
-      buildEnd(this: any) {
+      buildEnd(this: any, err?: unknown) {
+        if (err) return
         for (const [, entry] of observed) {
           const info = this.getModuleInfo(entry.id)
           if (info && Array.isArray(info.exports) && info.exports.length > 0) {
             entry.isEsm = true
           }
         }
+        // Start vendor prebundling immediately after module graph resolution so it
+        // overlaps cold chunk linking/rendering/writing and finishes before warm #1 arrives.
+        startVendorPrebundle()
       },
     })
   }
@@ -1471,10 +1681,11 @@ async function tryRunRolldownAppBuild(
   }
   const define = normalizeRolldownDefines(undefined, extraDefine)
 
-  const existingEntries = existsSync(destination) ? readdirSync(destination) : []
-  const isEmptyDest = existingEntries.length === 0
-  if (!isEmptyDest) {
-    await Promise.all(existingEntries.map(name => rm(join(destination, name), { recursive: true, force: true })))
+  if (!destEmpty) {
+    const existingEntries = existsSync(destination) ? readdirSync(destination) : []
+    if (existingEntries.length > 0) {
+      await Promise.all(existingEntries.map(name => rm(join(destination, name), { recursive: true, force: true })))
+    }
   }
 
   const vendorTask = vendorEntry ? copyVendorFiles(vendorEntry, destination) : undefined
@@ -1523,24 +1734,7 @@ async function tryRunRolldownAppBuild(
     await bundle?.close?.().catch(() => {})
   }
 
-  if (shouldObserve && observed.size > 0 && state && vendorRoot && vendorKey) {
-    const vendorDefine = normalizeRolldownDefines(
-      undefined,
-      plan.framework === 'vue'
-        ? {
-            __VUE_OPTIONS_API__: 'true',
-            __VUE_PROD_DEVTOOLS__: 'false',
-            __VUE_PROD_HYDRATION_MISMATCH_DETAILS__: 'false',
-          }
-        : {},
-    )
-    const pending = prebundleVendorWithRolldown(
-      mods.rolldownMod, base, vendorDefine, vendorRoot, vendorKey, observed, state,
-    ).catch(() => {}).finally(() => {
-      if (state.vendorPending === pending) state.vendorPending = undefined
-    })
-    state.vendorPending = pending
-  }
+  startVendorPrebundle()
 
   return true
 }
@@ -1569,6 +1763,42 @@ export async function preloadViteAppState(
   } catch {}
 }
 
+let rolldownWarmedMod: any
+
+async function warmRolldownEngine(rolldownMod: any, base: string, framework: 'none' | 'react' | 'vue') {
+  if (rolldownWarmedMod === rolldownMod) return
+  rolldownWarmedMod = rolldownMod
+  let bundle: any
+  try {
+    const isReact = framework === 'react'
+    const code = isReact ? 'export const W = () => <div/>;\n' : 'export const W = 1;\n'
+    bundle = await rolldownMod.rolldown({
+      input: '\0design-warmup',
+      cwd: base,
+      platform: 'browser',
+      onwarn() {},
+      treeshake: true,
+      transform: isReact ? { jsx: { runtime: 'automatic' } } : undefined,
+      plugins: [{
+        name: 'design-warmup',
+        resolveId: {
+          filter: { id: /^\0design-warmup$/ },
+          handler(id: string) { return id },
+        },
+        load: {
+          filter: { id: /^\0design-warmup$/ },
+          handler() { return { code, moduleType: isReact ? 'jsx' : 'js' } },
+        },
+      }],
+    })
+    await bundle.generate({ format: 'es', minify: false })
+  } catch {
+    rolldownWarmedMod = undefined
+  } finally {
+    await bundle?.close?.().catch(() => {})
+  }
+}
+
 export async function preloadViteAppEntry(
   viteEntry: string,
   root: string,
@@ -1578,14 +1808,20 @@ export async function preloadViteAppEntry(
 ): Promise<boolean> {
   try {
     const plan = inspectRolldownApp(root, base)
-    if (plan && parseSimpleIndexHtml(base)) {
+    const html = plan ? parseSimpleIndexHtml(base) : undefined
+    if (plan && html) {
       const mods = await ensureRolldownModules(root, base, plan.framework, state)
       if (mods) {
         state.rolldownPlan = plan
+        state.rolldownHtml = { base, html }
         const vendorRoot = sharedWorkspaceVendorDir(root, cacheDir)
         const vendorKey = computeVendorKey(VENDOR_KEY_NAMESPACE, root, base, getViteVersion(viteEntry))
+        state.vendorKey = vendorKey
         const loaded = loadVendorFromDisk(vendorRoot, vendorKey)
         if (loaded) state.vendor = loaded
+        // Warm Rolldown's native threadpool & JSX pipeline in the background so peer
+        // slots hit ~5ms builds immediately when a parallel 4-slot wave arrives.
+        await warmRolldownEngine(mods.rolldownMod, base, plan.framework)
         return Boolean(state.vendor)
       }
     }
@@ -1786,9 +2022,9 @@ export async function runViteAppEntry(
   destination: string,
   prefix: string,
   edited: string[],
-  opts: { state?: WarmState; cacheDir?: string; changes?: FileChanges; skipPrebundle?: boolean; chdirInFallback?: boolean } = {},
+  opts: { state?: WarmState; cacheDir?: string; changes?: FileChanges; skipPrebundle?: boolean; chdirInFallback?: boolean; destEmpty?: boolean } = {},
 ): Promise<void> {
-  const { state, cacheDir, changes, skipPrebundle } = opts
+  const { state, cacheDir, changes, skipPrebundle, destEmpty } = opts
   if (state?.vendorPending) await state.vendorPending
   forgetVueTypes([base], edited)
 
@@ -1796,23 +2032,31 @@ export async function runViteAppEntry(
   const configOrDepsChanged = !changes || changes.all ||
     changedFiles.some(f => VENDOR_INVALIDATING.test(f))
   const rolldownEnvChanged = configOrDepsChanged || changedFiles.some(f => ROLLDOWN_INVALIDATING.test(f))
+  const htmlChanged = rolldownEnvChanged || changedFiles.some(f => f === 'index.html' || f.endsWith('/index.html'))
   if (configOrDepsChanged) {
     vueCompilerSfcByDir.delete(base)
     vueCompilerByBase.delete(base)
     if (state) {
       state.vendor = undefined
+      state.vendorKey = undefined
       state.vendorDisabledKey = undefined
     }
   }
+  const prepped = state?.rolldownPreppedBase === base
   if (rolldownEnvChanged && state) {
-    state.rolldownPlan = undefined
+    if (!prepped) state.rolldownPlan = undefined
     state.rolldownDisabledKey = undefined
+  }
+  if (htmlChanged && state && !prepped) {
+    state.rolldownHtml = undefined
   }
 
   const builtDirect = await tryRunRolldownAppBuild(viteEntry, root, base, destination, prefix, rolldownEnvChanged, {
     state,
     cacheDir,
     skipPrebundle,
+    htmlChanged,
+    destEmpty,
   })
   if (builtDirect) return
 
@@ -1840,7 +2084,7 @@ export async function buildViteAppFast(
   base: string,
   destination: string,
   prefix: string,
-  options: { state?: WarmState; isolateThread?: boolean; appWorker?: AppBuildWorker; changes?: FileChanges; cacheDir?: string } = {},
+  options: { state?: WarmState; isolateThread?: boolean; appWorker?: AppBuildWorker; changes?: FileChanges; cacheDir?: string; destEmpty?: boolean } = {},
 ): Promise<void> {
   const edited = editedFiles(root, options.changes)
   const viteEntry = findInModules([base, root], 'vite/dist/node/index.js')
@@ -1867,7 +2111,7 @@ export async function buildViteAppFast(
         else ownedEphemeral = true
       }
       try {
-        await worker.build(viteEntry, root, base, destination, prefix, edited, options.cacheDir, options.changes, skipPrebundle)
+        await worker.build(viteEntry, root, base, destination, prefix, edited, options.cacheDir, options.changes, skipPrebundle, options.destEmpty)
       } finally {
         if (ownedEphemeral) await worker.close()
       }
@@ -1878,6 +2122,7 @@ export async function buildViteAppFast(
           cacheDir: options.cacheDir,
           changes: options.changes,
           chdirInFallback: true,
+          destEmpty: options.destEmpty,
         })
       })
     }

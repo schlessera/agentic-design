@@ -1,7 +1,7 @@
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright'
 import { join } from 'node:path'
 import { availableParallelism, totalmem } from 'node:os'
-import { readFileSync, realpathSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -71,6 +71,7 @@ type Spare = {
   cdp: CDPSession
   pageEnabled: boolean
   readyHarness?: boolean
+  readyHarnessId?: string
   readyBinding?: boolean
   frameId?: string
   slot?: BrowserSlot
@@ -158,7 +159,7 @@ const FAST_CHECK_FN = `async function(opts) {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 && rect.height > 0;
   };
-  const waitUntil = (pred, message, poll = false) => {
+  const waitUntil = (pred, message, poll = false, target = document.documentElement, obsOpts = { childList: true, subtree: true, characterData: true, attributes: true }) => {
     if (pred()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       let done = false;
@@ -171,13 +172,18 @@ const FAST_CHECK_FN = `async function(opts) {
       const tick = () => { if (!done && pred()) { cleanup(); resolve(); } };
       const timer = setTimeout(() => { if (!done) { cleanup(); reject(new Error(message)); } }, Math.max(1, deadline - Date.now()));
       const obs = new MutationObserver(tick);
-      obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true });
+      obs.observe(target || document.documentElement, obsOpts);
       const interval = poll ? setInterval(tick, 4) : undefined;
       tick();
     });
   };
   if (opts.isStorybook) {
-    await waitUntil(() => !!document.querySelector('#storybook-root > *'), 'Timed out waiting for Storybook root');
+    const sbRoot = document.getElementById('storybook-root');
+    if (sbRoot) {
+      await waitUntil(() => sbRoot.childElementCount > 0, 'Timed out waiting for Storybook root', false, sbRoot, { childList: true });
+    } else {
+      await waitUntil(() => !!document.querySelector('#storybook-root > *'), 'Timed out waiting for Storybook root');
+    }
     if (opts.wantEffort) {
       await waitUntil(() => isVisible(document.querySelector('input[data-effort][value=high]')), 'Timed out waiting for effort control', true);
     }
@@ -194,6 +200,8 @@ const FAST_CHECK_FN = `async function(opts) {
       () => isVisible(document.querySelector('[data-histoire-runtime-content] .histoire-generic-render-story, .histoire-generic-render-story')),
       'Timed out waiting for Histoire story',
       true,
+      document.body || document.documentElement,
+      { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] },
     );
     if (opts.hasDesignArgs) {
       if (document.body?.getAttribute('data-design-controls') !== 'applied') {
@@ -220,9 +228,9 @@ const FAST_CHECK_FN = `async function(opts) {
     }, 'Timed out waiting for settings simulation', true);
   }
   const hasBody = () => !!document.querySelector('img,svg,video,canvas,input,textarea,select,iframe') ||
-    !!document.body?.innerText.trim();
+    (!!document.body?.textContent?.trim() && !!document.body.innerText.trim());
   if (!hasBody()) {
-    await waitUntil(hasBody, 'Timed out waiting for preview content');
+    await waitUntil(hasBody, 'Timed out waiting for preview content', false, document.body || document.documentElement, { childList: true, subtree: true, characterData: true });
   }
   if (opts.preReplay) return { status };
   if (opts.replay) {
@@ -235,16 +243,18 @@ const FAST_CHECK_FN = `async function(opts) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), Math.max(1, deadline - Date.now()))),
     ]);
   }
-  const pending = [...document.images].filter(el => el.loading !== 'lazy' && !el.complete);
-  if (pending.length) {
-    await Promise.race([
-      Promise.all(pending.map(img => new Promise(resolve => {
-        if (img.complete) return resolve();
-        img.addEventListener('load', () => resolve(), { once: true });
-        img.addEventListener('error', () => resolve(), { once: true });
-      }))),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), Math.max(1, deadline - Date.now()))),
-    ]);
+  if (document.images.length) {
+    const pending = [...document.images].filter(el => el.loading !== 'lazy' && !el.complete);
+    if (pending.length) {
+      await Promise.race([
+        Promise.all(pending.map(img => new Promise(resolve => {
+          if (img.complete) return resolve();
+          img.addEventListener('load', () => resolve(), { once: true });
+          img.addEventListener('error', () => resolve(), { once: true });
+        }))),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), Math.max(1, deadline - Date.now()))),
+      ]);
+    }
   }
   if (opts.freezeAnimations) {
     const css = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important}';
@@ -259,12 +269,12 @@ const FAST_CHECK_FN = `async function(opts) {
       (doc.head || doc.documentElement)?.appendChild(style);
     };
     inject(document);
-    inject(document.querySelector('iframe[data-design-histoire]')?.contentDocument);
+    if (opts.isHistoire) inject(document.querySelector('iframe[data-design-histoire]')?.contentDocument);
   }
   const err = document.body?.classList.contains('sb-show-errordisplay') ?? false;
   let flags;
   if (opts.wantControls) {
-    const body = document.querySelector('iframe[data-design-histoire]')?.contentDocument ?? document;
+    const body = (opts.isHistoire && document.querySelector('iframe[data-design-histoire]')?.contentDocument) || document;
     flags = opts.selectors.map(selector => !!body.querySelector(selector));
   }
   let foundations;
@@ -391,16 +401,18 @@ const REPLAY_POST_FN = `async function(opts) {
       new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), Math.max(1, deadline - Date.now()))),
     ]);
   }
-  const pending = [...document.images].filter(el => el.loading !== 'lazy' && !el.complete);
-  if (pending.length) {
-    await Promise.race([
-      Promise.all(pending.map(img => new Promise(resolve => {
-        if (img.complete) return resolve();
-        img.addEventListener('load', () => resolve(), { once: true });
-        img.addEventListener('error', () => resolve(), { once: true });
-      }))),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), Math.max(1, deadline - Date.now()))),
-    ]);
+  if (document.images.length) {
+    const pending = [...document.images].filter(el => el.loading !== 'lazy' && !el.complete);
+    if (pending.length) {
+      await Promise.race([
+        Promise.all(pending.map(img => new Promise(resolve => {
+          if (img.complete) return resolve();
+          img.addEventListener('load', () => resolve(), { once: true });
+          img.addEventListener('error', () => resolve(), { once: true });
+        }))),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), Math.max(1, deadline - Date.now()))),
+      ]);
+    }
   }
   if (opts.freezeAnimations) {
     const css = '*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important;caret-color:transparent!important}';
@@ -415,12 +427,12 @@ const REPLAY_POST_FN = `async function(opts) {
       (doc.head || doc.documentElement)?.appendChild(style);
     };
     inject(document);
-    inject(document.querySelector('iframe[data-design-histoire]')?.contentDocument);
+    if (opts.isHistoire) inject(document.querySelector('iframe[data-design-histoire]')?.contentDocument);
   }
   const err = document.body?.classList.contains('sb-show-errordisplay') ?? false;
   let flags;
   if (opts.wantControls) {
-    const body = document.querySelector('iframe[data-design-histoire]')?.contentDocument ?? document;
+    const body = (opts.isHistoire && document.querySelector('iframe[data-design-histoire]')?.contentDocument) || document;
     flags = opts.selectors.map(selector => !!body.querySelector(selector));
   }
   let foundations;
@@ -508,10 +520,11 @@ async function render(
           mobile: false,
         }))
       }
-      if (theme) {
+      // Blank spares already have colorScheme: 'light' and reducedMotion: 'reduce'.
+      if (theme === 'dark') {
         ops.push(session.send('Emulation.setEmulatedMedia', {
           features: [
-            { name: 'prefers-color-scheme', value: theme },
+            { name: 'prefers-color-scheme', value: 'dark' },
             { name: 'prefers-reduced-motion', value: 'reduce' },
           ],
         }))
@@ -627,6 +640,7 @@ async function render(
             activeCdp,
             `(${REPLAY_POST_FN})(${JSON.stringify({
               replay,
+              isHistoire,
               selectors: CONTROL_SELECTORS,
               wantControls: inspect,
               freezeAnimations,
@@ -651,7 +665,9 @@ async function render(
     } else {
       const optimizeForSpeed = width * height <= 4_000_000
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png', optimizeForSpeed })
-      await writeFile(destination, Buffer.from(data, 'base64'))
+      const pngBuf = Buffer.from(data, 'base64')
+      if (pngBuf.length <= 512 * 1024) writeFileSync(destination, pngBuf)
+      else await writeFile(destination, pngBuf)
     }
     return {url:url.href, features:inspect ? cachedFeatures : undefined}
   } finally {
@@ -725,9 +741,11 @@ async function daemon() {
   const idleMs = 120_000
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   let scaleTimer: ReturnType<typeof setTimeout> | undefined
+  let topUpTimer: ReturnType<typeof setTimeout> | undefined
   let refillScheduled = false
 
-  const targetSparesPerSlot = () => 2
+  const immediateRefillTarget = 1
+  const maxSparesFor = (slot: BrowserSlot) => (slot === primarySlot ? 3 : 2)
   const maxTotalPerSlot = () => 6
 
   const scaleTo = (desired: number) => {
@@ -749,7 +767,7 @@ async function daemon() {
           const idx = slots.indexOf(extraSlot)
           if (idx !== -1) slots.splice(idx, 1)
         })
-        refillSlot(extraSlot)
+        refillSlot(extraSlot, maxSparesFor(extraSlot), false)
         return extra
       }).catch(() => undefined))
     }
@@ -769,6 +787,7 @@ async function daemon() {
       try {
         const context = await slot.browser.newContext({
           viewport: { width: 390, height: 640 },
+          colorScheme: 'light',
           serviceWorkers: 'block',
           acceptDownloads: false,
           reducedMotion: 'reduce',
@@ -776,7 +795,7 @@ async function daemon() {
         try {
           const page = await context.newPage()
           const cdp = await context.newCDPSession(page)
-          const [, { frameTree }] = await Promise.all([
+          const [, { frameTree }, , , { identifier: readyHarnessId }] = await Promise.all([
             cdp.send('Page.enable'),
             cdp.send('Page.getFrameTree'),
             cdp.send('Runtime.enable'),
@@ -793,6 +812,7 @@ async function daemon() {
             cdp,
             pageEnabled: true,
             readyHarness: true,
+            readyHarnessId,
             readyBinding: true,
             frameId: frameTree.frame.id,
             slot,
@@ -819,16 +839,17 @@ async function daemon() {
     return p
   }
 
-  const refillSlot = (slot: BrowserSlot) => {
+  const refillSlot = (slot: BrowserSlot, target = maxSparesFor(slot), onlyWhenEmpty = false) => {
     if (closing || inFlight > 0 || !slots.includes(slot)) return
     const busy = slot.active.size + slot.acquiring
     // Never contend with active captures or in-flight batch/export work; refill
-    // immediately after the daemon flushes its reply and goes idle.
+    // immediately only when a slot is empty, and top up smoothly once idle.
     if (busy > 0) return
-    const target = targetSparesPerSlot()
-    const live = busy + slot.spares.length + slot.pendingSpares.length
+    const existing = slot.spares.length + slot.pendingSpares.length
+    if (onlyWhenEmpty && existing > 0) return
+    const live = busy + existing
     const budget = Math.min(
-      target - slot.spares.length - slot.pendingSpares.length,
+      target - existing,
       maxTotalPerSlot() - live,
     )
     for (let i = 0; i < budget; i++) {
@@ -836,8 +857,18 @@ async function daemon() {
     }
   }
 
-  const refillAll = () => {
-    for (const slot of slots) refillSlot(slot)
+  const refillAll = (target?: number, onlyWhenEmpty = false) => {
+    for (const slot of slots) refillSlot(slot, target ?? maxSparesFor(slot), onlyWhenEmpty)
+  }
+
+  const scheduleTopUp = () => {
+    if (closing || inFlight > 0 || topUpTimer) return
+    if (!slots.some(s => s.spares.length + s.pendingSpares.length < maxSparesFor(s))) return
+    topUpTimer = setTimeout(() => {
+      topUpTimer = undefined
+      if (!closing && inFlight === 0) refillAll(undefined, false)
+    }, 100)
+    topUpTimer.unref?.()
   }
 
   const scheduleRefill = () => {
@@ -845,7 +876,8 @@ async function daemon() {
     refillScheduled = true
     setImmediate(() => {
       refillScheduled = false
-      refillAll()
+      refillAll(immediateRefillTarget, true)
+      scheduleTopUp()
     })
   }
 
@@ -947,8 +979,12 @@ async function daemon() {
     const p = ctx.close().catch(() => {}).finally(() => {
       closingContexts.delete(p)
       if (!closing) {
-        if (slot) refillSlot(slot)
-        else scheduleRefill()
+        if (slot) {
+          refillSlot(slot, immediateRefillTarget, true)
+          scheduleTopUp()
+        } else {
+          scheduleRefill()
+        }
       }
     })
     closingContexts.add(p)
@@ -962,6 +998,7 @@ async function daemon() {
     closing = true
     if (idleTimer) clearTimeout(idleTimer)
     if (scaleTimer) { clearTimeout(scaleTimer); scaleTimer = undefined }
+    if (topUpTimer) { clearTimeout(topUpTimer); topUpTimer = undefined }
     for (const launching of extraLaunching) {
       const extra = await launching.catch(() => undefined)
       if (extra && !slots.some(s => s.browser === extra)) {
@@ -1041,6 +1078,7 @@ async function daemon() {
     }
     if (req.op === 'ping') {
       refillAll()
+      scheduleTopUp()
       reply({ id: req.id, ok: true, result: 'pong' })
       continue
     }
@@ -1088,6 +1126,7 @@ async function daemon() {
     inFlight++
     if (idleTimer) clearTimeout(idleTimer)
     if (scaleTimer) { clearTimeout(scaleTimer); scaleTimer = undefined }
+    if (topUpTimer) { clearTimeout(topUpTimer); topUpTimer = undefined }
     void (async () => {
       await acquire()
       try {

@@ -197,11 +197,10 @@ impl Jobs {
     }
 
     fn verify_active(&self, store: &Store, t: &Task, r: &Revision, cases: bool) -> Result<()> {
-        let current = store.get(&t.id)?;
-        // A refresh stages an entire comparison before publishing any tiles.
-        // Its proposed baseline ID owns all of those otherwise private builds.
-        let staged = current.refresh["buildingId"] == t.revisions[0].id;
-        ensure!(
+        let active = store.inspect(&t.id, |current| {
+            // A refresh stages an entire comparison before publishing any tiles.
+            // Its proposed baseline ID owns all of those otherwise private builds.
+            let staged = current.refresh["buildingId"] == t.revisions[0].id;
             (!cases && staged)
                 || current.revision(&r.id).is_ok_and(|rev| {
                     rev.attempt == r.attempt
@@ -209,13 +208,13 @@ impl Jobs {
                         && if cases {
                             rev.status == RevisionStatus::Ready
                                 && (current.locked_id.as_ref() == Some(&r.id)
-                                    || candidate::current(&current, &r.id))
+                                    || candidate::current(current, &r.id))
                         } else {
                             rev.status == RevisionStatus::Building
                         }
-                }),
-            "Build superseded"
-        );
+                })
+        })?;
+        ensure!(active, "Build superseded");
         Ok(())
     }
 
@@ -533,7 +532,8 @@ impl Jobs {
     ) -> Result<(Revision, Value)> {
         let started = Instant::now();
         let folder = store.home.join("jobs").join(r.attempt.as_ref().unwrap());
-        let result = self.build_attempt(store, t, r, &folder, target);
+        let mut used_warm_pool = false;
+        let result = self.build_attempt(store, t, r, &folder, target, &mut used_warm_pool);
         crate::logs::record(
             "preview.render",
             json!({
@@ -546,15 +546,17 @@ impl Jobs {
                 "outcome":if result.is_ok() { "ok" } else { "error" }
             }),
         );
-        if folder.join("build.json").exists() {
-            let _ = fs::remove_file(folder.join("build.json"));
-            if result.is_err() {
-                let _ = fs::remove_dir_all(folder.join("site"));
+        if !used_warm_pool || result.is_err() {
+            if folder.join("build.json").exists() {
+                let _ = fs::remove_file(folder.join("build.json"));
+                if result.is_err() {
+                    let _ = fs::remove_dir_all(folder.join("site"));
+                }
             }
+            // Keep only the sealed input, published site, captures and logs.
+            let _ = fs::remove_dir_all(folder.join("src"));
+            let _ = fs::remove_dir_all(folder.join("container-site"));
         }
-        // Keep only the sealed input, published site, captures and logs.
-        let _ = fs::remove_dir_all(folder.join("src"));
-        let _ = fs::remove_dir_all(folder.join("container-site"));
         if result.is_err() {
             // No evidence is published for a failed build. The editor and
             // last rejected snapshot still own the files needed for retry.
@@ -576,6 +578,7 @@ impl Jobs {
         r: &Revision,
         folder: &Path,
         target: Option<&crate::offload::Target>,
+        used_warm_pool: &mut bool,
     ) -> Result<(Revision, Value)> {
         // Warm up Chromium immediately so browser startup overlaps with sealing,
         // diffing, validation, and preview bundling.
@@ -637,17 +640,19 @@ impl Jobs {
                         Ok(())
                     })
                 });
-                let submodules_res = if !t.standalone {
-                    source::check_submodules(&store.manifest(t), &base, &snapshot)
-                } else {
-                    Ok(())
-                };
                 let writable_res = if r.role == "implementation" {
                     Ok(Some(t.implementation["scope"].clone()))
                 } else {
                     crate::write_scope::exploration(&base, t)
                 };
-                let (scope_val_res, plan_res) = match writable_res {
+                let check_submodules = || {
+                    if !t.standalone {
+                        source::check_submodules(&store.manifest(t), &base, &snapshot)
+                    } else {
+                        Ok(())
+                    }
+                };
+                let (submodules_res, scope_val_res, plan_res) = match writable_res {
                     Ok(Some(write_scope)) => {
                         let val_req_id = req_id.clone();
                         let val_handle = s.spawn(move || -> Result<()> {
@@ -655,11 +660,12 @@ impl Jobs {
                                 crate::write_scope::validate(base_ref, snapshot_ref, &write_scope)
                             })
                         });
+                        let submodules_res = check_submodules();
                         let plan_res = plan_and_options();
-                        (val_handle.join().unwrap(), plan_res)
+                        (submodules_res, val_handle.join().unwrap(), plan_res)
                     }
-                    Ok(None) => (Ok(()), plan_and_options()),
-                    Err(err) => (Err(err), plan_and_options()),
+                    Ok(None) => (check_submodules(), Ok(()), plan_and_options()),
+                    Err(err) => (check_submodules(), Err(err), plan_and_options()),
                 };
                 let diff_res = diff_handle.join().unwrap();
                 (submodules_res, scope_val_res, diff_res, plan_res)
@@ -681,6 +687,7 @@ impl Jobs {
         };
         let site = folder.join("site");
         let (result, execution) = if use_warm_pool {
+            *used_warm_pool = true;
             let ticket = self.builds.ticket(attempt);
             self.verify_active(store, t, r, false)?;
             let req = crate::build_pool::BuildRequest {

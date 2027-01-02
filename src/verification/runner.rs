@@ -17,6 +17,42 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+struct PidFd(libc::c_int);
+
+#[cfg(target_os = "linux")]
+impl PidFd {
+    fn open(pid: u32) -> Option<Self> {
+        let fd =
+            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) };
+        if fd >= 0 {
+            Some(Self(fd as libc::c_int))
+        } else {
+            None
+        }
+    }
+
+    fn wait_ms(&self, timeout_ms: libc::c_int) {
+        let mut pfd = libc::pollfd {
+            fd: self.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        unsafe {
+            libc::poll(&mut pfd, 1, timeout_ms);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidFd {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
 pub fn execute(
     lease: &Lease,
     store: &Store,
@@ -85,11 +121,20 @@ fn run(
         .context("Empty verification command")?;
     let output = JobOutput::open(log)?;
     let attempt = id();
-    let dir = root.join(cwd);
-    ensure!(
-        dir.canonicalize()? == root.canonicalize()?.join(cwd),
-        "Linked verification working directory"
-    );
+    let dir = if cwd == "." {
+        ensure!(
+            root.canonicalize()?.is_dir(),
+            "Linked verification working directory"
+        );
+        root.to_path_buf()
+    } else {
+        let dir = root.join(cwd);
+        ensure!(
+            dir.canonicalize()? == root.canonicalize()?.join(cwd),
+            "Linked verification working directory"
+        );
+        dir
+    };
     let mut cmd = match execution {
         "container" => {
             // Project planners get the same repository-relative delta in
@@ -131,6 +176,8 @@ fn run(
     let (mut child, trace) = ProcessLog::check(argv, execution, &lease.task, &lease.revision)
         .spawn(&mut cmd)
         .with_context(|| format!("Cannot start {program}"))?;
+    #[cfg(target_os = "linux")]
+    let pidfd = PidFd::open(child.id());
     let start = Instant::now();
     let mut last_trim = start;
     loop {
@@ -158,6 +205,16 @@ fn run(
             );
             lease.current()?;
             bail!("Verification timed out");
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pfd) = &pidfd {
+            let wait_ms = if elapsed < Duration::from_millis(400) {
+                15
+            } else {
+                25
+            };
+            pfd.wait_ms(wait_ms);
+            continue;
         }
         let poll_ms = if elapsed < Duration::from_millis(150) {
             1

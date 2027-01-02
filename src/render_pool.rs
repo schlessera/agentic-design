@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError, Sender},
     },
@@ -48,23 +48,32 @@ struct RenderDaemon {
 }
 
 impl RenderDaemon {
-    fn write_line(&self, line: &str) -> Result<()> {
+    fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
         let mut guard = self.stdin.lock().unwrap();
         let Some(stdin) = guard.as_mut() else {
             return Err(anyhow::Error::new(DaemonClosed));
         };
-        if stdin.write_all(line.as_bytes()).is_err()
-            || stdin.write_all(b"\n").is_err()
-            || stdin.flush().is_err()
-        {
+        if stdin.write_all(bytes).is_err() || stdin.flush().is_err() {
             *guard = None;
             return Err(anyhow::Error::new(DaemonClosed));
         }
         Ok(())
     }
 
+    fn write_json(&self, payload: &Value) -> Result<()> {
+        let mut buf = serde_json::to_vec(payload)?;
+        buf.push(b'\n');
+        self.write_bytes(&buf)
+    }
+
     fn cancel_target(&self, target_id: &str) {
-        let _ = self.write_line(&json!({"op":"cancel","targetId":target_id}).to_string());
+        let msg = format!("{{\"op\":\"cancel\",\"targetId\":\"{target_id}\"}}\n");
+        let _ = self.write_bytes(msg.as_bytes());
+    }
+
+    fn send_ping(&self) {
+        let msg = format!("{{\"id\":\"{}\",\"op\":\"ping\"}}\n", crate::model::id());
+        let _ = self.write_bytes(msg.as_bytes());
     }
 
     fn kill(&self) {
@@ -80,20 +89,22 @@ impl RenderDaemon {
     }
 }
 
+const WARMUP_PING_COOLDOWN: Duration = Duration::from_millis(250);
+
 #[derive(Default)]
 pub struct RenderPool {
     daemon: Arc<Mutex<Option<Arc<RenderDaemon>>>>,
     active: Mutex<HashMap<String, (String, Arc<RenderDaemon>)>>,
-    cache_dir: Mutex<Option<PathBuf>>,
+    cache_dir: OnceLock<PathBuf>,
+    last_ping: Mutex<Option<Instant>>,
     shutting_down: AtomicBool,
 }
 
 impl RenderPool {
     pub fn set_home(&self, home: &Path) {
-        let mut guard = self.cache_dir.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(home.join("cache").join("node-compile-cache"));
-        }
+        let _ = self
+            .cache_dir
+            .get_or_init(|| home.join("cache").join("node-compile-cache"));
     }
 
     fn spawn(&self) -> Result<Arc<RenderDaemon>> {
@@ -113,13 +124,13 @@ impl RenderPool {
                 cmd.env(key, v);
             }
         }
-        if let Some(compile_cache_dir) = self.cache_dir.lock().unwrap().clone() {
+        if let Some(compile_cache_dir) = self.cache_dir.get() {
             let _ = fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(&compile_cache_dir);
-            let compile_cache_dir =
-                std::path::absolute(&compile_cache_dir).unwrap_or(compile_cache_dir);
+                .create(compile_cache_dir);
+            let compile_cache_dir = std::path::absolute(compile_cache_dir)
+                .unwrap_or_else(|_| compile_cache_dir.clone());
             cmd.env("NODE_COMPILE_CACHE", &compile_cache_dir);
         }
         cmd.arg("--experimental-strip-types")
@@ -157,7 +168,7 @@ impl RenderPool {
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {
-                            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+                            let Ok(mut msg) = serde_json::from_str::<Value>(line.trim()) else {
                                 continue;
                             };
                             let Some(id) = msg["id"].as_str() else {
@@ -166,7 +177,7 @@ impl RenderPool {
                             let tx = reader_daemon.pending.lock().unwrap().remove(id);
                             if let Some(tx) = tx {
                                 let res = if msg["ok"] == true {
-                                    Ok(msg["result"].clone())
+                                    Ok(msg["result"].take())
                                 } else {
                                     Err(anyhow::anyhow!(
                                         "{}",
@@ -212,16 +223,27 @@ impl RenderPool {
                 .filter(|d| !d.closed.load(Ordering::SeqCst))
                 .cloned()
         };
-        let daemon = match existing {
-            Some(d) => d,
+        let (daemon, fresh) = match existing {
+            Some(d) => (d, false),
             None => match self.spawn() {
-                Ok(d) => d,
+                Ok(d) => (d, true),
                 Err(_) => return,
             },
         };
-        // Send an async fire-and-forget ping immediately so Chromium launches
-        // and pre-fills its spare context pool right away.
-        let _ = daemon.write_line(&json!({"id": crate::model::id(), "op": "ping"}).to_string());
+        let should_ping = {
+            let mut last = self.last_ping.lock().unwrap();
+            if fresh || last.is_none_or(|t| t.elapsed() >= WARMUP_PING_COOLDOWN) {
+                *last = Some(Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if should_ping {
+            // Send an async fire-and-forget ping immediately so Chromium launches
+            // and pre-fills its spare context pool right away.
+            daemon.send_ping();
+        }
     }
 
     pub fn cancel(&self, attempt_key: &str) {
@@ -260,7 +282,7 @@ impl RenderPool {
                     .unwrap()
                     .insert(key.to_owned(), (req_id.clone(), daemon.clone()));
             }
-            let write_res = daemon.write_line(&payload.to_string());
+            let write_res = daemon.write_json(&payload);
             let outcome = match write_res {
                 Ok(()) => match rx.recv_timeout(timeout) {
                     Ok(res) => res,
@@ -316,11 +338,10 @@ impl RenderPool {
         let result = self.call(payload, limits::capture(), cancel_key);
         record_capture_log(started, task_id, revision_id, result.is_ok());
         let val = result?;
-        let rows = val
-            .as_array()
-            .cloned()
-            .context("Expected array from batch capture")?;
-        Ok(rows)
+        match val {
+            Value::Array(rows) => Ok(rows),
+            _ => bail!("Expected array from batch capture"),
+        }
     }
 
     pub fn single(

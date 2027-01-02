@@ -50,7 +50,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     env, fs,
-    io::{self},
+    io::{self, Read},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::Command,
@@ -304,8 +304,14 @@ fn main() -> Result<()> {
     if command == "__logs" && !home.is_dir() {
         return Ok(());
     }
-    fs::create_dir_all(&home)?;
-    let home = home.canonicalize()?;
+    let home = match home.canonicalize() {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(&home)?;
+            home.canonicalize()?
+        }
+        Err(err) => return Err(err.into()),
+    };
     ensure!(
         home.metadata()?.permissions().mode() & 0o077 == 0,
         "Use a private DESIGN_HOME (mode 0700)"
@@ -639,6 +645,35 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
                 ),
                 "Use design apply, design undo, design lock, design confirm or design integrate for explicit reviewer confirmation"
             );
+            let passthrough = !matches!(
+                op.as_str(),
+                "task.bind"
+                    | "project.create"
+                    | "task.list"
+                    | "task.delete"
+                    | "logs.query"
+                    | "service.drain"
+                    | "workspace.url"
+            );
+            if passthrough {
+                let mut stdin_buf = Vec::new();
+                let body: &[u8] = match args.get(2).map(String::as_str) {
+                    Some("-") => {
+                        io::stdin().lock().read_to_end(&mut stdin_buf)?;
+                        serde_json::from_slice::<serde::de::IgnoredAny>(&stdin_buf)?;
+                        &stdin_buf
+                    }
+                    Some(text) => {
+                        serde_json::from_str::<serde::de::IgnoredAny>(text)?;
+                        text.as_bytes()
+                    }
+                    None => b"{}",
+                };
+                let service = start(&home)?;
+                let mut stdout = io::stdout().lock();
+                service.request_to_writer(op, body, &mut stdout)?;
+                return Ok(());
+            }
             let mut input: Value = match args.get(2).map(|s| s.as_str()) {
                 Some("-") => serde_json::from_reader(io::stdin())?,
                 Some(text) => serde_json::from_str(text)?,
@@ -662,7 +697,8 @@ fn run(args: &[String], command: &str, home: PathBuf) -> Result<()> {
             } else if !matches!(op.as_str(), "task.bind" | "project.create") {
                 let service = start(&home)?;
                 let body = serde_json::to_vec(&input)?;
-                println!("{}", service.request_raw(op, &body)?);
+                let mut stdout = io::stdout().lock();
+                service.request_to_writer(op, &body, &mut stdout)?;
                 return Ok(());
             } else {
                 let service = start(&home)?;
