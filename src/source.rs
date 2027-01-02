@@ -1026,18 +1026,12 @@ impl SimpleIgnoreRules {
     }
 }
 
-fn parse_simple_gitignore(root: &Path) -> Option<SimpleIgnoreRules> {
+fn parse_simple_gitignore_bytes(raw: &[u8]) -> Option<SimpleIgnoreRules> {
     let mut rules = SimpleIgnoreRules::default();
-    let path = root.join(".gitignore");
-    let raw = match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(rules),
-        Ok(meta) if meta.is_file() => fs::read(&path).ok()?,
-        _ => return None,
-    };
     if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return None;
     }
-    let text = std::str::from_utf8(&raw).ok()?;
+    let text = std::str::from_utf8(raw).ok()?;
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if line.bytes().all(|b| b == b' ') || line.starts_with('#') {
@@ -1102,6 +1096,28 @@ fn parse_simple_gitignore(root: &Path) -> Option<SimpleIgnoreRules> {
     Some(rules)
 }
 
+fn parse_simple_gitignore(root: &Path) -> Option<SimpleIgnoreRules> {
+    let path = root.join(".gitignore");
+    let raw = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(SimpleIgnoreRules::default()),
+        Ok(meta) if meta.is_file() => fs::read(&path).ok()?,
+        _ => return None,
+    };
+    parse_simple_gitignore_bytes(&raw)
+}
+
+fn read_opt_file_stat_and_bytes(path: &Path) -> Option<(Option<FileMetaKey>, Option<Vec<u8>>)> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some((None, None)),
+        Ok(meta) if meta.is_file() => {
+            let key = FileMetaKey::from_meta(&meta);
+            let bytes = fs::read(path).ok()?;
+            Some((Some(key), Some(bytes)))
+        }
+        _ => None,
+    }
+}
+
 fn is_valid_nested_git_dir(dot_git: &Path) -> bool {
     let head_path = dot_git.join("HEAD");
     if !fs::symlink_metadata(&head_path).is_ok_and(|m| m.is_file()) {
@@ -1119,33 +1135,21 @@ fn is_valid_nested_git_dir(dot_git: &Path) -> bool {
             || fs::symlink_metadata(dot_git.join("reftable")).is_ok_and(|m| m.is_dir()))
 }
 
-struct FastListed {
-    index_digest: String,
-    submodules: BTreeSet<PathBuf>,
+struct WalkedFastTree {
     files: Vec<PathBuf>,
     dir_stats: Option<Vec<(PathBuf, FileMetaKey)>>,
+    can_verify_racy_dirs: bool,
 }
 
-fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastListed> {
-    if !is_standard_checkout_root(root) || !has_no_global_excludes() {
-        return None;
-    }
-    let git_dir = root.join(".git");
-    if !config_file_is_clean(&git_dir.join("config"))
-        || !ignore_file_is_empty(&git_dir.join("info").join("exclude"))
-    {
-        return None;
-    }
-    let raw_index = read_raw_index_fast(root)?;
-    let parsed = parse_index_stage_fast(&raw_index)?;
-    if !parsed.submodules.is_empty() || parsed.has_conflicts {
-        return None;
-    }
-    let rules = parse_simple_gitignore(root)?;
-
-    let mut tracked_set: HashSet<&Path> = HashSet::with_capacity(parsed.tracked_paths.len());
+fn walk_fast_tree(
+    root: &Path,
+    tracked_paths: &[PathBuf],
+    rules: &SimpleIgnoreRules,
+    collect_dir_stats: bool,
+) -> Option<WalkedFastTree> {
+    let mut tracked_set: HashSet<&Path> = HashSet::with_capacity(tracked_paths.len());
     let mut tracked_ancestors: HashSet<&Path> = HashSet::new();
-    for p in &parsed.tracked_paths {
+    for p in tracked_paths {
         tracked_set.insert(p.as_path());
         let mut cur = p.parent();
         while let Some(dir) = cur {
@@ -1156,8 +1160,9 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
         }
     }
 
-    let mut files = Vec::with_capacity(parsed.tracked_paths.len().max(16));
+    let mut files = Vec::with_capacity(tracked_paths.len().max(16));
     let mut pruned_ignored_dirs: Vec<PathBuf> = Vec::new();
+    let mut saw_nested_git = false;
     let mut dir_stats = if collect_dir_stats {
         let root_meta = fs::symlink_metadata(root).ok()?;
         if !root_meta.is_dir() {
@@ -1178,6 +1183,7 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
         files: &mut Vec<PathBuf>,
         pruned_ignored_dirs: &mut Vec<PathBuf>,
         dir_stats: &mut Option<Vec<(PathBuf, FileMetaKey)>>,
+        saw_nested_git: &mut bool,
     ) -> Option<()> {
         let dir = if rel.as_os_str().is_empty() {
             root.to_path_buf()
@@ -1201,6 +1207,7 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
                         && !tracked_ancestors.contains(rel)
                         && !tracked_set.contains(rel)
                     {
+                        *saw_nested_git = true;
                         return Some(());
                     }
                     return None;
@@ -1238,6 +1245,7 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
                     files,
                     pruned_ignored_dirs,
                     dir_stats,
+                    saw_nested_git,
                 )?;
             } else if ft.is_file() || ft.is_symlink() {
                 // If a directory with tracked children was replaced by a file/symlink,
@@ -1260,12 +1268,13 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
     walk(
         root,
         Path::new(""),
-        &rules,
+        rules,
         &tracked_set,
         &tracked_ancestors,
         &mut files,
         &mut pruned_ignored_dirs,
         &mut dir_stats,
+        &mut saw_nested_git,
     )?;
 
     let mut dir_stats_complete = true;
@@ -1274,7 +1283,7 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
         .filter(|d| tracked_ancestors.contains(d.as_path()))
         .collect();
     if !dirs_with_tracked.is_empty() {
-        for tracked in &parsed.tracked_paths {
+        for tracked in tracked_paths {
             if dirs_with_tracked.iter().any(|d| tracked.starts_with(d)) {
                 match fs::symlink_metadata(root.join(tracked)) {
                     Ok(meta) if !meta.is_dir() => files.push(tracked.clone()),
@@ -1292,11 +1301,178 @@ fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastList
 
     files.sort_unstable();
     files.dedup();
+    let final_dir_stats = dir_stats_complete.then_some(dir_stats).flatten();
+    let has_unstaged_deletions =
+        if final_dir_stats.is_some() && dirs_with_tracked.is_empty() && !saw_nested_git {
+            if files.len() < tracked_paths.len() {
+                true
+            } else {
+                let file_set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+                tracked_paths
+                    .iter()
+                    .any(|p| !file_set.contains(p.as_path()))
+            }
+        } else {
+            true
+        };
+    let can_verify_racy_dirs = final_dir_stats.is_some()
+        && dirs_with_tracked.is_empty()
+        && !saw_nested_git
+        && !has_unstaged_deletions;
+    Some(WalkedFastTree {
+        files,
+        dir_stats: final_dir_stats,
+        can_verify_racy_dirs,
+    })
+}
+
+/// Verify that directories inside the 2-second racy-clean window still contain
+/// the exact expected non-ignored direct child entries (no additions, deletions,
+/// renames, or newly dropped `.gitignore`/`.git` entries).
+pub(crate) fn verify_racy_dirs_unchanged(
+    root: &Path,
+    racy_dirs: &[&Path],
+    expected_dirs: &HashSet<&Path>,
+    expected_files: &HashSet<&Path>,
+    dir_child_counts: &HashMap<&Path, usize>,
+) -> bool {
+    let Some(rules) = parse_simple_gitignore(root) else {
+        return false;
+    };
+    for &dir_rel in racy_dirs {
+        let dir = if dir_rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(dir_rel)
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        let mut seen = 0usize;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let name = entry.file_name();
+            if dir_rel.as_os_str().is_empty() && name == ".git" {
+                continue;
+            }
+            if !dir_rel.as_os_str().is_empty() && (name == ".gitignore" || name == ".git") {
+                return false;
+            }
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            let Some(name_str) = name.to_str() else {
+                return false;
+            };
+            let child_rel = if dir_rel.as_os_str().is_empty() {
+                PathBuf::from(&name)
+            } else {
+                dir_rel.join(&name)
+            };
+            if ft.is_dir() {
+                if rules.is_ignored(name_str, &child_rel, true) {
+                    continue;
+                }
+                if !expected_dirs.contains(child_rel.as_path()) {
+                    return false;
+                }
+                seen += 1;
+            } else if ft.is_file() || ft.is_symlink() {
+                if expected_files.contains(child_rel.as_path()) {
+                    seen += 1;
+                } else if !rules.is_ignored(name_str, &child_rel, false) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        let expected_count = dir_child_counts.get(dir_rel).copied().unwrap_or(0);
+        if seen != expected_count {
+            return false;
+        }
+    }
+    true
+}
+
+type AuxStats = (
+    Option<FileMetaKey>,
+    Option<FileMetaKey>,
+    Option<FileMetaKey>,
+);
+type AuxBytes = (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>);
+
+struct FastListed {
+    index_digest: String,
+    submodules: BTreeSet<PathBuf>,
+    files: Vec<PathBuf>,
+    dir_stats: Option<Vec<(PathBuf, FileMetaKey)>>,
+    raw_index_bytes: Vec<u8>,
+    tracked_paths: Vec<PathBuf>,
+    rules: SimpleIgnoreRules,
+    can_verify_racy_dirs: bool,
+    aux_stats: AuxStats,
+    aux_bytes: AuxBytes,
+}
+
+fn list_with_stage_fast(root: &Path, collect_dir_stats: bool) -> Option<FastListed> {
+    let git_dir = git_dir_fast(root)?;
+    if root.canonicalize().ok().as_deref() != Some(root) || !has_no_global_excludes() {
+        return None;
+    }
+    let (config_stat, config_bytes) = read_opt_file_stat_and_bytes(&git_dir.join("config"))?;
+    let cfg_raw = config_bytes.as_deref()?;
+    let cfg_text = std::str::from_utf8(cfg_raw).ok()?;
+    let cfg_lower = cfg_text.to_ascii_lowercase();
+    if cfg_lower.contains("worktree")
+        || cfg_lower.contains("include")
+        || cfg_lower.contains("fsmonitor")
+        || cfg_lower.contains("objectformat")
+        || cfg_lower.contains("sparsecheckout")
+        || cfg_lower.contains("excludesfile")
+        || cfg_lower.contains("ignorecase")
+    {
+        return None;
+    }
+    let (exclude_stat, exclude_bytes) =
+        read_opt_file_stat_and_bytes(&git_dir.join("info").join("exclude"))?;
+    if let Some(ref excl_raw) = exclude_bytes {
+        if excl_raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return None;
+        }
+        let excl_text = std::str::from_utf8(excl_raw).ok()?;
+        for line in excl_text.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.bytes().all(|b| b == b' ') || line.starts_with('#') {
+                continue;
+            }
+            return None;
+        }
+    }
+    let (gitignore_stat, gitignore_bytes) = read_opt_file_stat_and_bytes(&root.join(".gitignore"))?;
+    let rules = match gitignore_bytes.as_deref() {
+        Some(raw) => parse_simple_gitignore_bytes(raw)?,
+        None => SimpleIgnoreRules::default(),
+    };
+    let raw_index = read_raw_index_fast(root)?;
+    let parsed = parse_index_stage_fast(&raw_index)?;
+    if !parsed.submodules.is_empty() || parsed.has_conflicts {
+        return None;
+    }
+    let walked = walk_fast_tree(root, &parsed.tracked_paths, &rules, collect_dir_stats)?;
     Some(FastListed {
         index_digest: parsed.index_digest,
         submodules: parsed.submodules,
-        files,
-        dir_stats: dir_stats_complete.then_some(dir_stats).flatten(),
+        files: walked.files,
+        dir_stats: walked.dir_stats,
+        raw_index_bytes: raw_index,
+        tracked_paths: parsed.tracked_paths,
+        rules,
+        can_verify_racy_dirs: walked.can_verify_racy_dirs,
+        aux_stats: (config_stat, exclude_stat, gitignore_stat),
+        aux_bytes: (config_bytes, exclude_bytes, gitignore_bytes),
     })
 }
 
@@ -1332,8 +1508,18 @@ type StageListing = (
     String,
     BTreeSet<PathBuf>,
     Vec<PathBuf>,
-    Option<Vec<(PathBuf, FileMetaKey)>>,
+    Option<FastListedMeta>,
 );
+
+struct FastListedMeta {
+    dir_stats: Option<Vec<(PathBuf, FileMetaKey)>>,
+    raw_index_bytes: Vec<u8>,
+    tracked_paths: Vec<PathBuf>,
+    rules: SimpleIgnoreRules,
+    can_verify_racy_dirs: bool,
+    aux_stats: AuxStats,
+    aux_bytes: AuxBytes,
+}
 
 /// Read both the exact stage index (for `index` digest and `submodules`) and
 /// the working-tree + untracked file list. Uses the pure-Rust fast path when
@@ -1344,7 +1530,15 @@ fn list_with_stage_impl(root: &Path, collect_dir_stats: bool) -> Result<StageLis
             fast.index_digest,
             fast.submodules,
             fast.files,
-            fast.dir_stats,
+            Some(FastListedMeta {
+                dir_stats: fast.dir_stats,
+                raw_index_bytes: fast.raw_index_bytes,
+                tracked_paths: fast.tracked_paths,
+                rules: fast.rules,
+                can_verify_racy_dirs: fast.can_verify_racy_dirs,
+                aux_stats: fast.aux_stats,
+                aux_bytes: fast.aux_bytes,
+            }),
         ));
     }
     let raw = git(
@@ -1434,6 +1628,22 @@ pub fn check_submodules(manifest: &Path, base: &Path, result: &Path) -> Result<(
         );
     }
     Ok(())
+}
+
+pub(crate) fn digest_file_uncached(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut sha = Sha256::new();
+    with_io_buf(|buf| -> io::Result<()> {
+        loop {
+            let n = file.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n]);
+        }
+        Ok(())
+    })?;
+    Ok(hex_digest(&sha.finalize()))
 }
 
 pub(crate) fn digest_with_meta(path: &Path, meta: &fs::Metadata) -> Result<String> {
@@ -1584,6 +1794,7 @@ fn stream_copy_and_hash(
     src: &mut fs::File,
     mut dst: fs::File,
     src_meta: &fs::Metadata,
+    safe_to_cache: bool,
 ) -> Result<String> {
     let mut sha = Sha256::new();
     with_io_buf(|buf| -> io::Result<()> {
@@ -1599,24 +1810,30 @@ fn stream_copy_and_hash(
     })?;
     dst.set_permissions(src_meta.permissions())?;
     let hex = hex_digest(&sha.finalize());
-    if is_cache_safe(src_meta)
-        && let Ok(post_meta) = src.metadata()
-    {
+    if safe_to_cache && let Ok(post_meta) = src.metadata() {
         cache_digest_if_safe(src_meta, &post_meta, &hex);
     }
     Ok(hex)
 }
 
-fn copy_and_hash(from: &Path, to: &Path) -> Result<String> {
+fn copy_and_hash(
+    from: &Path,
+    to: &Path,
+    src_meta: &fs::Metadata,
+    safe_to_cache: bool,
+    dst_dev: Option<u64>,
+) -> Result<String> {
     let mut src = fs::File::open(from)?;
-    let src_meta = src.metadata()?;
     #[cfg(target_os = "linux")]
     if src_meta.len() >= 65536 {
         use std::os::fd::AsRawFd;
-        let pair = to
-            .parent()
-            .and_then(|p| fs::metadata(p).ok())
-            .map(|m| (src_meta.dev(), m.dev()));
+        let pair = dst_dev
+            .or_else(|| {
+                to.parent()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map(|m| m.dev())
+            })
+            .map(|d| (src_meta.dev(), d));
         if pair.is_none_or(ficlone_allowed) {
             let dst = fs::File::create_new(to)?;
             if unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONE, src.as_raw_fd()) } == 0 {
@@ -1624,9 +1841,10 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<String> {
                     record_ficlone(pair, true);
                 }
                 dst.set_permissions(src_meta.permissions())?;
-                if let Some(hex) = lookup_cached_digest(&src_meta)
+                if safe_to_cache
+                    && let Some(hex) = lookup_cached_digest(src_meta)
                     && let Ok(post) = src.metadata()
-                    && DigestKey::from_meta(&src_meta) == DigestKey::from_meta(&post)
+                    && DigestKey::from_meta(src_meta) == DigestKey::from_meta(&post)
                     && is_cache_safe(&post)
                 {
                     return Ok(hex);
@@ -1642,9 +1860,11 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<String> {
             {
                 record_ficlone(pair, false);
             }
-            return stream_copy_and_hash(&mut src, dst, &src_meta);
+            return stream_copy_and_hash(&mut src, dst, src_meta, safe_to_cache);
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dst_dev;
     #[cfg(target_os = "macos")]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -1655,10 +1875,11 @@ fn copy_and_hash(from: &Path, to: &Path) -> Result<String> {
             return digest_with_meta(to, &to_meta);
         }
     }
-    let dst = fs::File::create(to)?;
-    stream_copy_and_hash(&mut src, dst, &src_meta)
+    let dst = fs::File::create_new(to)?;
+    stream_copy_and_hash(&mut src, dst, src_meta, safe_to_cache)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_entry_opts(
     root: &Path,
     path: &Path,
@@ -1667,6 +1888,8 @@ fn copy_entry_opts(
     ok_dirs: Option<&HashSet<PathBuf>>,
     dirs_ready: bool,
     path_checked: bool,
+    now_secs: Option<i64>,
+    dst_dev: Option<u64>,
 ) -> Result<(String, FileMetaKey)> {
     if !path_checked {
         check_path(path)?;
@@ -1698,22 +1921,27 @@ fn copy_entry_opts(
         source.display()
     );
     let mode = meta.permissions().mode() & 0o777;
+    let safe_to_cache = now_secs
+        .or_else(unix_now_secs)
+        .is_some_and(|n| meta_key.is_cache_safe_at(n));
     if let Some(target) = target {
         if !fingerprint {
-            independent_copy_with_meta(&source, &target, Some(&meta))?;
+            independent_copy_with_dev(&source, &target, Some(&meta), dst_dev)?;
             return Ok((String::new(), meta_key));
         }
-        let hash = copy_and_hash(&source, &target)?;
+        let hash = copy_and_hash(&source, &target, &meta, safe_to_cache, dst_dev)?;
         return Ok((format!("{mode:o}:{hash}"), meta_key));
     }
-    Ok((
-        format!("{mode:o}:{}", digest_with_meta(&source, &meta)?),
-        meta_key,
-    ))
+    let hash = if safe_to_cache {
+        digest_with_meta(&source, &meta)?
+    } else {
+        digest_file_uncached(&source)?
+    };
+    Ok((format!("{mode:o}:{hash}"), meta_key))
 }
 
 fn copy_entry(root: &Path, path: &Path, to: Option<&Path>, fingerprint: bool) -> Result<String> {
-    Ok(copy_entry_opts(root, path, to, fingerprint, None, false, false)?.0)
+    Ok(copy_entry_opts(root, path, to, fingerprint, None, false, false, None, None)?.0)
 }
 
 fn precreate_target_dirs<'a>(dest: &Path, paths: impl IntoIterator<Item = &'a Path>) -> Result<()> {
@@ -1739,9 +1967,24 @@ fn scan_entries(root: &Path, paths: &[PathBuf], dest: Option<&Path>) -> Result<S
     if let Some(dest) = dest {
         precreate_target_dirs(dest, paths.iter().map(PathBuf::as_path))?;
     }
+    let now_secs = unix_now_secs();
+    #[cfg(target_os = "linux")]
+    let dst_dev = dest.and_then(|d| fs::metadata(d).ok()).map(|m| m.dev());
+    #[cfg(not(target_os = "linux"))]
+    let dst_dev: Option<u64> = None;
     let items = parallel_try_map(paths, |path| {
-        let (hash, meta_key) = copy_entry_opts(root, path, dest, true, Some(&ok_dirs), true, true)
-            .with_context(|| format!("Capturing {}", path.display()))?;
+        let (hash, meta_key) = copy_entry_opts(
+            root,
+            path,
+            dest,
+            true,
+            Some(&ok_dirs),
+            true,
+            true,
+            now_secs,
+            dst_dev,
+        )
+        .with_context(|| format!("Capturing {}", path.display()))?;
         Ok(Some((path.clone(), hash, meta_key)))
     })?;
     let mut files = BTreeMap::new();
@@ -1757,6 +2000,8 @@ pub(crate) struct InspectedCheckout {
     pub(crate) manifest: Manifest,
     pub(crate) file_stats: Vec<(PathBuf, FileMetaKey)>,
     pub(crate) dir_stats: Option<Vec<(PathBuf, FileMetaKey)>>,
+    pub(crate) can_verify_racy_dirs: bool,
+    pub(crate) aux_bytes: Option<AuxBytes>,
 }
 
 fn scan_with_tree_stats(
@@ -1784,7 +2029,11 @@ fn scan_with_tree_stats(
         })
     };
     let head = head?;
-    let (index, submodules, paths, dir_stats) = listed?;
+    let (index, submodules, paths, fast_meta) = listed?;
+    let (dir_stats, can_verify_racy_dirs, aux_bytes) = match fast_meta {
+        Some(m) => (m.dir_stats, m.can_verify_racy_dirs, Some(m.aux_bytes)),
+        None => (None, false, None),
+    };
     let raw_index_stable = raw_index_0.filter(|b0| read_raw_index_fast(root).as_ref() == Some(b0));
     let before = (head, index, submodules);
     let (files, file_stats) = scan_entries(root, &paths, dest)?;
@@ -1808,6 +2057,8 @@ fn scan_with_tree_stats(
         },
         file_stats,
         dir_stats,
+        can_verify_racy_dirs,
+        aux_bytes,
     })
 }
 
@@ -1830,6 +2081,7 @@ fn verify_files(
 ) -> Result<bool> {
     let entries: Vec<(&PathBuf, &String)> = files.iter().collect();
     let ok_dirs = check_canonical_parents(root, entries.iter().map(|(p, _)| p.as_path()));
+    let now_secs = unix_now_secs();
     let check_one = |(path, expected): &(&PathBuf, &String)| -> Result<bool> {
         let source = root.join(path);
         let meta = match fs::symlink_metadata(&source) {
@@ -1860,13 +2112,19 @@ fn verify_files(
         if u32::from_str_radix(expected_mode, 8).ok() != Some(mode) {
             return Ok(false);
         }
-        if let Some(obs) = observed
-            && obs.get(*path).copied() == Some(FileMetaKey::from_meta(&meta))
-            && is_cache_safe(&meta)
+        let meta_key = FileMetaKey::from_meta(&meta);
+        let safe = now_secs.is_some_and(|n| meta_key.is_cache_safe_at(n));
+        if safe
+            && let Some(obs) = observed
+            && obs.get(*path).copied() == Some(meta_key)
         {
             return Ok(true);
         }
-        let actual_hash = digest_with_meta(&source, &meta)?;
+        let actual_hash = if safe {
+            digest_with_meta(&source, &meta)?
+        } else {
+            digest_file_uncached(&source)?
+        };
         Ok(actual_hash == expected_hash)
     };
 
@@ -2085,9 +2343,18 @@ pub(crate) fn materialize_refresh_unverified(
                 return Ok(None);
             }
         }
-        let (fresh_stamp, fresh_meta) =
-            copy_entry_opts(root, path, Some(dest), true, Some(&ok_dirs), true, true)
-                .with_context(|| format!("Capturing {}", path.display()))?;
+        let (fresh_stamp, fresh_meta) = copy_entry_opts(
+            root,
+            path,
+            Some(dest),
+            true,
+            Some(&ok_dirs),
+            true,
+            true,
+            None,
+            None,
+        )
+        .with_context(|| format!("Capturing {}", path.display()))?;
         Ok(Some(((*path).clone(), fresh_stamp, fresh_meta)))
     })?;
     for (path, fresh_stamp, fresh_meta) in updates {
@@ -2097,38 +2364,234 @@ pub(crate) fn materialize_refresh_unverified(
     Ok((prepared.manifest, observed))
 }
 
-pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
-    let (head, listed) = if is_standard_checkout_root(root)
-        && let Some((head, _)) = head_and_branch_fast(root)
+pub(crate) struct FreshnessSeed {
+    pub(crate) head: String,
+    pub(crate) index: String,
+    pub(crate) raw_index_bytes: Vec<u8>,
+    pub(crate) dir_stats: Vec<(PathBuf, FileMetaKey)>,
+    pub(crate) file_stats: Vec<(PathBuf, FileMetaKey, String)>,
+    pub(crate) symlinks: Vec<PathBuf>,
+    pub(crate) config_stat: Option<FileMetaKey>,
+    pub(crate) exclude_stat: Option<FileMetaKey>,
+    pub(crate) gitignore_stat: Option<FileMetaKey>,
+    pub(crate) config_bytes: Option<Vec<u8>>,
+    pub(crate) exclude_bytes: Option<Vec<u8>>,
+    pub(crate) gitignore_bytes: Option<Vec<u8>>,
+    pub(crate) can_verify_racy_dirs: bool,
+}
+
+pub(crate) struct UnverifiedCapture {
+    pub(crate) manifest: Manifest,
+    pub(crate) branch: Option<String>,
+    file_stats: Vec<(PathBuf, FileMetaKey)>,
+    fast: Option<FastListedMeta>,
+}
+
+fn build_freshness_seed(
+    manifest: &Manifest,
+    file_stats: &[(PathBuf, FileMetaKey)],
+    fast: &FastListedMeta,
+    dir_stats: Vec<(PathBuf, FileMetaKey)>,
+    can_verify_racy_dirs: bool,
+) -> Option<FreshnessSeed> {
+    if manifest.has_submodules() {
+        return None;
+    }
+    let mut symlinks = Vec::new();
+    let mut stamped = Vec::with_capacity(file_stats.len());
+    for (path, key) in file_stats {
+        let stamp = manifest.files.get(path)?.clone();
+        if stamp.starts_with("link:") {
+            symlinks.push(path.clone());
+        }
+        stamped.push((path.clone(), *key, stamp));
+    }
+    Some(FreshnessSeed {
+        head: manifest.head.clone(),
+        index: manifest.index.clone(),
+        raw_index_bytes: fast.raw_index_bytes.clone(),
+        dir_stats,
+        file_stats: stamped,
+        symlinks,
+        config_stat: fast.aux_stats.0,
+        exclude_stat: fast.aux_stats.1,
+        gitignore_stat: fast.aux_stats.2,
+        config_bytes: fast.aux_bytes.0.clone(),
+        exclude_bytes: fast.aux_bytes.1.clone(),
+        gitignore_bytes: fast.aux_bytes.2.clone(),
+        can_verify_racy_dirs,
+    })
+}
+
+fn aux_file_unchanged(
+    path: &Path,
+    expected_stat: Option<FileMetaKey>,
+    expected_bytes: Option<&[u8]>,
+    now_secs: Option<i64>,
+) -> bool {
+    match (fs::symlink_metadata(path), expected_stat) {
+        (Err(e), None) if e.kind() == io::ErrorKind::NotFound => true,
+        (Ok(meta), Some(exp)) if meta.is_file() => {
+            let cur = FileMetaKey::from_meta(&meta);
+            if cur != exp {
+                return false;
+            }
+            if now_secs.is_some_and(|n| exp.is_cache_safe_at(n)) {
+                return true;
+            }
+            fs::read(path).ok().as_deref() == expected_bytes
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn capture_unverified(root: &Path, dest: &Path) -> Result<UnverifiedCapture> {
+    let (head, branch, listed) = if let Some((head, branch)) = head_and_branch_fast(root)
+        && let Some(fast) = list_with_stage_fast(root, true)
     {
-        (head, list_with_stage(root))
+        (
+            head,
+            Some(branch),
+            Ok((
+                fast.index_digest,
+                fast.submodules,
+                fast.files,
+                Some(FastListedMeta {
+                    dir_stats: fast.dir_stats,
+                    raw_index_bytes: fast.raw_index_bytes,
+                    tracked_paths: fast.tracked_paths,
+                    rules: fast.rules,
+                    can_verify_racy_dirs: fast.can_verify_racy_dirs,
+                    aux_stats: fast.aux_stats,
+                    aux_bytes: fast.aux_bytes,
+                }),
+            )),
+        )
+    } else if is_standard_checkout_root(root)
+        && let Some((head, branch)) = head_and_branch_fast(root)
+    {
+        (head, Some(branch), list_with_stage_impl(root, true))
     } else {
         let req_id = crate::logs::request_id();
         let (top_head, listed) = std::thread::scope(|s| {
             let h = s.spawn(move || crate::logs::scoped(req_id, || rev_parse_top_and_head(root)));
-            let listed = list_with_stage(root);
+            let listed = list_with_stage_impl(root, true);
             (h.join().unwrap(), listed)
         });
         let (top, head) = top_head?;
         ensure!(top == root, "Select a Git checkout root");
-        (head, listed)
+        (head, branch_fast(root), listed)
     };
     ensure!(
         !dest.starts_with(root),
         "Place DESIGN_HOME outside the checkout"
     );
-    let (index, submodules, paths) = listed?;
+    let (index, submodules, paths, fast) = listed?;
     fs::create_dir(dest)?;
-    let (files, stats) = scan_entries(root, &paths, Some(dest))?;
-    let snapshot = Manifest {
+    let (files, file_stats) = scan_entries(root, &paths, Some(dest))?;
+    let manifest = Manifest {
         head,
         index,
         files,
         submodules,
     };
-    let observed: HashMap<PathBuf, FileMetaKey> = stats.into_iter().collect();
-    verify_snapshot(root, &snapshot, Some(&observed))?;
-    Ok(snapshot)
+    Ok(UnverifiedCapture {
+        manifest,
+        branch,
+        file_stats,
+        fast,
+    })
+}
+
+pub(crate) fn verify_captured(
+    root: &Path,
+    captured: &UnverifiedCapture,
+) -> Result<Option<FreshnessSeed>> {
+    let observed: HashMap<PathBuf, FileMetaKey> = captured.file_stats.iter().cloned().collect();
+    if let Some(ref fast) = captured.fast {
+        let git_dir = root.join(".git");
+        let now_secs = unix_now_secs();
+        let meta_unchanged = read_raw_index_fast(root).as_deref()
+            == Some(fast.raw_index_bytes.as_slice())
+            && head_oid_fast_with_packed(root).as_deref() == Some(captured.manifest.head.as_str())
+            && has_no_global_excludes()
+            && aux_file_unchanged(
+                &git_dir.join("config"),
+                fast.aux_stats.0,
+                fast.aux_bytes.0.as_deref(),
+                now_secs,
+            )
+            && aux_file_unchanged(
+                &git_dir.join("info").join("exclude"),
+                fast.aux_stats.1,
+                fast.aux_bytes.1.as_deref(),
+                now_secs,
+            )
+            && aux_file_unchanged(
+                &root.join(".gitignore"),
+                fast.aux_stats.2,
+                fast.aux_bytes.2.as_deref(),
+                now_secs,
+            );
+        if meta_unchanged {
+            let dirs_safe_and_unchanged = fast.dir_stats.as_ref().is_some_and(|ds| {
+                now_secs.is_some_and(|n| {
+                    ds.iter().all(|(rel, key)| {
+                        key.is_cache_safe_at(n)
+                            && fs::symlink_metadata(root.join(rel))
+                                .ok()
+                                .is_some_and(|m| m.is_dir() && FileMetaKey::from_meta(&m) == *key)
+                    })
+                })
+            });
+            let (tree_ok, verified_dirs, verified_racy_ok) = if dirs_safe_and_unchanged {
+                (true, fast.dir_stats.clone(), fast.can_verify_racy_dirs)
+            } else if let Some(walked) =
+                walk_fast_tree(root, &fast.tracked_paths, &fast.rules, true)
+            {
+                let same_list = walked.files.len() == captured.manifest.files.len()
+                    && walked.files.iter().eq(captured.manifest.files.keys());
+                (same_list, walked.dir_stats, walked.can_verify_racy_dirs)
+            } else {
+                (false, None, false)
+            };
+            if tree_ok {
+                let files_ok = verify_files(root, &captured.manifest.files, Some(&observed))?;
+                if files_ok
+                    && head_oid_fast_with_packed(root).as_deref()
+                        == Some(captured.manifest.head.as_str())
+                    && read_raw_index_fast(root).as_deref() == Some(fast.raw_index_bytes.as_slice())
+                {
+                    let seed = verified_dirs
+                        .filter(|ds| {
+                            ds.iter().all(|(rel, key)| {
+                                fs::symlink_metadata(root.join(rel)).ok().is_some_and(|m| {
+                                    m.is_dir() && FileMetaKey::from_meta(&m) == *key
+                                })
+                            })
+                        })
+                        .and_then(|ds| {
+                            build_freshness_seed(
+                                &captured.manifest,
+                                &captured.file_stats,
+                                fast,
+                                ds,
+                                verified_racy_ok,
+                            )
+                        });
+                    return Ok(seed);
+                }
+            }
+        }
+    }
+    verify_snapshot(root, &captured.manifest, Some(&observed))?;
+    Ok(None)
+}
+
+pub fn capture(root: &Path, dest: &Path) -> Result<Manifest> {
+    let captured = capture_unverified(root, dest)?;
+    verify_captured(root, &captured)?;
+    Ok(captured.manifest)
 }
 
 pub(crate) fn verify_observed(
@@ -2236,6 +2699,175 @@ pub fn project(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>) -> R
     copy(from, to, scope, false)
 }
 
+/// Materialize `from` into multiple independent writable destinations in one
+/// source walk and one flat worker pool, reading each small/medium source file
+/// once and writing independent inodes to every destination.
+pub(crate) fn project_many(
+    from: &Path,
+    dests: &[&Path],
+    scope: Option<&crate::scope::Scope>,
+) -> Result<()> {
+    if dests.is_empty() {
+        return Ok(());
+    }
+    if dests.len() == 1 {
+        return project(from, dests[0], scope);
+    }
+    fn walk(
+        root: &Path,
+        rel: &Path,
+        scope: Option<&crate::scope::Scope>,
+        dirs: &mut Vec<PathBuf>,
+        files: &mut Vec<(PathBuf, bool)>,
+    ) -> Result<()> {
+        dirs.push(rel.to_path_buf());
+        let dir = root.join(rel);
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = rel.join(&name);
+            if scope.is_some_and(|s| !s.includes(&path)) {
+                continue;
+            }
+            check_component_name(&name, &path)?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                walk(root, &path, scope, dirs, files)?;
+            } else {
+                files.push((path, kind.is_file()));
+            }
+        }
+        Ok(())
+    }
+
+    let root = from.canonicalize()?;
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    walk(&root, Path::new(""), scope, &mut dirs, &mut files)?;
+
+    if dirs.len() < 8 {
+        for to in dests {
+            for rel in &dirs {
+                fs::create_dir(to.join(rel))?;
+            }
+        }
+    } else {
+        let results: Vec<Result<()>> = std::thread::scope(|s| {
+            let dirs = &dirs;
+            let handles: Vec<_> = dests
+                .iter()
+                .map(|to| {
+                    s.spawn(move || -> Result<()> {
+                        for rel in dirs {
+                            fs::create_dir(to.join(rel))?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for r in results {
+            r?;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let dst_devs: Vec<Option<u64>> = dests
+        .iter()
+        .map(|to| fs::metadata(to).ok().map(|m| m.dev()))
+        .collect();
+    #[cfg(target_os = "linux")]
+    let src_dev = fs::metadata(&root).ok().map(|m| m.dev());
+    #[cfg(target_os = "linux")]
+    let try_ficlone = match (src_dev, dst_devs.first().copied().flatten()) {
+        (Some(s), Some(d)) => ficlone_allowed((s, d)),
+        _ => true,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (dst_devs, try_ficlone): (Vec<Option<u64>>, bool) = (vec![None; dests.len()], false);
+
+    let write_slice_to_dests = |path: &Path, data: &[u8], perms: &fs::Permissions| -> Result<()> {
+        for to in dests {
+            let mut dst = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(to.join(path))?;
+            if !data.is_empty() {
+                dst.write_all(data)?;
+            }
+            dst.set_permissions(perms.clone())?;
+        }
+        Ok(())
+    };
+
+    parallel_try_each(&files, |(path, is_reg)| {
+        if *is_reg && !cfg!(target_os = "macos") {
+            let src_path = root.join(path);
+            #[cfg(target_os = "linux")]
+            let mut src = {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&src_path)?
+            };
+            #[cfg(not(target_os = "linux"))]
+            let mut src = fs::File::open(&src_path)?;
+            let meta = src.metadata()?;
+            ensure!(
+                meta.is_file(),
+                "Expected a regular file: {}",
+                src_path.display()
+            );
+            let len = meta.len();
+            let perms = meta.permissions();
+            if len == 0 {
+                return write_slice_to_dests(path, &[], &perms);
+            }
+            if len <= 64 * 1024 {
+                let mut overflow: Option<Vec<u8>> = None;
+                let written = with_io_buf(|buf| -> Result<bool> {
+                    let mut filled = 0usize;
+                    while filled < buf.len() {
+                        let n = src.read(&mut buf[filled..])?;
+                        if n == 0 {
+                            write_slice_to_dests(path, &buf[..filled], &perms)?;
+                            return Ok(true);
+                        }
+                        filled += n;
+                    }
+                    let mut extra = Vec::with_capacity(filled + 8192);
+                    extra.extend_from_slice(&buf[..filled]);
+                    src.read_to_end(&mut extra)?;
+                    overflow = Some(extra);
+                    Ok(false)
+                })?;
+                if written {
+                    return Ok(());
+                }
+                if let Some(data) = overflow {
+                    return write_slice_to_dests(path, &data, &perms);
+                }
+            }
+            if !try_ficlone && len <= 1024 * 1024 {
+                let mut data = Vec::with_capacity(len as usize);
+                src.read_to_end(&mut data)?;
+                return write_slice_to_dests(path, &data, &perms);
+            }
+            drop(src);
+            for (idx, to) in dests.iter().enumerate() {
+                independent_copy_with_dev(&src_path, &to.join(path), Some(&meta), dst_devs[idx])?;
+            }
+            return Ok(());
+        }
+        for to in dests {
+            copy_entry_opts(&root, path, Some(to), false, None, true, true, None, None)?;
+        }
+        Ok(())
+    })
+}
+
 fn copy(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>, live: bool) -> Result<()> {
     fn gone(path: &Path) -> bool {
         matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
@@ -2310,7 +2942,18 @@ fn copy(from: &Path, to: &Path, scope: Option<&crate::scope::Scope>, live: bool)
                 independent_copy_with_dev(&src, &dst, Some(&meta), dst_dev)
             }
         } else {
-            copy_entry_opts(&root, path, Some(to), false, None, true, true).map(|_| ())
+            copy_entry_opts(
+                &root,
+                path,
+                Some(to),
+                false,
+                None,
+                true,
+                true,
+                None,
+                dst_dev,
+            )
+            .map(|_| ())
         };
         if let Err(error) = res
             && !(live && gone(&root.join(path)))
@@ -2444,7 +3087,17 @@ pub fn seal(
             }
             return independent_copy_with_dev(&source, &target, Some(meta), dst_dev);
         }
-        copy_entry_opts(root, path, Some(dest), false, None, true, true)?;
+        copy_entry_opts(
+            root,
+            path,
+            Some(dest),
+            false,
+            None,
+            true,
+            true,
+            None,
+            dst_dev,
+        )?;
         Ok(())
     })
 }
@@ -4121,6 +4774,79 @@ printf 'snapshot\0/\0'
         git(&root, &["config", "--unset", "core.fsmonitor"])?;
         assert!(list_with_stage_fast(&root, true).is_some());
 
+        Ok(())
+    }
+
+    #[test]
+    fn project_many_creates_independent_inodes_preserving_modes_symlinks_and_large_files()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src = tmp.path().join("src");
+        fs::create_dir_all(src.join("nested/sub"))?;
+        fs::write(src.join("empty.txt"), "")?;
+        fs::write(src.join("small.txt"), "hello world\n")?;
+        fs::set_permissions(src.join("small.txt"), fs::Permissions::from_mode(0o755))?;
+        let large_data = "x".repeat(120 * 1024);
+        fs::write(src.join("nested/large.json"), &large_data)?;
+        fs::write(src.join("nested/sub/mod.ts"), "export const a = 1;\n")?;
+        symlink("../small.txt", src.join("nested/link.txt"))?;
+
+        let dests: Vec<PathBuf> = (0..4).map(|i| tmp.path().join(format!("d{i}"))).collect();
+        let dest_refs: Vec<&Path> = dests.iter().map(PathBuf::as_path).collect();
+        project_many(&src, &dest_refs, None)?;
+
+        let src_small_ino = fs::metadata(src.join("small.txt"))?.ino();
+        let mut seen_inos = HashSet::from([src_small_ino]);
+        for d in &dests {
+            assert_eq!(fs::read_to_string(d.join("empty.txt"))?, "");
+            assert_eq!(fs::read_to_string(d.join("small.txt"))?, "hello world\n");
+            assert_eq!(
+                fs::metadata(d.join("small.txt"))?.permissions().mode() & 0o777,
+                0o755
+            );
+            assert!(seen_inos.insert(fs::metadata(d.join("small.txt"))?.ino()));
+            assert_eq!(fs::read_to_string(d.join("nested/large.json"))?, large_data);
+            assert_eq!(
+                fs::read_to_string(d.join("nested/sub/mod.ts"))?,
+                "export const a = 1;\n"
+            );
+            assert_eq!(
+                fs::read_link(d.join("nested/link.txt"))?,
+                PathBuf::from("../small.txt")
+            );
+        }
+
+        // Mutating dest[0] must not affect src or dest[1..4].
+        fs::write(dests[0].join("small.txt"), "mutated\n")?;
+        assert_eq!(fs::read_to_string(src.join("small.txt"))?, "hello world\n");
+        for d in &dests[1..] {
+            assert_eq!(fs::read_to_string(d.join("small.txt"))?, "hello world\n");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_captured_rejects_concurrent_edit_or_new_file() -> Result<()> {
+        let fx = fixture()?;
+        let root = fx.path().canonicalize()?;
+        let out = tempfile::tempdir()?;
+
+        // Concurrent same-length edit during capture is rejected.
+        let c1 = capture_unverified(&root, &out.path().join("s1"))?;
+        fs::write(root.join("old"), "MOD!\n")?;
+        assert!(verify_captured(&root, &c1).is_err());
+        fs::write(root.join("old"), "base\n")?;
+
+        // Concurrent new untracked file during capture is rejected.
+        let c2 = capture_unverified(&root, &out.path().join("s2"))?;
+        fs::write(root.join("race.txt"), "new\n")?;
+        assert!(verify_captured(&root, &c2).is_err());
+        fs::remove_file(root.join("race.txt"))?;
+
+        // Clean capture succeeds and yields a FreshnessSeed.
+        let c3 = capture_unverified(&root, &out.path().join("s3"))?;
+        let seed = verify_captured(&root, &c3)?;
+        assert!(seed.is_some());
         Ok(())
     }
 }

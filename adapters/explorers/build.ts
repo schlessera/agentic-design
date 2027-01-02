@@ -1,12 +1,12 @@
 // This adapter runs in a disposable copy. It never writes to the selected checkout.
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { printBuild, recordBuildTiming, runBuildCommand } from './commands.ts'
 import {
   AppBuildWorker,
   buildViteAppFast,
   cleanEnv,
   findInModules,
-  preloadViteAppState,
+  preloadViteAppEntry,
   withStdoutToStderr,
   type FileChanges,
   type WarmState,
@@ -63,8 +63,55 @@ function findInPath(cmd: string): { path: string; index: number } | undefined {
   return undefined
 }
 
+function spawnCapture(
+  command: string,
+  args: string[],
+  cwd: string,
+  stdio: 'pipe' | 'inherit-stderr',
+): Promise<{ code: number | null; stdout: Buffer; stderr: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd,
+      stdio: stdio === 'pipe' ? ['ignore', 'pipe', 'pipe'] : ['ignore', 2, 2],
+      env: cleanEnv(),
+    })
+    const outChunks: Buffer[] = []
+    const errChunks: Buffer[] = []
+    if (stdio === 'pipe') {
+      child.stdout?.on('data', (chunk: Buffer) => outChunks.push(chunk))
+      child.stderr?.on('data', (chunk: Buffer) => errChunks.push(chunk))
+    }
+    child.on('error', reject)
+    child.on('close', code => {
+      resolve({
+        code,
+        stdout: outChunks.length ? Buffer.concat(outChunks) : Buffer.alloc(0),
+        stderr: errChunks.length ? Buffer.concat(errChunks) : Buffer.alloc(0),
+      })
+    })
+  })
+}
+
+async function runAsync(cwd: string, command: string, ...args: string[]): Promise<void> {
+  const start = performance.now()
+  let exitCode: number | null = 0
+  try {
+    const res = await spawnCapture(command, args, cwd, 'inherit-stderr')
+    exitCode = res.code
+    if (res.code !== 0) {
+      throw new Error(`${basename(command)} ${args[0] ?? 'run'} failed (exit ${res.code ?? 'null'})`)
+    }
+  } catch (error) {
+    if (exitCode === 0) exitCode = null
+    throw error
+  } finally {
+    recordBuildTiming(command, args[0] ?? 'build', args.length, args, start, exitCode)
+  }
+}
+
 function runBunLockedInstall(cwd: string, commonArgs: string[]) {
-  const offlineArgs = ['install', ...commonArgs, '--offline']
+  const baseArgs = [...commonArgs, '--no-progress', '--no-summary']
+  const offlineArgs = ['install', ...baseArgs, '--offline']
   const start = performance.now()
   try {
     const out = execFileSync('bun', offlineArgs, {
@@ -87,7 +134,7 @@ function runBunLockedInstall(cwd: string, commonArgs: string[]) {
     }
   }
   // Offline cache missed a package; retry online and record one install timing.
-  const fallbackArgs = ['install', ...commonArgs]
+  const fallbackArgs = ['install', ...baseArgs]
   let exitCode: number | null = 0
   try {
     execFileSync('bun', fallbackArgs, {
@@ -103,9 +150,49 @@ function runBunLockedInstall(cwd: string, commonArgs: string[]) {
   }
 }
 
+async function runBunLockedInstallAsync(cwd: string, commonArgs: string[]): Promise<void> {
+  const baseArgs = [...commonArgs, '--no-progress', '--no-summary']
+  const offlineArgs = ['install', ...baseArgs, '--offline']
+  const start = performance.now()
+  let res: { code: number | null; stdout: Buffer; stderr: Buffer }
+  try {
+    res = await spawnCapture('bun', offlineArgs, cwd, 'pipe')
+  } catch (error) {
+    recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, null)
+    throw error
+  }
+  if (res.code === 0) {
+    if (res.stdout.length) process.stderr.write(res.stdout)
+    recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, 0)
+    return
+  }
+  const stderr = res.stderr.toString('utf8')
+  if (!OFFLINE_MISS.test(stderr)) {
+    if (res.stdout.length) process.stderr.write(res.stdout)
+    if (res.stderr.length) process.stderr.write(res.stderr)
+    recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, res.code)
+    throw new Error(`bun install failed (exit ${res.code ?? 'null'})`)
+  }
+  // Offline cache missed a package; retry online and record one install timing.
+  const fallbackArgs = ['install', ...baseArgs]
+  let exitCode: number | null = 0
+  try {
+    const fb = await spawnCapture('bun', fallbackArgs, cwd, 'inherit-stderr')
+    exitCode = fb.code
+    if (fb.code !== 0) {
+      throw new Error(`bun install failed (exit ${fb.code ?? 'null'})`)
+    }
+  } catch (error) {
+    if (exitCode === 0) exitCode = null
+    throw error
+  } finally {
+    recordBuildTiming('bun', 'install', fallbackArgs.length, fallbackArgs, start, exitCode)
+  }
+}
+
 function runBunInstall(cwd: string, bunBin = 'bun'): boolean {
   const start = performance.now()
-  const offlineArgs = ['install', '--ignore-scripts', '--no-save', '--offline']
+  const offlineArgs = ['install', '--ignore-scripts', '--no-save', '--no-progress', '--no-summary', '--offline']
   try {
     const out = execFileSync(bunBin, offlineArgs, {
       cwd,
@@ -119,7 +206,7 @@ function runBunInstall(cwd: string, bunBin = 'bun'): boolean {
   } catch {
     // Offline cache missed or failed; retry online to populate bun's cache once.
   }
-  const onlineArgs = ['install', '--ignore-scripts', '--no-save']
+  const onlineArgs = ['install', '--ignore-scripts', '--no-save', '--no-progress', '--no-summary']
   try {
     const out = execFileSync(bunBin, onlineArgs, {
       cwd,
@@ -133,6 +220,33 @@ function runBunInstall(cwd: string, bunBin = 'bun'): boolean {
   } catch {
     return false
   }
+}
+
+async function runBunInstallAsync(cwd: string, bunBin = 'bun'): Promise<boolean> {
+  const start = performance.now()
+  const offlineArgs = ['install', '--ignore-scripts', '--no-save', '--no-progress', '--no-summary', '--offline']
+  try {
+    const res = await spawnCapture(bunBin, offlineArgs, cwd, 'pipe')
+    if (res.code === 0) {
+      if (res.stdout.length) process.stderr.write(res.stdout)
+      recordBuildTiming('bun', 'install', offlineArgs.length, offlineArgs, start, 0)
+      return true
+    }
+  } catch {
+    // Offline cache missed or failed; retry online to populate bun's cache once.
+  }
+  const onlineArgs = ['install', '--ignore-scripts', '--no-save', '--no-progress', '--no-summary']
+  try {
+    const res = await spawnCapture(bunBin, onlineArgs, cwd, 'pipe')
+    if (res.code === 0) {
+      if (res.stdout.length) process.stderr.write(res.stdout)
+      recordBuildTiming('bun', 'install', onlineArgs.length, onlineArgs, start, 0)
+      return true
+    }
+  } catch {
+    return false
+  }
+  return false
 }
 
 function runNpmInstall(cwd: string, subcmd: string, commonArgs: string[]) {
@@ -175,6 +289,45 @@ function runNpmInstall(cwd: string, subcmd: string, commonArgs: string[]) {
   }
 }
 
+async function runNpmInstallAsync(cwd: string, subcmd: string, commonArgs: string[]): Promise<void> {
+  const offlineArgs = [subcmd, ...commonArgs, '--offline']
+  const start = performance.now()
+  let res: { code: number | null; stdout: Buffer; stderr: Buffer }
+  try {
+    res = await spawnCapture('npm', offlineArgs, cwd, 'pipe')
+  } catch (error) {
+    recordBuildTiming('npm', subcmd, offlineArgs.length, offlineArgs, start, null)
+    throw error
+  }
+  if (res.code === 0) {
+    if (res.stdout.length) process.stderr.write(res.stdout)
+    recordBuildTiming('npm', subcmd, offlineArgs.length, offlineArgs, start, 0)
+    return
+  }
+  const stderr = res.stderr.toString('utf8')
+  if (!OFFLINE_MISS.test(stderr)) {
+    if (res.stdout.length) process.stderr.write(res.stdout)
+    if (res.stderr.length) process.stderr.write(res.stderr)
+    recordBuildTiming('npm', subcmd, offlineArgs.length, offlineArgs, start, res.code)
+    throw new Error(`npm ${subcmd} failed (exit ${res.code ?? 'null'})`)
+  }
+  // Offline cache missed a package; retry with --prefer-offline and record one install timing.
+  const fallbackArgs = [subcmd, ...commonArgs, '--prefer-offline']
+  let exitCode: number | null = 0
+  try {
+    const fb = await spawnCapture('npm', fallbackArgs, cwd, 'inherit-stderr')
+    exitCode = fb.code
+    if (fb.code !== 0) {
+      throw new Error(`npm ${subcmd} failed (exit ${fb.code ?? 'null'})`)
+    }
+  } catch (error) {
+    if (exitCode === 0) exitCode = null
+    throw error
+  } finally {
+    recordBuildTiming('npm', subcmd, fallbackArgs.length, fallbackArgs, start, exitCode)
+  }
+}
+
 export function install(root: string, filters: string[] = []) {
   const has = (name: string) => existsSync(join(root, name))
   if (!has('package.json')) return
@@ -203,6 +356,37 @@ export function install(root: string, filters: string[] = []) {
       }
     }
     runNpmInstall(root, subcmd, commonArgs)
+  }
+}
+
+export async function installAsync(root: string, filters: string[] = []): Promise<void> {
+  const has = (name: string) => existsSync(join(root, name))
+  if (!has('package.json')) return
+  if (has('bun.lock') || has('bun.lockb')) {
+    await runBunLockedInstallAsync(root, [
+      '--frozen-lockfile', '--ignore-scripts',
+      ...filters.flatMap(name => ['--filter', name]),
+    ])
+  } else if (has('pnpm-lock.yaml')) {
+    await runAsync(root, 'pnpm', 'install', '--frozen-lockfile', '--ignore-scripts')
+  } else if (has('yarn.lock')) {
+    await runAsync(root, 'yarn', 'install', '--frozen-lockfile', '--ignore-scripts')
+  } else {
+    const hasLock = has('package-lock.json')
+    const subcmd = hasLock ? 'ci' : 'install'
+    const commonArgs = [
+      ...(hasLock ? [] : ['--no-package-lock']),
+      '--ignore-scripts', '--no-fund', '--no-audit', '--no-progress', '--loglevel=error',
+      ...(filters.length ? ['--include-workspace-root', ...filters.map(name => '--workspace=' + name)] : []),
+    ]
+    if (!hasLock && !has('npm-shrinkwrap.json') && filters.length === 0 && process.env.DESIGN_USE_NPM !== '1') {
+      const bunBin = findInPath('bun')
+      const npmBin = findInPath('npm')
+      if (bunBin && (!npmBin || bunBin.index <= npmBin.index)) {
+        if (await runBunInstallAsync(root, bunBin.path)) return
+      }
+    }
+    await runNpmInstallAsync(root, subcmd, commonArgs)
   }
 }
 
@@ -322,6 +506,7 @@ async function application(
   options: Options,
   runtime: BuildRuntime,
   isolateThread = false,
+  appWorker?: AppBuildWorker,
 ) {
   const prefix = nested ? '/__app/' : '/'
   if (
@@ -331,6 +516,7 @@ async function application(
     await buildViteAppFast(root, base, destination, prefix, {
       state: runtime.state,
       isolateThread,
+      appWorker,
       changes: runtime.changes,
       cacheDir: runtime.cacheDir,
     })
@@ -339,12 +525,10 @@ async function application(
     // A plain HTML project needs no package manager. Exclude project metadata
     // and dependencies instead of recursively publishing the checkout.
     await mkdir(destination, { recursive: true })
-    for (const file of files) {
-      if (/^(?:assets|images|fonts|styles|scripts|public)$/.test(file) ||
-        /\.(?:html|css|m?js|jpe?g|svg|webp|avif|png|gif|ico|woff2?)$/.test(file)) {
-        await cp(join(base, file), join(destination, file), { recursive: true })
-      }
-    }
+    await Promise.all(files.filter(file =>
+      /^(?:assets|images|fonts|styles|scripts|public)$/.test(file) ||
+      /\.(?:html|css|m?js|jpe?g|svg|webp|avif|png|gif|ico|woff2?)$/.test(file),
+    ).map(file => cp(join(base, file), join(destination, file), { recursive: true })))
   }
   if (!existsSync(join(destination, 'index.html'))) throw new Error('Expected index.html for the application view')
   return prefix + 'index.html?view=screen' + (options.theme ? '&designTheme=' + encodeURIComponent(options.theme) : '')
@@ -443,16 +627,8 @@ export async function preload(
     try {
       let warmReady = false
       await withStdoutToStderr(async () => {
-        const viteMod = state.viteEntry === viteEntry && state.viteMod
-          ? state.viteMod
-          : await import(pathToFileURL(viteEntry).href).then(mod => {
-              state.viteMod = mod
-              state.viteEntry = viteEntry
-              return mod
-            }).catch(() => undefined)
-        if (!viteMod) return
-        await preloadViteAppState(viteMod, viteEntry, root, base, state, cacheDir)
-        if (explorer === 'app' && state.viteConfig && state.vendor) {
+        const ready = await preloadViteAppEntry(viteEntry, root, base, state, cacheDir)
+        if (explorer === 'app' && ready) {
           warmReady = true
         }
       })
@@ -517,33 +693,64 @@ export async function build(
   const { pkg, explorer, settings } = resolveSelection(packages, options)
   const base = join(root, pkg.path)
   const installAt = existsSync(join(root, 'package.json')) ? root : base
-  if (!options.staticPackage && !effectiveRuntime.skipInstall) install(installAt, options.workspaceFilters)
-  // A nested example with its own lockfile can coexist with a non-workspace
-  // root package. Its unhoisted explorer must resolve from its own project.
-  const independent = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb']
-    .some(file => existsSync(join(base, file)))
-  if (!effectiveRuntime.skipInstall && !options.workspaceFilters?.length && installAt !== base && !existsSync(join(base, 'node_modules')) &&
-    (independent || !existsSync(join(root, 'node_modules'))) && existsSync(join(base, 'package.json'))) install(base)
-  prepare(root, settings?.prepare, effectiveRuntime)
-  if (explorer === 'app') {
-    const path = await application(root, base, output, false, options, effectiveRuntime, false)
-    const catalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path, pkg)]
-    return { path: selectExample(catalog, story).path, explorer, framework: pkg.framework, catalog }
-  }
+  const needApp = Boolean(explorer !== 'app' && pkg.application && !options.screen && options.useApp !== false)
 
-  // The task keeps 'auto', so a renamed default never breaks a saved design.
-  const wanted = story === 'auto' && settings?.story ? settings.story : story
-  const needApp = Boolean(pkg.application && !options.screen && options.useApp !== false)
-  let appTmp: string | undefined
-  let appPathPromise: Promise<string> | undefined
+  // Run dependency installation asynchronously so dynamic adapter imports and
+  // eager AppBuildWorker thread boot overlap behind `bun install` / `npm install`.
+  const installTask = (async () => {
+    if (!options.staticPackage && !effectiveRuntime.skipInstall) {
+      await installAsync(installAt, options.workspaceFilters)
+    }
+    // A nested example with its own lockfile can coexist with a non-workspace
+    // root package. Its unhoisted explorer must resolve from its own project.
+    const independent = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lock', 'bun.lockb']
+      .some(file => existsSync(join(base, file)))
+    if (!effectiveRuntime.skipInstall && !options.workspaceFilters?.length && installAt !== base && !existsSync(join(base, 'node_modules')) &&
+      (independent || !existsSync(join(root, 'node_modules'))) && existsSync(join(base, 'package.json'))) {
+      await installAsync(base)
+    }
+  })()
+
+  const overlapTasks: Promise<unknown>[] = []
+  if (explorer === 'storybook' || explorer === 'temporary') {
+    overlapTasks.push(loadFast())
+  } else if (explorer === 'histoire') {
+    overlapTasks.push(loadHistoireFast())
+  }
+  for (const task of overlapTasks) task.catch(() => {})
+
+  let eagerWorker: AppBuildWorker | undefined
   if (needApp) {
-    appTmp = await mkdtemp(join(dirname(output), '.design-app-'))
-    appPathPromise = application(root, base, appTmp, true, options, effectiveRuntime, true)
+    const state = effectiveRuntime.state
+    if (state) {
+      if (!state.appWorker || !state.appWorker.isAlive()) {
+        state.appWorker = new AppBuildWorker()
+      }
+    } else {
+      eagerWorker = new AppBuildWorker()
+    }
   }
 
+  let appTmp: string | undefined
   let catalog: Example[]
   let appPath: string | undefined
+  // The task keeps 'auto', so a renamed default never breaks a saved design.
+  const wanted = story === 'auto' && settings?.story ? settings.story : story
   try {
+    await Promise.all([installTask, ...overlapTasks])
+    prepare(root, settings?.prepare, effectiveRuntime)
+    if (explorer === 'app') {
+      const path = await application(root, base, output, false, options, effectiveRuntime, false)
+      const appCatalog = [{ id: 'app', title: pkg.name, path, screenPath: path, source: join(pkg.path, 'index.html') }, ...await appExamples(base, path, pkg)]
+      return { path: selectExample(appCatalog, story).path, explorer, framework: pkg.framework, catalog: appCatalog }
+    }
+
+    let appPathPromise: Promise<string> | undefined
+    if (needApp) {
+      appTmp = await mkdtemp(join(dirname(output), '.design-app-'))
+      appPathPromise = application(root, base, appTmp, true, options, effectiveRuntime, true, eagerWorker)
+    }
+
     const explorerPromise = (async () => {
       if (explorer === 'storybook') {
         if (settings?.stories === 'requested') await buildRequestedStories(root, base, output, pkg, [wanted, ...(options.screen ? [options.screen] : [])], options, effectiveRuntime)
@@ -570,6 +777,7 @@ export async function build(
     }
   } finally {
     if (appTmp) await rm(appTmp, { recursive: true, force: true }).catch(() => {})
+    if (eagerWorker) await eagerWorker.close().catch(() => {})
   }
 
   if (explorer !== 'temporary') {

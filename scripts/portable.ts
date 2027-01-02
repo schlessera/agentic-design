@@ -3,6 +3,10 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { copyFile, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { crc32, deflateSync, inflate, inflateSync } from 'node:zlib'
+
+const inflateAsync = promisify(inflate)
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright'
 import { selectedPreview, type Replay } from '../sdk/explorer.ts'
 import { LAUNCH_ARGS } from './render.ts'
@@ -35,7 +39,14 @@ export interface PortableHooks {
     height: number,
     theme: 'light' | 'dark' | undefined,
     touch: boolean,
-  ) => Promise<{ context: BrowserContext; page: Page; cdp: CDPSession; frameId?: string; slot?: unknown } | undefined>
+  ) => Promise<{
+    context: BrowserContext
+    page: Page
+    cdp: CDPSession
+    frameId?: string
+    readyBinding?: boolean
+    slot?: unknown
+  } | undefined>
   deferClose?: (ctx: BrowserContext, slot?: unknown) => void
   register?: (ctx: BrowserContext, slot?: unknown, pixels?: number) => void
   unregister?: (ctx: BrowserContext, slot?: unknown) => void
@@ -105,6 +116,7 @@ const GLOBAL_ASSET_MAX_FILE = 2 * 1024 * 1024
 const GLOBAL_ASSET_MAX_TOTAL = 32 * 1024 * 1024
 const GLOBAL_ASSET_MAX_ENTRIES = 256
 const globalAssetCache = new Map<string, { body: Buffer; base64: string; size: number }>()
+const globalAssetInFlight = new Map<string, Promise<{ body: Buffer; base64: string; size: number }>>()
 let globalAssetCacheBytes = 0
 
 function parsePngRgb(png: Buffer): { width: number; height: number; idat: Buffer } | undefined {
@@ -301,6 +313,678 @@ function buildFastPdf(
   xref += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOff}\n%%EOF\n`
   parts.push(Buffer.from(xref, 'latin1'))
   return Buffer.concat(parts)
+}
+
+type BitmapGlyph = { rows: readonly number[]; width: number; shift: number; dy: number }
+
+function compileFont(
+  raw: Record<string, readonly number[]>,
+  bits: number,
+  descenders: Record<string, number>,
+): Map<number, BitmapGlyph> {
+  const map = new Map<number, BitmapGlyph>()
+  for (const [ch, rows] of Object.entries(raw)) {
+    const code = ch.charCodeAt(0)
+    let minBit = bits
+    let maxBit = -1
+    for (let r = 0; r < rows.length; r++) {
+      const v = rows[r]
+      if (!v) continue
+      for (let b = 0; b < bits; b++) {
+        if ((v & (1 << (bits - 1 - b))) !== 0) {
+          if (b < minBit) minBit = b
+          if (b > maxBit) maxBit = b
+        }
+      }
+    }
+    if (maxBit < minBit) {
+      map.set(code, { rows, width: 0, shift: 0, dy: 0 })
+    } else {
+      map.set(code, {
+        rows,
+        width: maxBit - minBit + 1,
+        shift: minBit,
+        dy: descenders[ch] ?? 0,
+      })
+    }
+  }
+  return map
+}
+
+// Crisp proportional 5x7 sans-serif bitmap font (rendered at 2x = 14px cap height,
+// 2px semibold strokes for card titles matching CSS `600 19px`).
+const TITLE_FONT = compileFont(
+  {
+    ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    '!': [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+    '"': [0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00],
+    '#': [0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00],
+    '$': [0x04, 0x0f, 0x14, 0x0e, 0x05, 0x1e, 0x04],
+    '%': [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
+    '&': [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+    "'": [0x04, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+    '(': [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+    ')': [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+    '*': [0x00, 0x0a, 0x04, 0x1f, 0x04, 0x0a, 0x00],
+    '+': [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+    ',': [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+    '-': [0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00],
+    '.': [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04],
+    '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+    '0': [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
+    '1': [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    '2': [0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f],
+    '3': [0x0e, 0x11, 0x01, 0x0e, 0x01, 0x11, 0x0e],
+    '4': [0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02],
+    '5': [0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e],
+    '6': [0x0e, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x0e],
+    '7': [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+    '8': [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+    '9': [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+    ':': [0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x00],
+    ';': [0x00, 0x04, 0x00, 0x00, 0x04, 0x04, 0x08],
+    '<': [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+    '=': [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
+    '>': [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+    '?': [0x0e, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04],
+    '@': [0x0e, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0e],
+    'A': [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+    'B': [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
+    'C': [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+    'D': [0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e],
+    'E': [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
+    'F': [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+    'G': [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+    'H': [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+    'I': [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+    'J': [0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0e],
+    'K': [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+    'L': [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
+    'M': [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+    'N': [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+    'O': [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+    'P': [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+    'Q': [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
+    'R': [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
+    'S': [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
+    'T': [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    'U': [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+    'V': [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+    'W': [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+    'X': [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+    'Y': [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+    'Z': [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+    '[': [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+    '\\': [0x10, 0x08, 0x08, 0x04, 0x02, 0x02, 0x01],
+    ']': [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+    '^': [0x04, 0x0a, 0x11, 0x00, 0x00, 0x00, 0x00],
+    '_': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+    '`': [0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00],
+    'a': [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
+    'b': [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x1e],
+    'c': [0x00, 0x00, 0x0e, 0x10, 0x10, 0x10, 0x0e],
+    'd': [0x01, 0x01, 0x0f, 0x11, 0x11, 0x11, 0x0f],
+    'e': [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
+    'f': [0x06, 0x08, 0x1e, 0x08, 0x08, 0x08, 0x08],
+    'g': [0x0f, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+    'h': [0x10, 0x10, 0x1e, 0x11, 0x11, 0x11, 0x11],
+    'i': [0x04, 0x00, 0x04, 0x04, 0x04, 0x04, 0x04],
+    'j': [0x02, 0x00, 0x02, 0x02, 0x02, 0x12, 0x0c],
+    'k': [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+    'l': [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    'm': [0x00, 0x00, 0x1a, 0x15, 0x15, 0x15, 0x11],
+    'n': [0x00, 0x00, 0x1e, 0x11, 0x11, 0x11, 0x11],
+    'o': [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
+    'p': [0x1e, 0x11, 0x11, 0x11, 0x1e, 0x10, 0x10],
+    'q': [0x0f, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x01],
+    'r': [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+    's': [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+    't': [0x08, 0x08, 0x1e, 0x08, 0x08, 0x08, 0x06],
+    'u': [0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0f],
+    'v': [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
+    'w': [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a],
+    'x': [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
+    'y': [0x11, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+    'z': [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
+    '{': [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+    '|': [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+    '}': [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+    '~': [0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00],
+    '\u00d7': [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11], // ×
+    '\u00b7': [0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00], // ·
+    '\u2013': [0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00], // –
+    '\u2014': [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00], // —
+  },
+  5,
+  { g: 2, j: 1, p: 2, q: 2, y: 2, ',': 1, ';': 1 },
+)
+
+// Crisp proportional 6x9 sans-serif bitmap font (rendered at 1x = 9px cap height,
+// 1px regular strokes for card metadata matching CSS `14px`).
+const SUBTITLE_FONT = compileFont(
+  {
+    ' ': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    '0': [0x1e, 0x21, 0x21, 0x23, 0x25, 0x29, 0x21, 0x21, 0x1e],
+    '1': [0x08, 0x18, 0x28, 0x08, 0x08, 0x08, 0x08, 0x08, 0x3e],
+    '2': [0x1e, 0x21, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x3f],
+    '3': [0x1e, 0x21, 0x01, 0x02, 0x0e, 0x01, 0x01, 0x21, 0x1e],
+    '4': [0x04, 0x0c, 0x14, 0x24, 0x24, 0x3f, 0x04, 0x04, 0x04],
+    '5': [0x3f, 0x20, 0x20, 0x3e, 0x01, 0x01, 0x01, 0x21, 0x1e],
+    '6': [0x1e, 0x20, 0x20, 0x3e, 0x21, 0x21, 0x21, 0x21, 0x1e],
+    '7': [0x3f, 0x01, 0x02, 0x04, 0x04, 0x08, 0x08, 0x10, 0x10],
+    '8': [0x1e, 0x21, 0x21, 0x21, 0x1e, 0x21, 0x21, 0x21, 0x1e],
+    '9': [0x1e, 0x21, 0x21, 0x21, 0x1f, 0x01, 0x01, 0x02, 0x1c],
+    'a': [0x00, 0x00, 0x00, 0x1e, 0x01, 0x1f, 0x21, 0x21, 0x1f],
+    'b': [0x20, 0x20, 0x20, 0x3e, 0x21, 0x21, 0x21, 0x21, 0x3e],
+    'c': [0x00, 0x00, 0x00, 0x1e, 0x21, 0x20, 0x20, 0x21, 0x1e],
+    'd': [0x01, 0x01, 0x01, 0x1f, 0x21, 0x21, 0x21, 0x21, 0x1f],
+    'e': [0x00, 0x00, 0x00, 0x1e, 0x21, 0x3f, 0x20, 0x21, 0x1e],
+    'f': [0x0e, 0x10, 0x10, 0x3c, 0x10, 0x10, 0x10, 0x10, 0x10],
+    'g': [0x00, 0x1f, 0x21, 0x21, 0x21, 0x21, 0x1f, 0x01, 0x1e],
+    'h': [0x20, 0x20, 0x20, 0x3e, 0x21, 0x21, 0x21, 0x21, 0x21],
+    'i': [0x08, 0x00, 0x00, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08],
+    'j': [0x04, 0x00, 0x00, 0x04, 0x04, 0x04, 0x04, 0x24, 0x18],
+    'k': [0x20, 0x20, 0x20, 0x22, 0x24, 0x38, 0x24, 0x22, 0x21],
+    'l': [0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08],
+    'm': [0x00, 0x00, 0x00, 0x36, 0x29, 0x29, 0x29, 0x29, 0x21],
+    'n': [0x00, 0x00, 0x00, 0x3e, 0x21, 0x21, 0x21, 0x21, 0x21],
+    'o': [0x00, 0x00, 0x00, 0x1e, 0x21, 0x21, 0x21, 0x21, 0x1e],
+    'p': [0x00, 0x3e, 0x21, 0x21, 0x21, 0x21, 0x3e, 0x20, 0x20],
+    'q': [0x00, 0x1f, 0x21, 0x21, 0x21, 0x21, 0x1f, 0x01, 0x01],
+    'r': [0x00, 0x00, 0x00, 0x2e, 0x31, 0x20, 0x20, 0x20, 0x20],
+    's': [0x00, 0x00, 0x00, 0x1f, 0x20, 0x1e, 0x01, 0x21, 0x1e],
+    't': [0x10, 0x10, 0x10, 0x3c, 0x10, 0x10, 0x10, 0x10, 0x0e],
+    'u': [0x00, 0x00, 0x00, 0x21, 0x21, 0x21, 0x21, 0x21, 0x1f],
+    'v': [0x00, 0x00, 0x00, 0x21, 0x21, 0x12, 0x12, 0x0c, 0x0c],
+    'w': [0x00, 0x00, 0x00, 0x21, 0x21, 0x29, 0x29, 0x29, 0x16],
+    'x': [0x00, 0x00, 0x00, 0x21, 0x12, 0x0c, 0x0c, 0x12, 0x21],
+    'y': [0x00, 0x21, 0x21, 0x21, 0x21, 0x21, 0x1f, 0x01, 0x1e],
+    'z': [0x00, 0x00, 0x00, 0x3f, 0x02, 0x04, 0x08, 0x10, 0x3f],
+    '-': [0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00],
+    '.': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x08],
+    '/': [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10, 0x20, 0x20],
+    ':': [0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x08, 0x00],
+    '_': [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f],
+    '\u00d7': [0x00, 0x00, 0x00, 0x21, 0x12, 0x0c, 0x12, 0x21, 0x00], // ×
+    '\u00b7': [0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c, 0x00, 0x00, 0x00], // ·
+    '\u2013': [0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00], // –
+    '\u2014': [0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x00], // —
+  },
+  6,
+  { g: 2, j: 2, p: 2, q: 2, y: 2 },
+)
+
+function measureBitmapText(text: string, isSubtitle: boolean): number | undefined {
+  let w = 0
+  const scale = isSubtitle ? 1 : 2
+  const gap = isSubtitle ? 1 : 2
+  const spaceW = isSubtitle ? 4 : 6
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 0x20) {
+      w += spaceW
+      continue
+    }
+    const g = (isSubtitle ? SUBTITLE_FONT.get(code) : undefined) ?? TITLE_FONT.get(code)
+    if (!g) return undefined
+    if (i > 0 && text.charCodeAt(i - 1) !== 0x20) w += gap
+    w += g.width * scale
+  }
+  return w
+}
+
+function canRenderFastPngHeader(label: string, dimensions: string, innerWidth: number): boolean {
+  const budget = innerWidth - 32
+  if (budget <= 16) return false
+  // Conservative Chromium wrapping check plus exact bitmap font width check.
+  if (label.length * 12.5 > budget || dimensions.length * 9 > budget) return false
+  const labelW = measureBitmapText(label, false)
+  if (labelW === undefined || labelW > budget) return false
+  const dimsW = measureBitmapText(dimensions, true)
+  if (dimsW === undefined || dimsW > budget) return false
+  return true
+}
+
+function drawBitmapText(
+  canvas: Buffer,
+  stride: number,
+  boardW: number,
+  boardH: number,
+  text: string,
+  x0: number,
+  y0: number,
+  r: number,
+  gCol: number,
+  b: number,
+  isSubtitle: boolean,
+): void {
+  let cx = x0
+  const scale = isSubtitle ? 1 : 2
+  const gap = isSubtitle ? 1 : 2
+  const spaceW = isSubtitle ? 4 : 6
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 0x20) {
+      cx += spaceW
+      continue
+    }
+    const subGlyph = isSubtitle ? SUBTITLE_FONT.get(code) : undefined
+    const glyph = subGlyph ?? TITLE_FONT.get(code)
+    if (!glyph) continue
+    const bits = subGlyph ? 6 : 5
+    const extraY = isSubtitle && !subGlyph ? 2 : 0
+    if (i > 0 && text.charCodeAt(i - 1) !== 0x20) cx += gap
+    const gy0 = y0 + (glyph.dy + extraY) * scale
+    for (let row = 0; row < glyph.rows.length; row++) {
+      const mask = glyph.rows[row]
+      if (!mask) continue
+      for (let col = 0; col < glyph.width; col++) {
+        if ((mask & (1 << (bits - 1 - (glyph.shift + col)))) === 0) continue
+        for (let sy = 0; sy < scale; sy++) {
+          const py = gy0 + row * scale + sy
+          if (py < 0 || py >= boardH) continue
+          const rowOff = py * stride + 1
+          for (let sx = 0; sx < scale; sx++) {
+            const px = cx + col * scale + sx
+            if (px < 0 || px >= boardW) continue
+            const off = rowOff + px * 3
+            canvas[off] = r
+            canvas[off + 1] = gCol
+            canvas[off + 2] = b
+          }
+        }
+      }
+    }
+    cx += glyph.width * scale
+  }
+}
+
+type ParsedPngTile = {
+  width: number
+  height: number
+  bpp: 3 | 4
+  idat: Buffer
+  inflated?: Buffer
+}
+
+function parsePngForFastComposite(png: Buffer): ParsedPngTile | undefined {
+  if (png.length < 33 || png.readUInt32BE(0) !== 0x89504e47 || png.readUInt32BE(4) !== 0x0d0a1a0a) return undefined
+  if (png.readUInt32BE(8) !== 13 || png.readUInt32BE(12) !== 0x49484452) return undefined
+  const width = png.readUInt32BE(16)
+  const height = png.readUInt32BE(20)
+  const bitDepth = png[24]
+  const colorType = png[25]
+  // Require 8-bit non-interlaced Truecolor RGB (2) or RGBA (6), standard deflate/filter.
+  if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6) || png[26] !== 0 || png[27] !== 0 || png[28] !== 0) {
+    return undefined
+  }
+  const bpp: 3 | 4 = colorType === 2 ? 3 : 4
+  const idats: Buffer[] = []
+  let off = 8
+  while (off + 12 <= png.length) {
+    const len = png.readUInt32BE(off)
+    const type = png.toString('ascii', off + 4, off + 8)
+    if (off + 12 + len > png.length) return undefined
+    if (type === 'tRNS') return undefined
+    if (type === 'IDAT') idats.push(png.subarray(off + 8, off + 8 + len))
+    else if (type === 'IEND') break
+    off += 12 + len
+  }
+  if (!idats.length) return undefined
+  return { width, height, bpp, idat: idats.length === 1 ? idats[0] : Buffer.concat(idats) }
+}
+
+function compositePngTile(
+  canvas: Buffer,
+  canvasStride: number,
+  tileX: number,
+  tileY: number,
+  parsed: ParsedPngTile,
+): boolean {
+  let inflated = parsed.inflated
+  if (!inflated) {
+    try {
+      inflated = inflateSync(parsed.idat)
+    } catch {
+      return false
+    }
+  }
+  const { width, height, bpp } = parsed
+  const rowBytes = width * bpp
+  const srcStride = 1 + rowBytes
+  if (inflated.length !== height * srcStride) return false
+
+  const src = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength)
+  const dst = new Uint8Array(canvas.buffer, canvas.byteOffset, canvas.byteLength)
+
+  if (bpp === 3) {
+    // Zero-copy 5-type PNG scanline unfiltering directly into the output board buffer.
+    const end4 = rowBytes - 3
+    for (let y = 0; y < height; y++) {
+      const srcOff = y * srcStride
+      const filter = src[srcOff]
+      const s = srcOff + 1
+      const d = (tileY + y) * canvasStride + 1 + tileX * 3
+      const p = d - canvasStride
+      if (filter === 0) {
+        inflated.copy(canvas, d, s, s + rowBytes)
+      } else if (filter === 1) {
+        dst[d] = src[s]
+        dst[d + 1] = src[s + 1]
+        dst[d + 2] = src[s + 2]
+        for (let x = 3; x < rowBytes; x++) {
+          dst[d + x] = src[s + x] + dst[d + x - 3]
+        }
+      } else if (filter === 2) {
+        if (y === 0) {
+          inflated.copy(canvas, d, s, s + rowBytes)
+        } else {
+          // Fast path for identical adjacent UI scanlines (all-zero Up deltas).
+          let allZero = true
+          let k = 0
+          for (; k < end4; k += 4) {
+            if ((src[s + k] | src[s + k + 1] | src[s + k + 2] | src[s + k + 3]) !== 0) {
+              allZero = false
+              break
+            }
+          }
+          if (allZero) {
+            for (; k < rowBytes; k++) {
+              if (src[s + k] !== 0) {
+                allZero = false
+                break
+              }
+            }
+          }
+          if (allZero) {
+            canvas.copy(canvas, d, p, p + rowBytes)
+          } else {
+            let x = 0
+            for (; x < end4; x += 4) {
+              dst[d + x] = src[s + x] + dst[p + x]
+              dst[d + x + 1] = src[s + x + 1] + dst[p + x + 1]
+              dst[d + x + 2] = src[s + x + 2] + dst[p + x + 2]
+              dst[d + x + 3] = src[s + x + 3] + dst[p + x + 3]
+            }
+            for (; x < rowBytes; x++) {
+              dst[d + x] = src[s + x] + dst[p + x]
+            }
+          }
+        }
+      } else if (filter === 3) {
+        if (y === 0) {
+          dst[d] = src[s]
+          dst[d + 1] = src[s + 1]
+          dst[d + 2] = src[s + 2]
+          for (let x = 3; x < rowBytes; x++) {
+            dst[d + x] = src[s + x] + (dst[d + x - 3] >>> 1)
+          }
+        } else {
+          dst[d] = src[s] + (dst[p] >>> 1)
+          dst[d + 1] = src[s + 1] + (dst[p + 1] >>> 1)
+          dst[d + 2] = src[s + 2] + (dst[p + 2] >>> 1)
+          for (let x = 3; x < rowBytes; x++) {
+            dst[d + x] = src[s + x] + ((dst[d + x - 3] + dst[p + x]) >>> 1)
+          }
+        }
+      } else if (filter === 4) {
+        if (y === 0) {
+          dst[d] = src[s]
+          dst[d + 1] = src[s + 1]
+          dst[d + 2] = src[s + 2]
+          for (let x = 3; x < rowBytes; x++) {
+            dst[d + x] = src[s + x] + dst[d + x - 3]
+          }
+        } else {
+          dst[d] = src[s] + dst[p]
+          dst[d + 1] = src[s + 1] + dst[p + 1]
+          dst[d + 2] = src[s + 2] + dst[p + 2]
+          for (let x = 3; x < rowBytes; x++) {
+            const a = dst[d + x - 3]
+            const b = dst[p + x]
+            const c = dst[p + x - 3]
+            const pr = a + b - c
+            const pa = pr >= a ? pr - a : a - pr
+            const pb = pr >= b ? pr - b : b - pr
+            const pc = pr >= c ? pr - c : c - pr
+            const pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+            dst[d + x] = src[s + x] + pred
+          }
+        }
+      } else {
+        return false
+      }
+    }
+    return true
+  }
+
+  // RGBA (bpp === 4): unfilter into 2-row ping-pong buffers and alpha-composite over white.
+  let cur = new Uint8Array(rowBytes)
+  let prev = new Uint8Array(rowBytes)
+  for (let y = 0; y < height; y++) {
+    const srcOff = y * srcStride
+    const filter = src[srcOff]
+    const s = srcOff + 1
+    if (filter === 0) {
+      cur.set(src.subarray(s, s + rowBytes))
+    } else if (filter === 1) {
+      for (let x = 0; x < 4; x++) cur[x] = src[s + x]
+      for (let x = 4; x < rowBytes; x++) cur[x] = src[s + x] + cur[x - 4]
+    } else if (filter === 2) {
+      if (y === 0) cur.set(src.subarray(s, s + rowBytes))
+      else for (let x = 0; x < rowBytes; x++) cur[x] = src[s + x] + prev[x]
+    } else if (filter === 3) {
+      if (y === 0) {
+        for (let x = 0; x < 4; x++) cur[x] = src[s + x]
+        for (let x = 4; x < rowBytes; x++) cur[x] = src[s + x] + (cur[x - 4] >>> 1)
+      } else {
+        for (let x = 0; x < 4; x++) cur[x] = src[s + x] + (prev[x] >>> 1)
+        for (let x = 4; x < rowBytes; x++) cur[x] = src[s + x] + ((cur[x - 4] + prev[x]) >>> 1)
+      }
+    } else if (filter === 4) {
+      if (y === 0) {
+        for (let x = 0; x < 4; x++) cur[x] = src[s + x]
+        for (let x = 4; x < rowBytes; x++) cur[x] = src[s + x] + cur[x - 4]
+      } else {
+        for (let x = 0; x < 4; x++) cur[x] = src[s + x] + prev[x]
+        for (let x = 4; x < rowBytes; x++) {
+          const a = cur[x - 4]
+          const b = prev[x]
+          const c = prev[x - 4]
+          const pr = a + b - c
+          const pa = pr >= a ? pr - a : a - pr
+          const pb = pr >= b ? pr - b : b - pr
+          const pc = pr >= c ? pr - c : c - pr
+          const pred = pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+          cur[x] = src[s + x] + pred
+        }
+      }
+    } else {
+      return false
+    }
+    const d = (tileY + y) * canvasStride + 1 + tileX * 3
+    for (let px = 0, s4 = 0, d3 = d; px < width; px++, s4 += 4, d3 += 3) {
+      const a = cur[s4 + 3]
+      if (a === 255) {
+        dst[d3] = cur[s4]
+        dst[d3 + 1] = cur[s4 + 1]
+        dst[d3 + 2] = cur[s4 + 2]
+      } else if (a === 0) {
+        dst[d3] = 255
+        dst[d3 + 1] = 255
+        dst[d3 + 2] = 255
+      } else {
+        const inv = 255 - a
+        dst[d3] = ((cur[s4] * a + 255 * inv + 127) / 255) | 0
+        dst[d3 + 1] = ((cur[s4 + 1] * a + 255 * inv + 127) / 255) | 0
+        dst[d3 + 2] = ((cur[s4 + 2] * a + 255 * inv + 127) / 255) | 0
+      }
+    }
+    const tmp = prev
+    prev = cur
+    cur = tmp
+  }
+  return true
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+const PNG_IEND_CHUNK = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const out = Buffer.allocUnsafe(12 + data.length)
+  out.writeUInt32BE(data.length, 0)
+  out.write(type, 4, 4, 'ascii')
+  data.copy(out, 8)
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)) >>> 0, 8 + data.length)
+  return out
+}
+
+function fillHorizontalRun(buf: Buffer, off: number, pixels: number, r: number, g: number, b: number): void {
+  if (r === g && g === b) {
+    buf.fill(r, off, off + pixels * 3)
+    return
+  }
+  const end = off + pixels * 3
+  for (let i = off; i < end; i += 3) {
+    buf[i] = r
+    buf[i + 1] = g
+    buf[i + 2] = b
+  }
+}
+
+function buildFastPng(
+  items: Array<{
+    r: number
+    panelWidth: number
+    innerWidth: number
+    capW: number
+    capH: number
+    label: string
+    dimensions: string
+    data: string
+    parsedPng?: ParsedPngTile
+  }>,
+  rowCount: number,
+): { data?: Buffer; tooLarge?: boolean } | undefined {
+  const parsed: Array<{
+    item: (typeof items)[number]
+    img: ParsedPngTile
+  }> = []
+  for (const item of items) {
+    if (!canRenderFastPngHeader(item.label, item.dimensions, item.innerWidth)) {
+      return undefined
+    }
+    const img = item.parsedPng ?? parsePngForFastComposite(Buffer.from(item.data, 'base64'))
+    if (!img || img.width !== item.capW || img.height !== item.capH) {
+      return undefined
+    }
+    parsed.push({ item, img })
+  }
+
+  // Exact match to BOARD_CANVAS_FN geometry:
+  // padding: 24px, gap: 24px, border: 1px, header: 14 + 26 + 22 + 14 = 76px.
+  const hdrH = 76
+  const rowWidths = new Array<number>(rowCount).fill(48)
+  const rowMaxH = new Array<number>(rowCount).fill(0)
+  const rowCounts = new Array<number>(rowCount).fill(0)
+  for (const { item } of parsed) {
+    if (rowCounts[item.r] > 0) rowWidths[item.r] += 24
+    rowWidths[item.r] += item.panelWidth
+    rowCounts[item.r]++
+    const artH = 1 + hdrH + 1 + item.capH + 1
+    if (artH > rowMaxH[item.r]) rowMaxH[item.r] = artH
+  }
+  const boardW = Math.max(...rowWidths)
+  const boardH = rowMaxH.reduce((sum, h) => sum + h + 48, 0)
+  if (boardW * boardH > 80_000_000 || Math.max(boardW, boardH) > 30_000) {
+    return { tooLarge: true }
+  }
+
+  const stride = 1 + boardW * 3
+  const raw = Buffer.allocUnsafe(stride * boardH)
+  // Fill row 0 with filter=0 and #f1f3f6, then duplicate exponentially across all rows.
+  raw[0] = 0
+  fillHorizontalRun(raw, 1, boardW, 241, 243, 246)
+  for (let filled = 1; filled < boardH; ) {
+    const count = Math.min(filled, boardH - filled)
+    raw.copy(raw, filled * stride, 0, count * stride)
+    filled += count
+  }
+
+  const rowY = new Array<number>(rowCount).fill(0)
+  for (let r = 1; r < rowCount; r++) rowY[r] = rowY[r - 1] + rowMaxH[r - 1] + 48
+  const rowX = new Array<number>(rowCount).fill(24)
+
+  // Reusable border & white-card scanline templates (sized to widest panel).
+  const maxPanelW = parsed.reduce((m, p) => Math.max(m, p.item.panelWidth), 0)
+  const borderRow = Buffer.allocUnsafe(maxPanelW * 3)
+  fillHorizontalRun(borderRow, 0, maxPanelW, 213, 217, 222) // #d5d9de
+
+  for (const { item, img } of parsed) {
+    const ax = rowX[item.r]
+    const ay = rowY[item.r] + 24
+    const ah = 1 + hdrH + 1 + item.capH + 1
+    const panelBytes = item.panelWidth * 3
+    const innerBytes = item.innerWidth * 3
+
+    // Top and bottom 1px #d5d9de card border.
+    borderRow.copy(raw, ay * stride + 1 + ax * 3, 0, panelBytes)
+    borderRow.copy(raw, (ay + ah - 1) * stride + 1 + ax * 3, 0, panelBytes)
+
+    // Left/right 1px borders and white interior for header + any right-side card padding.
+    const leftOff = 1 + ax * 3
+    const rightOff = 1 + (ax + item.panelWidth - 1) * 3
+    for (let dy = 1; dy < ah - 1; dy++) {
+      const rowStart = (ay + dy) * stride
+      raw[rowStart + leftOff] = 213
+      raw[rowStart + leftOff + 1] = 217
+      raw[rowStart + leftOff + 2] = 222
+      raw[rowStart + rightOff] = 213
+      raw[rowStart + rightOff + 1] = 217
+      raw[rowStart + rightOff + 2] = 222
+      if (dy <= hdrH) {
+        raw.fill(255, rowStart + leftOff + 3, rowStart + leftOff + 3 + innerBytes)
+      } else if (dy > hdrH + 1 && item.capW < item.innerWidth) {
+        raw.fill(255, rowStart + leftOff + 3 + item.capW * 3, rowStart + leftOff + 3 + innerBytes)
+      }
+    }
+
+    // 1px #d5d9de separator above tile image (matches img{border-top:1px solid #d5d9de}).
+    const sepRowStart = (ay + 1 + hdrH) * stride + leftOff + 3
+    borderRow.copy(raw, sepRowStart, 0, item.capW * 3)
+    if (item.capW < item.innerWidth) {
+      raw.fill(255, sepRowStart + item.capW * 3, sepRowStart + innerBytes)
+    }
+
+    // Crisp card header text: title (#172131) + subtitle/dimensions (#4b5461).
+    drawBitmapText(raw, stride, boardW, boardH, item.label, ax + 17, ay + 1 + 17, 23, 33, 49, false)
+    drawBitmapText(raw, stride, boardW, boardH, item.dimensions, ax + 17, ay + 1 + 46, 75, 84, 97, true)
+
+    // Unfilter and composite tile PNG directly into canvas buffer.
+    if (!compositePngTile(raw, stride, ax + 1, ay + 1 + hdrH + 1, img)) {
+      return undefined
+    }
+
+    rowX[item.r] += item.panelWidth + 24
+  }
+
+  const ihdr = Buffer.allocUnsafe(13)
+  ihdr.writeUInt32BE(boardW, 0)
+  ihdr.writeUInt32BE(boardH, 4)
+  ihdr[8] = 8  // bit depth
+  ihdr[9] = 2  // color type: Truecolor RGB
+  ihdr[10] = 0 // compression: deflate
+  ihdr[11] = 0 // filter: adaptive
+  ihdr[12] = 0 // interlace: none
+  const idat = deflateSync(raw, { level: 1 })
+  return {
+    data: Buffer.concat([
+      PNG_SIGNATURE,
+      makePngChunk('IHDR', ihdr),
+      makePngChunk('IDAT', idat),
+      PNG_IEND_CHUNK,
+    ]),
+  }
 }
 
 function wsInitScript(wsKey: string, theme: Tile['theme']): string {
@@ -660,6 +1344,139 @@ const BOARD_CANVAS_FN = `async function(opts) {
   return { data: dataUrl.slice(22) };
 }`
 
+const PORTABLE_HTML_CHECK_FN = `async function(opts) {
+  const deadline = Date.now() + 10_000;
+  const remaining = () => Math.max(1, deadline - Date.now());
+  if (document.readyState !== 'complete') {
+    await Promise.race([
+      new Promise(resolve => window.addEventListener('load', () => resolve(), { once: true })),
+      new Promise(resolve => setTimeout(resolve, remaining())),
+    ]);
+  }
+  if (document.fonts.status !== 'loaded') {
+    await Promise.race([
+      document.fonts.ready,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for fonts')), remaining())),
+    ]);
+  }
+  const pending = Array.from(document.images).filter(img => img.loading !== 'lazy' && !img.complete);
+  if (pending.length) {
+    await Promise.race([
+      Promise.all(pending.map(img => new Promise(resolve => {
+        if (img.complete) return resolve();
+        img.addEventListener('load', () => resolve(), { once: true });
+        img.addEventListener('error', () => resolve(), { once: true });
+      }))),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for images')), remaining())),
+    ]);
+  }
+  const wsOrigins = [];
+  if (opts.wsKey) {
+    const grab = win => {
+      try {
+        const list = win?.[opts.wsKey];
+        if (Array.isArray(list)) for (const o of list) wsOrigins.push(o);
+      } catch {}
+    };
+    grab(window);
+    for (const f of document.querySelectorAll('iframe')) grab(f.contentWindow);
+  }
+  return { visible: true, width: 0, needsBabel: false, links: [], w: 0, h: 0, wsOrigins };
+}`
+
+function portableReadyInitScript(wsKey: string, theme: Tile['theme'], opts: Record<string, unknown>, id: number): string {
+  const base = wsInitScript(wsKey, theme)
+  const simpleHtml = opts.format === 'html' && !opts.checkExplorer
+  const checkFn = simpleHtml ? PORTABLE_HTML_CHECK_FN : PORTABLE_CHECK_FN
+  const waitEvent = simpleHtml
+    ? `if(document.readyState==='complete')kick();else window.addEventListener('load',kick,{once:true})`
+    : `if(document.readyState==='loading')window.addEventListener('DOMContentLoaded',kick,{once:true});else kick()`
+  const trigger =
+    `(()=>{if(window!==window.top)return;` +
+    `const MC=globalThis.MessageChannel,stringify=JSON.stringify;` +
+    `const opts=${JSON.stringify({ ...opts, id })};` +
+    `const emit=p=>{const fn=globalThis.__designReady;if(typeof fn==='function')fn(stringify(p))};` +
+    `const run=()=>{` +
+    `const nav=performance.getEntriesByType('navigation')[0];` +
+    `const st=nav&&typeof nav.responseStatus==='number'?nav.responseStatus:200;` +
+    `if(st>=400){emit({id:opts.id,ok:true,status:st});return}` +
+    `const check=${checkFn};` +
+    `Promise.resolve(check(opts)).then(` +
+    `value=>emit({id:opts.id,ok:true,value}),` +
+    `err=>emit({id:opts.id,ok:false,error:err instanceof Error?err.message:String(err)}))};` +
+    `const kick=()=>{if(typeof MC==='function'){const ch=new MC();ch.port1.onmessage=run;ch.port2.postMessage(0)}else setTimeout(run,0)};` +
+    `${waitEvent}})();`
+  return base + ';' + trigger
+}
+
+let nextPortableReadyId = 1
+
+async function navigateAndCheckPortable<T>(
+  context: BrowserContext,
+  cdp: CDPSession,
+  href: string,
+  pathname: string,
+  id: number,
+  setupOps: Promise<unknown>[],
+  warn: (msg: string) => void,
+  timeoutMs = 10_000,
+): Promise<{ status?: number; value?: T }> {
+  let onBinding: ((ev: { name: string; payload: string }) => void) | undefined
+  let onException: ((ev: { exceptionDetails?: { text?: string; exception?: { description?: string; value?: unknown } } }) => void) | undefined
+  let onDcl: (() => void) | undefined
+  let onClose: (() => void) | undefined
+  let navTimer: ReturnType<typeof setTimeout> | undefined
+  let readyTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const ready = new Promise<{ status?: number; value?: T }>((resolve, reject) => {
+      onException = ev => {
+        const raw = ev.exceptionDetails?.exception?.description
+          ?? (ev.exceptionDetails?.exception?.value !== undefined ? String(ev.exceptionDetails.exception.value) : undefined)
+          ?? ev.exceptionDetails?.text
+          ?? 'Script error'
+        warn('Script error — ' + raw.split('\n')[0].replace(/^Error:\s*/, ''))
+      }
+      onBinding = ev => {
+        if (ev.name !== '__designReady') return
+        try {
+          const msg = JSON.parse(ev.payload)
+          if (msg && msg.id === id) {
+            if (msg.ok) resolve({ status: msg.status, value: msg.value as T | undefined })
+            else reject(new Error(String(msg.error ?? 'Evaluation failed')))
+          }
+        } catch {}
+      }
+      onDcl = () => {
+        if (navTimer) { clearTimeout(navTimer); navTimer = undefined }
+        if (!readyTimer) {
+          readyTimer = setTimeout(() => reject(new Error('Timed out waiting for preview')), timeoutMs + 5000)
+        }
+      }
+      onClose = () => reject(new Error('Export canceled'))
+      navTimer = setTimeout(() => reject(new Error('Timed out waiting for navigation')), timeoutMs)
+      cdp.on('Runtime.exceptionThrown', onException)
+      cdp.on('Runtime.bindingCalled', onBinding)
+      cdp.on('Page.domContentEventFired', onDcl)
+      context.on('close', onClose)
+    })
+    ready.catch(() => {})
+    const results = await Promise.all([
+      ...setupOps,
+      cdp.send('Page.navigate', { url: href }),
+    ])
+    const nav = results[results.length - 1] as { errorText?: string }
+    if (nav.errorText) throw new Error('Cannot open ' + pathname)
+    return await ready
+  } finally {
+    if (navTimer) clearTimeout(navTimer)
+    if (readyTimer) clearTimeout(readyTimer)
+    if (onBinding) cdp.off('Runtime.bindingCalled', onBinding)
+    if (onException) cdp.off('Runtime.exceptionThrown', onException)
+    if (onDcl) cdp.off('Page.domContentEventFired', onDcl)
+    if (onClose) context.off('close', onClose)
+  }
+}
+
 async function localFile(site: string, url: URL) {
   const path = decodeURIComponent(url.pathname)
   const file = await realpath(resolve(site, '.' + path + (path.endsWith('/') ? 'index.html' : '')))
@@ -716,24 +1533,33 @@ async function render(
         globalAssetCache.set(statKey, hit)
         return { path, body: hit.body, base64: hit.base64, contentType: contentTypeFor(path) }
       }
-      const body = await readFile(path)
-      const base64 = body.toString('base64')
-      if (body.length <= GLOBAL_ASSET_MAX_FILE) {
-        const entrySize = body.length + base64.length
-        while (
-          globalAssetCache.size >= GLOBAL_ASSET_MAX_ENTRIES ||
-          (globalAssetCacheBytes + entrySize > GLOBAL_ASSET_MAX_TOTAL && globalAssetCache.size > 0)
-        ) {
-          const oldestKey = globalAssetCache.keys().next().value
-          if (oldestKey === undefined) break
-          const evicted = globalAssetCache.get(oldestKey)
-          globalAssetCache.delete(oldestKey)
-          if (evicted) globalAssetCacheBytes -= evicted.size
-        }
-        globalAssetCache.set(statKey, { body, base64, size: entrySize })
-        globalAssetCacheBytes += entrySize
+      let inflight = globalAssetInFlight.get(statKey)
+      if (!inflight) {
+        inflight = readFile(path).then(body => {
+          const base64 = body.toString('base64')
+          const entry = { body, base64, size: body.length + base64.length }
+          if (body.length <= GLOBAL_ASSET_MAX_FILE) {
+            while (
+              globalAssetCache.size >= GLOBAL_ASSET_MAX_ENTRIES ||
+              (globalAssetCacheBytes + entry.size > GLOBAL_ASSET_MAX_TOTAL && globalAssetCache.size > 0)
+            ) {
+              const oldestKey = globalAssetCache.keys().next().value
+              if (oldestKey === undefined) break
+              const evicted = globalAssetCache.get(oldestKey)
+              globalAssetCache.delete(oldestKey)
+              if (evicted) globalAssetCacheBytes -= evicted.size
+            }
+            globalAssetCache.set(statKey, entry)
+            globalAssetCacheBytes += entry.size
+          }
+          return entry
+        }).finally(() => {
+          globalAssetInFlight.delete(statKey)
+        })
+        globalAssetInFlight.set(statKey, inflight)
       }
-      return { path, body, base64, contentType: contentTypeFor(path) }
+      const entry = await inflight
+      return { path, body: entry.body, base64: entry.base64, contentType: contentTypeFor(path) }
     }
     if (!assetCache) return load()
     const key = site + '\0' + reqUrl.pathname
@@ -872,9 +1698,6 @@ async function render(
       }))
     }
     setupOps.push(activeCdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }))
-    setupOps.push(activeCdp.send('Page.addScriptToEvaluateOnNewDocument', { source: wsInitScript(wsKey, theme) }))
-    await Promise.all([...setupOps, navigateCdp(context, activeCdp, url.href)])
-    if (mainDocStatus >= 400) throw new Error('Cannot open ' + url.pathname)
     const isStorybook = url.pathname === '/iframe.html'
     const isHistoire = histoire(url)
     const wantPicker = isStorybook && url.searchParams.get('designOpen') === 'picker'
@@ -889,34 +1712,69 @@ async function render(
       replayError?: string
       wsOrigins?: string[]
     }
-    const runCheck = (opts: Record<string, unknown>) =>
-      evalCdp<PortableCheckResult>(activeCdp, `(${PORTABLE_CHECK_FN})(${JSON.stringify(opts)})`)
-    if (visual && interactive) {
-      if (isStorybook || isHistoire) {
-        await runCheck({
-          format,
-          waitLoad: false,
-          checkExplorer: true,
-          preReplayOnly: true,
-          isStorybook,
-          isHistoire,
-          wantPicker,
-          hasDesignArgs,
-        })
+    let state: PortableCheckResult
+    if (blank?.readyBinding && !(visual && interactive)) {
+      const readyId = nextPortableReadyId++
+      const checkOpts = {
+        format,
+        waitLoad: format === 'inspect' || format === 'html',
+        checkExplorer: isStorybook || isHistoire,
+        isStorybook,
+        isHistoire,
+        wantPicker,
+        hasDesignArgs,
+        wsKey,
       }
-      replaying = true
+      setupOps.push(activeCdp.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: portableReadyInitScript(wsKey, theme, checkOpts, readyId),
+      }))
+      const readyRes = await navigateAndCheckPortable<PortableCheckResult>(
+        context,
+        activeCdp,
+        url.href,
+        url.pathname,
+        readyId,
+        setupOps,
+        warn,
+      )
+      if (mainDocStatus >= 400 || (readyRes.status !== undefined && readyRes.status >= 400)) {
+        throw new Error('Cannot open ' + url.pathname)
+      }
+      if (!readyRes.value) throw new Error('Cannot open ' + url.pathname)
+      state = readyRes.value
+    } else {
+      setupOps.push(activeCdp.send('Page.addScriptToEvaluateOnNewDocument', { source: wsInitScript(wsKey, theme) }))
+      await Promise.all([...setupOps, navigateCdp(context, activeCdp, url.href)])
+      if (mainDocStatus >= 400) throw new Error('Cannot open ' + url.pathname)
+      const runCheck = (opts: Record<string, unknown>) =>
+        evalCdp<PortableCheckResult>(activeCdp, `(${PORTABLE_CHECK_FN})(${JSON.stringify(opts)})`)
+      if (visual && interactive) {
+        if (isStorybook || isHistoire) {
+          await runCheck({
+            format,
+            waitLoad: false,
+            checkExplorer: true,
+            preReplayOnly: true,
+            isStorybook,
+            isHistoire,
+            wantPicker,
+            hasDesignArgs,
+          })
+        }
+        replaying = true
+      }
+      state = await runCheck({
+        format,
+        waitLoad: format === 'inspect' || format === 'html',
+        checkExplorer: !(visual && interactive) && (isStorybook || isHistoire),
+        isStorybook,
+        isHistoire,
+        wantPicker,
+        hasDesignArgs,
+        wsKey,
+        replay: visual && interactive ? replay : undefined,
+      })
     }
-    const state = await runCheck({
-      format,
-      waitLoad: format === 'inspect' || format === 'html',
-      checkExplorer: !(visual && interactive) && (isStorybook || isHistoire),
-      isStorybook,
-      isHistoire,
-      wantPicker,
-      hasDesignArgs,
-      wsKey,
-      replay: visual && interactive ? replay : undefined,
-    })
     if (state.wsOrigins) {
       for (const wsOrigin of state.wsOrigins) warn('Requires a WebSocket connection to ' + wsOrigin)
     }
@@ -1002,11 +1860,17 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       return boardPromise
     }
 
-    const canStreamPng = input.format === 'png' && input.tiles.length > 1 && input.tiles.length <= 32
+    // Skip acquiring a 5th Chromium boardContext entirely whenever all tile headers
+    // qualify for the pure-Node zero-copy PNG compositor (`buildFastPng`).
+    const canTryFastPng = input.format === 'png' && input.tiles.every(tile => {
+      const innerW = Math.max(tile.width, 200)
+      const dims = tile.width + ' × ' + tile.height + ' · ' + tile.theme
+      return canRenderFastPngHeader(tile.label, dims, innerW)
+    })
+    const canStreamPng = input.format === 'png' && !canTryFastPng && input.tiles.length > 1 && input.tiles.length <= 32
     // Without warm spares (standalone CLI), overlap cold board context creation
-    // with tile rendering. With warm spares, acquire lazily as the first tile
-    // finishes so tiles claim idle browsers first and the board lands on an idle slot.
-    if (input.format === 'png' && !hooks?.acquireBlank) {
+    // with tile rendering only when the Chromium board path will be used.
+    if (input.format === 'png' && !canTryFastPng && !hooks?.acquireBlank) {
       void acquireBoard()
     }
     const streamedTiles = new Set<number>()
@@ -1015,6 +1879,7 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
 
     const tileWarnings = input.tiles.map(() => new Set<string>())
     const captures = new Array<Capture | undefined>(input.tiles.length)
+    const preParsedPng = new Array<Promise<ParsedPngTile | undefined> | undefined>(input.tiles.length)
     const tileErrors = new Array<unknown>(input.tiles.length)
     let next = 0
     let failed = false
@@ -1034,6 +1899,16 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
           )
           captures[idx] = cap
           finishedTiles++
+          // Overlap libuv zlib.inflate of finished PNG tiles while remaining
+          // slower tiles are still finishing in Chromium.
+          if (canTryFastPng && cap && !failed) {
+            const tileParsed = parsePngForFastComposite(Buffer.from(cap.data, 'base64'))
+            if (tileParsed) {
+              preParsedPng[idx] = inflateAsync(tileParsed.idat)
+                .then(inflated => ({ ...tileParsed, inflated }))
+                .catch(() => undefined)
+            }
+          }
           // Overlap PNG tile image transfer & decoding onto the board context while
           // remaining slower tiles are still finishing.
           if (canStreamPng && cap && !failed && finishedTiles < input.tiles.length) {
@@ -1081,7 +1956,11 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       label: string
       dimensions: string
       data: string
+      parsedPng?: ParsedPngTile
     }
+    const resolvedPngs = canTryFastPng
+      ? await Promise.all(preParsedPng.map(p => p ?? Promise.resolve(undefined)))
+      : undefined
     const items: BoardItem[] = []
     let rowIdx = 0
     let currentRowLen = 0
@@ -1113,6 +1992,7 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
         label: tile.label,
         dimensions: tile.width + ' × ' + tile.height + ' · ' + tile.theme,
         data: cap.data,
+        parsedPng: resolvedPngs?.[idx],
       })
     }
     const rowCount = rowIdx + 1
@@ -1121,6 +2001,18 @@ async function visual(browsers: Browser[], input: Input, warnings: Set<string>, 
       if (fastPdf) {
         await writeFile(input.output, fastPdf)
         return
+      }
+    }
+    if (input.format === 'png') {
+      const fastPng = buildFastPng(items, rowCount)
+      if (fastPng) {
+        if (fastPng.tooLarge) {
+          throw new Error('Board too large for one PNG. Export fewer tiles or use PDF.')
+        }
+        if (fastPng.data) {
+          await writeFile(input.output, fastPng.data)
+          return
+        }
       }
     }
     const { cdp: boardCdp, frameId } = await acquireBoard()
@@ -1288,9 +2180,28 @@ async function prototype(browser: Browser, tile: Tile, warnings: Set<string>, ho
   const redirectScript = prependRedirect
     ? '<script>if(!document.referrer&&!location.search&&!location.hash)location.replace(' + route + ')</script>'
     : ''
+  const realSite = await realpath(site)
+  const htmlCache: AssetCache = new Map()
+  const cacheHtml = (filePath: string, content: string) => {
+    const rel = relative(site, filePath).split(sep).join('/')
+    const pathname = '/' + rel.split('/').map(encodeURIComponent).join('/')
+    const body = Buffer.from(content, 'utf8')
+    const cached: Promise<CachedAsset> = Promise.resolve({
+      path: join(realSite, rel),
+      body,
+      base64: body.toString('base64'),
+      contentType: contentTypeFor(filePath),
+    })
+    htmlCache.set(realSite + '\0' + pathname, cached)
+    if (pathname.endsWith('/index.html')) {
+      htmlCache.set(realSite + '\0' + pathname.slice(0, -10), cached)
+    }
+  }
   const fileOps: Promise<unknown>[] = [...catalogOps]
   if (replaceIndex) {
-    fileOps.push(writeFile(index, '<!doctype html><meta charset="utf-8"><script>location.replace(' + route + ')</script>'))
+    const redirectDoc = '<!doctype html><meta charset="utf-8"><script>location.replace(' + route + ')</script>'
+    cacheHtml(index, redirectDoc)
+    fileOps.push(writeFile(index, redirectDoc))
   }
   for (const file of files) {
     if (!file.isFile()) continue
@@ -1307,12 +2218,13 @@ async function prototype(browser: Browser, tile: Tile, warnings: Set<string>, ho
         const page = isIndex && redirectScript
           ? themed.replace(/^(\s*<!doctype[^>]*>)?/i, match => match + redirectScript)
           : themed
+        cacheHtml(path, page)
         if (page !== html) await writeFile(path, page)
       })())
     }
   }
   if (fileOps.length) await Promise.all(fileOps)
-  await render(browser, tile, 'html', warnings, undefined, undefined, hooks)
+  await render(browser, tile, 'html', warnings, undefined, htmlCache, hooks)
   if (story || histoire(url))
     warnings.add('Shared compiled assets may contain code for other examples.')
   warnings.add('Serve the extracted folder over local HTTP. Live APIs and sign-in still require their original services.')

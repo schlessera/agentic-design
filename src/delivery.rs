@@ -144,11 +144,517 @@ impl Sha1 {
 }
 
 fn git_blob_sha1(data: &[u8]) -> [u8; 20] {
+    use std::io::Write;
     let mut sha = Sha1::new();
-    let header = format!("blob {}\0", data.len());
-    sha.update(header.as_bytes());
+    let mut hdr = [0u8; 32];
+    let mut cursor = std::io::Cursor::new(&mut hdr[..]);
+    let _ = write!(cursor, "blob {}\0", data.len());
+    let len = cursor.position() as usize;
+    sha.update(&hdr[..len]);
     sha.update(data);
     sha.finalize()
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for chunk in bytes.chunks(5552) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
+    }
+    (s2 << 16) | s1
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    cnt: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            buf: 0,
+            cnt: 0,
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        while self.cnt <= 56 && self.pos < self.data.len() {
+            self.buf |= u64::from(self.data[self.pos]) << self.cnt;
+            self.cnt += 8;
+            self.pos += 1;
+        }
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if self.cnt < n {
+            self.refill();
+            if self.cnt < n {
+                return None;
+            }
+        }
+        let v = (self.buf & ((1u64 << n) - 1)) as u32;
+        self.buf >>= n;
+        self.cnt -= n;
+        Some(v)
+    }
+
+    fn align_byte(&mut self) {
+        let drop_bits = self.cnt & 7;
+        self.buf >>= drop_bits;
+        self.cnt -= drop_bits;
+        let back = (self.cnt / 8) as usize;
+        self.pos -= back;
+        self.buf = 0;
+        self.cnt = 0;
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+}
+
+const HUFF_FAST_BITS: u32 = 9;
+const HUFF_FAST_SIZE: usize = 1 << HUFF_FAST_BITS;
+const HUFF_FAST_MASK: usize = HUFF_FAST_SIZE - 1;
+
+struct HuffTable {
+    fast: [u16; HUFF_FAST_SIZE],
+    counts: [u16; 16],
+    symbols: [u16; 288],
+}
+
+impl HuffTable {
+    fn build(lengths: &[u8]) -> Option<Self> {
+        if lengths.len() > 288 {
+            return None;
+        }
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return None;
+            }
+            if len != 0 {
+                counts[usize::from(len)] += 1;
+            }
+        }
+        let mut left = 1i32;
+        for &count in &counts[1..=15] {
+            left = (left << 1) - i32::from(count);
+            if left < 0 {
+                return None;
+            }
+        }
+        let mut offsets = [0usize; 16];
+        let mut total = 0usize;
+        for len in 1..=15 {
+            offsets[len] = total;
+            total += usize::from(counts[len]);
+        }
+        let mut symbols = [0u16; 288];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                let slot = offsets[usize::from(len)];
+                symbols[slot] = sym as u16;
+                offsets[usize::from(len)] = slot + 1;
+            }
+        }
+        let mut fast = [0u16; HUFF_FAST_SIZE];
+        let mut code = 0u32;
+        let mut idx = 0usize;
+        for len in 1..=15u32 {
+            let count = usize::from(counts[len as usize]);
+            if len <= HUFF_FAST_BITS {
+                let step = 1usize << len;
+                for _ in 0..count {
+                    let sym = symbols[idx];
+                    idx += 1;
+                    let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                    let entry = (sym << 4) | (len as u16);
+                    let mut slot = rev;
+                    while slot < HUFF_FAST_SIZE {
+                        fast[slot] = entry;
+                        slot += step;
+                    }
+                    code += 1;
+                }
+            } else {
+                idx += count;
+                code += count as u32;
+            }
+            code <<= 1;
+        }
+        Some(Self {
+            fast,
+            counts,
+            symbols,
+        })
+    }
+
+    #[inline]
+    fn decode(&self, br: &mut BitReader<'_>) -> Option<u16> {
+        if br.cnt < 15 {
+            br.refill();
+        }
+        let entry = self.fast[(br.buf as usize) & HUFF_FAST_MASK];
+        if entry != 0 {
+            let len = u32::from(entry & 0x0f);
+            if br.cnt >= len {
+                br.buf >>= len;
+                br.cnt -= len;
+                return Some(entry >> 4);
+            }
+            return None;
+        }
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0usize;
+        for len in 1..=15 {
+            code |= br.read_bits(1)? as i32;
+            let count = i32::from(self.counts[len]);
+            if code - count < first {
+                return Some(self.symbols[index + (code - first) as usize]);
+            }
+            index += count as usize;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+/// Pure-Rust RFC 1950 (zlib) + RFC 1951 (DEFLATE) decompressor with Adler-32
+/// integrity check for reading Git loose commit and tree objects without
+/// spawning `git`. Returns `None` on any invalid, unsupported, or oversized
+/// input so callers fall back cleanly to `git ls-tree`.
+fn inflate_zlib(data: &[u8]) -> Option<Vec<u8>> {
+    const MAX_OBJ_BYTES: usize = 16 * 1024 * 1024;
+    const CL_ORDER: [usize; 19] = [
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+    ];
+    const LEN_BASE: [usize; 29] = [
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+        131, 163, 195, 227, 258,
+    ];
+    const LEN_EXTRA: [u32; 29] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+    ];
+    const DIST_BASE: [usize; 30] = [
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+    ];
+    const DIST_EXTRA: [u32; 30] = [
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+        13, 13,
+    ];
+
+    if data.len() < 6 {
+        return None;
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || (flg & 0x20) != 0
+        || !((u16::from(cmf) << 8) | u16::from(flg)).is_multiple_of(31)
+    {
+        return None;
+    }
+
+    let mut br = BitReader::new(&data[2..]);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(2).min(64 * 1024));
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let hdr = br.read_bytes(4)?;
+                let len = u16::from_le_bytes([hdr[0], hdr[1]]);
+                let nlen = u16::from_le_bytes([hdr[2], hdr[3]]);
+                if len != !nlen {
+                    return None;
+                }
+                let n = usize::from(len);
+                if out.len().checked_add(n)? > MAX_OBJ_BYTES {
+                    return None;
+                }
+                out.extend_from_slice(br.read_bytes(n)?);
+            }
+            1 | 2 => {
+                let (litlen_tbl, dist_tbl) = if btype == 1 {
+                    let mut ll = [0u8; 288];
+                    ll[..144].fill(8);
+                    ll[144..256].fill(9);
+                    ll[256..280].fill(7);
+                    ll[280..288].fill(8);
+                    let dl = [5u8; 32];
+                    (HuffTable::build(&ll)?, HuffTable::build(&dl)?)
+                } else {
+                    let hlit = br.read_bits(5)? as usize + 257;
+                    let hdist = br.read_bits(5)? as usize + 1;
+                    let hclen = br.read_bits(4)? as usize + 4;
+                    if hlit > 286 || hdist > 30 || hclen > 19 {
+                        return None;
+                    }
+                    let mut cl_lens = [0u8; 19];
+                    for &idx in &CL_ORDER[..hclen] {
+                        cl_lens[idx] = br.read_bits(3)? as u8;
+                    }
+                    let cl_tbl = HuffTable::build(&cl_lens)?;
+                    let total = hlit + hdist;
+                    let mut lens = [0u8; 316];
+                    let mut i = 0usize;
+                    while i < total {
+                        let sym = cl_tbl.decode(&mut br)?;
+                        match sym {
+                            0..=15 => {
+                                lens[i] = sym as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return None;
+                                }
+                                let rep = br.read_bits(2)? as usize + 3;
+                                if i + rep > total {
+                                    return None;
+                                }
+                                let prev = lens[i - 1];
+                                lens[i..i + rep].fill(prev);
+                                i += rep;
+                            }
+                            17 => {
+                                let rep = br.read_bits(3)? as usize + 3;
+                                if i + rep > total {
+                                    return None;
+                                }
+                                lens[i..i + rep].fill(0);
+                                i += rep;
+                            }
+                            18 => {
+                                let rep = br.read_bits(7)? as usize + 11;
+                                if i + rep > total {
+                                    return None;
+                                }
+                                lens[i..i + rep].fill(0);
+                                i += rep;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    (
+                        HuffTable::build(&lens[..hlit])?,
+                        HuffTable::build(&lens[hlit..total])?,
+                    )
+                };
+
+                loop {
+                    let sym = litlen_tbl.decode(&mut br)?;
+                    if sym < 256 {
+                        if out.len() >= MAX_OBJ_BYTES {
+                            return None;
+                        }
+                        out.push(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else if sym <= 285 {
+                        let li = usize::from(sym - 257);
+                        let length = LEN_BASE[li] + br.read_bits(LEN_EXTRA[li])? as usize;
+                        let dsym = usize::from(dist_tbl.decode(&mut br)?);
+                        if dsym >= 30 {
+                            return None;
+                        }
+                        let dist = DIST_BASE[dsym] + br.read_bits(DIST_EXTRA[dsym])? as usize;
+                        if dist == 0 || dist > out.len() {
+                            return None;
+                        }
+                        if out.len().checked_add(length)? > MAX_OBJ_BYTES {
+                            return None;
+                        }
+                        let start = out.len() - dist;
+                        if dist == 1 {
+                            let b = out[start];
+                            out.resize(out.len() + length, b);
+                        } else if dist >= length {
+                            out.extend_from_within(start..start + length);
+                        } else {
+                            out.reserve(length);
+                            for off in 0..length {
+                                let b = out[start + off];
+                                out.push(b);
+                            }
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+
+    br.align_byte();
+    let trailer = br.read_bytes(4)?;
+    if br.pos != br.data.len() {
+        return None;
+    }
+    let expected = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    if adler32(&out) != expected {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_loose_git_object(
+    objects_dir: &Path,
+    oid_hex: &str,
+    expected_kind: &[u8],
+) -> Option<Vec<u8>> {
+    if oid_hex.len() != 40 {
+        return None;
+    }
+    let path = objects_dir.join(&oid_hex[..2]).join(&oid_hex[2..]);
+    let raw = fs::read(path).ok()?;
+    let mut inflated = inflate_zlib(&raw)?;
+    let nul = inflated.iter().position(|&b| b == 0)?;
+    let header = &inflated[..nul];
+    let rest = header.strip_prefix(expected_kind)?;
+    let size_bytes = rest.strip_prefix(b" ")?;
+    let expected_size: usize = std::str::from_utf8(size_bytes).ok()?.parse().ok()?;
+    let body_start = nul + 1;
+    if inflated.len() - body_start != expected_size {
+        return None;
+    }
+    inflated.drain(..body_start);
+    Some(inflated)
+}
+
+fn walk_loose_tree(
+    objects_dir: &Path,
+    tree_hex: &str,
+    prefix: &str,
+    depth: usize,
+    head_files: &mut HashMap<String, (u32, [u8; 20])>,
+    submodules: &mut BTreeSet<PathBuf>,
+) -> Option<()> {
+    if depth >= 256 {
+        return None;
+    }
+    let body = read_loose_git_object(objects_dir, tree_hex, b"tree")?;
+    let mut pos = 0usize;
+    let mut sub_hex_buf = [0u8; 40];
+    while pos < body.len() {
+        let sp = body[pos..].iter().position(|&b| b == b' ')?;
+        let mode_bytes = &body[pos..pos + sp];
+        pos += sp + 1;
+        let nul = body[pos..].iter().position(|&b| b == 0)?;
+        let name = std::str::from_utf8(&body[pos..pos + nul]).ok()?;
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return None;
+        }
+        pos += nul + 1;
+        if pos + 20 > body.len() {
+            return None;
+        }
+        let oid: [u8; 20] = body[pos..pos + 20].try_into().ok()?;
+        pos += 20;
+        let full_path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        match mode_bytes {
+            b"40000" | b"040000" => {
+                hex_encode_lower(&oid, &mut sub_hex_buf);
+                let sub_hex = std::str::from_utf8(&sub_hex_buf).ok()?;
+                walk_loose_tree(
+                    objects_dir,
+                    sub_hex,
+                    &full_path,
+                    depth + 1,
+                    head_files,
+                    submodules,
+                )?;
+            }
+            b"160000" => {
+                submodules.insert(PathBuf::from(full_path));
+            }
+            b"100644" => {
+                head_files.insert(full_path, (0o100644, oid));
+            }
+            b"100755" => {
+                head_files.insert(full_path, (0o100755, oid));
+            }
+            b"120000" => {
+                head_files.insert(full_path, (0o120000, oid));
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
+type HeadTreeFiles = HashMap<String, (u32, [u8; 20])>;
+
+/// Pure-Rust replacement for `git ls-tree -r -z <head>` when the commit and
+/// all reachable tree objects are present as loose SHA-1 objects under
+/// `<git_dir>/objects`. Returns `None` if any object is packed, missing, or
+/// non-standard so callers fall back seamlessly to `git ls-tree`.
+fn try_ls_tree_loose(git_dir: &Path, head: &str) -> Option<(HeadTreeFiles, BTreeSet<PathBuf>)> {
+    if std::env::var_os("GIT_OBJECT_DIRECTORY").is_some()
+        || std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some()
+    {
+        return None;
+    }
+    let objects_dir = git_dir.join("objects");
+    let commit = read_loose_git_object(&objects_dir, head, b"commit")?;
+    let rest = commit.strip_prefix(b"tree ")?;
+    if rest.len() < 41 || rest[40] != b'\n' {
+        return None;
+    }
+    let root_tree_hex = std::str::from_utf8(&rest[..40]).ok()?;
+    if !root_tree_hex
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut head_files = HashMap::new();
+    let mut submodules = BTreeSet::new();
+    walk_loose_tree(
+        &objects_dir,
+        root_tree_hex,
+        "",
+        0,
+        &mut head_files,
+        &mut submodules,
+    )?;
+    Some((head_files, submodules))
 }
 
 fn hex_to_oid20(hex: &[u8]) -> Option<[u8; 20]> {
@@ -289,11 +795,14 @@ impl Plan {
                 && task.checkout == self.destination,
             "The source or locked design changed"
         );
-        let r_design = reviewed(store, task, &self.revision_id)?;
+        let mut seen_images = HashSet::new();
+        let r_design = reviewed_with_seen(store, task, &self.revision_id, &mut seen_images)?;
         let (board, attempt) = if self.candidate_id.is_some() {
             crate::policy::check_delivery(store, task, &self.revision_id)?;
             let board = implementation::target(store, task, self.candidate_id.as_deref())?;
-            let attempt = reviewed(store, &board, self.target())?.attempt.clone();
+            let attempt = reviewed_with_seen(store, &board, self.target(), &mut seen_images)?
+                .attempt
+                .clone();
             (board, attempt)
         } else {
             (task.clone(), r_design.attempt.clone())
@@ -420,7 +929,12 @@ impl Inputs {
     }
 }
 
-fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision> {
+fn reviewed_with_seen<'a>(
+    store: &Store,
+    task: &'a Task,
+    rid: &str,
+    checked_images: &mut HashSet<String>,
+) -> Result<&'a Revision> {
     if let Some(replacement) = task.reconciliation["supersededBy"].as_str() {
         bail!(
             "This pending patch was superseded by {replacement} in task {}",
@@ -436,29 +950,28 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
         r.status == RevisionStatus::Ready && r.id != task.revisions[0].id,
         "This revision is not ready"
     );
-    let mut checked_images: BTreeSet<&'a str> = BTreeSet::new();
-    let mut verify_image = |obs: &'a crate::model::Observation| -> Result<()> {
+    let mut to_check: Vec<(&'a crate::model::Observation, Option<&'a str>)> = Vec::new();
+    let mut queue_image = |obs: &'a crate::model::Observation, case_title: Option<&'a str>| {
         if let Some(h) = obs.hash.as_deref()
-            && !checked_images.insert(h)
+            && !checked_images.insert(h.to_owned())
         {
-            return Ok(());
+            return;
         }
-        store.image(task, obs)?;
-        Ok(())
+        to_check.push((obs, case_title));
     };
     let obs = r
         .observations
         .iter()
         .find(|o| Some(&o.id) == r.review.as_ref() && Some(&o.attempt) == r.attempt.as_ref())
         .context("The review does not match the current build")?;
-    verify_image(obs)?;
+    queue_image(obs, None);
     if let Some(oid) = &r.screen_review {
         let evidence = r
             .observations
             .iter()
             .find(|o| &o.id == oid && Some(&o.attempt) == r.attempt.as_ref())
             .context("The screen review does not match the current build")?;
-        verify_image(evidence)?;
+        queue_image(evidence, None);
     }
     for case in task
         .cases
@@ -474,24 +987,90 @@ fn reviewed<'a>(store: &Store, task: &'a Task, rid: &str) -> Result<&'a Revision
                     && o.context.get("caseId").and_then(Value::as_str) == Some(case.id.as_str())
             })
             .with_context(|| format!("Review {} again on this revision", case.title))?;
-        verify_image(obs).with_context(|| format!("Missing visual evidence for {}", case.title))?;
+        queue_image(obs, Some(case.title.as_str()));
+    }
+    let check_one =
+        |(obs, title): &(&'a crate::model::Observation, Option<&'a str>)| -> Result<()> {
+            match title {
+                Some(title) => {
+                    store
+                        .image(task, obs)
+                        .with_context(|| format!("Missing visual evidence for {title}"))?;
+                }
+                None => {
+                    store.image(task, obs)?;
+                }
+            }
+            Ok(())
+        };
+    if to_check.len() < 4 {
+        for item in &to_check {
+            check_one(item)?;
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .min(4)
+            .min(to_check.len());
+        let chunk_size = to_check.len().div_ceil(workers);
+        std::thread::scope(|s| -> Result<()> {
+            let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+            let mut chunks = to_check.chunks(chunk_size);
+            let first = chunks.next().unwrap_or(&[]);
+            for chunk in chunks {
+                let check_one = &check_one;
+                handles.push(s.spawn(move || -> Result<()> {
+                    for item in chunk {
+                        check_one(item)?;
+                    }
+                    Ok(())
+                }));
+            }
+            let first_res = (|| -> Result<()> {
+                for item in first {
+                    check_one(item)?;
+                }
+                Ok(())
+            })();
+            let mut first_err = first_res.err();
+            for handle in handles {
+                if let Err(err) = handle.join().unwrap()
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })?;
     }
     Ok(r)
 }
 
-type PreparedPatch = (Inputs, Plan, Task, Option<Registry>, bool, Option<Vec<u8>>);
+type PreparedPatch = (
+    Inputs,
+    Plan,
+    Task,
+    Option<Registry>,
+    bool,
+    Option<Vec<u8>>,
+    bool,
+);
 
 fn prepare(store: &Store, task: &Task, input: &Value) -> Result<PreparedPatch> {
     let rid = input["revisionId"]
         .as_str()
         .or(task.locked_id.as_deref())
         .context("Choose a locked revision")?;
-    let r_design = reviewed(store, task, rid)?;
+    let mut seen_images = HashSet::new();
+    let r_design = reviewed_with_seen(store, task, rid, &mut seen_images)?;
     let candidate = input["candidateId"].as_str();
     let (board, r_owned);
     let r = if let Some(cid) = candidate {
         board = implementation::target(store, task, Some(cid))?;
-        r_owned = reviewed(store, &board, cid)?.clone();
+        r_owned = reviewed_with_seen(store, &board, cid, &mut seen_images)?.clone();
         &r_owned
     } else {
         board = task.clone();
@@ -527,16 +1106,15 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<PreparedPatch> {
     let attribution = json!({"include":input["include"],"exclude":input["exclude"],"taskEdits":input["taskEdits"],"featureFiles":input["featureFiles"]});
     if paths.dir.join("operation.json").is_file() {
         let (_, mut plan) = Inputs::load(store, task, &json!({"patchId":patch_id}))?;
-        if attribution
+        let needs_save = attribution
             .as_object()
             .unwrap()
             .values()
-            .any(|v| !v.is_null())
-        {
+            .any(|v| !v.is_null());
+        if needs_save {
             plan.attribution = attribution;
-            paths.save(&plan)?;
         }
-        return Ok((paths, plan, board, registry, false, None));
+        return Ok((paths, plan, board, registry, false, None, needs_save));
     }
     let manifest = (!task.standalone).then(|| store.manifest(task));
     let (submodules_res, trees_res) = std::thread::scope(|s| {
@@ -626,8 +1204,7 @@ fn prepare(store: &Store, task: &Task, input: &Value) -> Result<PreparedPatch> {
         operation_id: None,
         attribution,
     };
-    paths.save(&plan)?;
-    Ok((paths, plan, board, registry, true, Some(patch_bytes)))
+    Ok((paths, plan, board, registry, true, Some(patch_bytes), true))
 }
 
 fn git_config_has_no_filters(git_dir: &Path) -> bool {
@@ -657,10 +1234,12 @@ fn git_config_has_no_filters(git_dir: &Path) -> bool {
         && !lower.contains("include")
 }
 
-// Fast 1-process dirty_paths: `git ls-tree -r -z <head>` + pure-Rust parallel
-// Git blob SHA-1 comparison against `base`. Returns Ok(None) to fall back to
-// the 3-command git path whenever attributes, filters, CRLF conversion, or
-// non-SHA1 formats could apply.
+// Fast 0-process (loose objects) / 1-process (packed fallback) dirty_paths:
+// reads loose commit & tree objects in pure Rust (falling back to
+// `git ls-tree -r -z <head>` when packed) + pure-Rust parallel Git blob SHA-1
+// comparison against `base`. Returns Ok(None) to fall back to the 3-command
+// git path whenever attributes, filters, CRLF conversion, or non-SHA1 formats
+// could apply.
 fn try_dirty_paths_fast(
     plan: &Plan,
     base: &Path,
@@ -677,7 +1256,22 @@ fn try_dirty_paths_fast(
         return Ok(None);
     }
     let req_id = crate::logs::request_id();
-    let run_ls_tree = || -> Result<Vec<u8>> {
+    let (loose_res, live_subs_res) = if let Some(subs) = manifest_submodules {
+        (try_ls_tree_loose(git_dir, &plan.head), Ok(subs.clone()))
+    } else {
+        std::thread::scope(|s| {
+            let sub = s.spawn(|| {
+                crate::logs::scoped(req_id.clone(), || source::submodules(&plan.destination))
+            });
+            let loose = try_ls_tree_loose(git_dir, &plan.head);
+            (loose, sub.join().unwrap())
+        })
+    };
+    let mut submodules = live_subs_res?;
+    let head_files: HashMap<String, (u32, [u8; 20])> = if let Some((files, tree_subs)) = loose_res {
+        submodules.extend(tree_subs);
+        files
+    } else {
         let output = Command::new("git")
             .current_dir(base)
             .env("GIT_DIR", git_dir)
@@ -697,53 +1291,41 @@ fn try_dirty_paths_fast(
             output.status.success(),
             "The original feature base is unavailable"
         );
-        Ok(output.stdout)
-    };
-    let (ls_tree_res, live_subs_res) = if let Some(subs) = manifest_submodules {
-        (run_ls_tree(), Ok(subs.clone()))
-    } else {
-        std::thread::scope(|s| {
-            let sub =
-                s.spawn(|| crate::logs::scoped(req_id, || source::submodules(&plan.destination)));
-            let lt = run_ls_tree();
-            (lt, sub.join().unwrap())
-        })
-    };
-    let ls_tree = ls_tree_res?;
-    let mut submodules = live_subs_res?;
-    let mut head_files: HashMap<String, (u32, [u8; 20])> = HashMap::new();
-    for row in ls_tree.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let Some(tab) = row.iter().position(|&b| b == b'\t') else {
-            return Ok(None);
-        };
-        let meta = &row[..tab];
-        let Ok(path) = std::str::from_utf8(&row[tab + 1..]) else {
-            return Ok(None);
-        };
-        let mut parts = meta.split(|&b| b == b' ');
-        let (Some(mode_bytes), Some(kind), Some(oid_hex), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return Ok(None);
-        };
-        if mode_bytes == b"160000" {
-            submodules.insert(PathBuf::from(path));
-            continue;
+        let mut head_files: HashMap<String, (u32, [u8; 20])> = HashMap::new();
+        for row in output.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let Some(tab) = row.iter().position(|&b| b == b'\t') else {
+                return Ok(None);
+            };
+            let meta = &row[..tab];
+            let Ok(path) = std::str::from_utf8(&row[tab + 1..]) else {
+                return Ok(None);
+            };
+            let mut parts = meta.split(|&b| b == b' ');
+            let (Some(mode_bytes), Some(kind), Some(oid_hex), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Ok(None);
+            };
+            if mode_bytes == b"160000" {
+                submodules.insert(PathBuf::from(path));
+                continue;
+            }
+            if kind != b"blob" {
+                return Ok(None);
+            }
+            let mode = match mode_bytes {
+                b"100644" => 0o100644u32,
+                b"100755" => 0o100755u32,
+                b"120000" => 0o120000u32,
+                _ => return Ok(None),
+            };
+            let Some(oid) = hex_to_oid20(oid_hex) else {
+                return Ok(None);
+            };
+            head_files.insert(path.to_owned(), (mode, oid));
         }
-        if kind != b"blob" {
-            return Ok(None);
-        }
-        let mode = match mode_bytes {
-            b"100644" => 0o100644u32,
-            b"100755" => 0o100755u32,
-            b"120000" => 0o120000u32,
-            _ => return Ok(None),
-        };
-        let Some(oid) = hex_to_oid20(oid_hex) else {
-            return Ok(None);
-        };
-        head_files.insert(path.to_owned(), (mode, oid));
-    }
+        head_files
+    };
 
     let mut base_entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
     let mut found_gitattributes = false;
@@ -754,23 +1336,25 @@ fn try_dirty_paths_fast(
         out: &mut Vec<(String, PathBuf, fs::Metadata)>,
         found_attrs: &mut bool,
     ) -> Result<()> {
+        let has_subs = !submodules.is_empty();
         for item in fs::read_dir(dir)? {
             let item = item?;
             let path = item.path();
             let rel_path = path.strip_prefix(root)?;
-            if rel_path.ancestors().any(|d| submodules.contains(d)) {
+            if has_subs && rel_path.ancestors().any(|d| submodules.contains(d)) {
                 continue;
             }
             let rel = rel_path.to_str().context("Non-UTF8 path in snapshot")?;
             validate_path(rel)?;
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.is_dir() {
+            let ty = item.file_type()?;
+            if ty.is_dir() {
                 walk_base(root, &path, submodules, out, found_attrs)?;
             } else {
                 if item.file_name() == OsStr::new(".gitattributes") {
                     *found_attrs = true;
                     return Ok(());
                 }
+                let meta = fs::symlink_metadata(&path)?;
                 out.push((rel.to_owned(), path, meta));
             }
         }
@@ -1104,13 +1688,15 @@ fn replay_design(body: &mut String, old: &str, new: &str) -> Result<()> {
     replay_edit(body, &old[n..old.len() - m], &new[n..new.len() - m])
 }
 
-fn feature(plan: &Plan, paths: &Inputs) -> Result<(String, Vec<String>, String)> {
-    type FeatureCacheKey = (String, String, String, String, String, PathBuf, String);
-    type FeatureCacheValue = (String, Vec<String>, String);
-    type FeatureCacheMap = std::collections::HashMap<FeatureCacheKey, FeatureCacheValue>;
-    static FEATURE_CACHE: std::sync::LazyLock<std::sync::Mutex<FeatureCacheMap>> =
-        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let cache_key = (
+type FeatureCacheKey = (String, String, String, String, String, PathBuf, String);
+type FeatureCacheValue = (String, Vec<String>, String);
+type FeatureCacheMap = std::collections::HashMap<FeatureCacheKey, FeatureCacheValue>;
+
+static FEATURE_CACHE: std::sync::LazyLock<std::sync::Mutex<FeatureCacheMap>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn feature_cache_key(plan: &Plan) -> FeatureCacheKey {
+    (
         plan.patch_id.clone(),
         plan.before.clone(),
         plan.after.clone(),
@@ -1118,7 +1704,19 @@ fn feature(plan: &Plan, paths: &Inputs) -> Result<(String, Vec<String>, String)>
         plan.branch.clone(),
         plan.destination.clone(),
         plan.attribution.to_string(),
-    );
+    )
+}
+
+fn feature_cached(plan: &Plan, paths: &Inputs) -> Option<FeatureCacheValue> {
+    if !paths.dir.join("design.patch").is_file() {
+        return None;
+    }
+    let key = feature_cache_key(plan);
+    FEATURE_CACHE.lock().unwrap().get(&key).cloned()
+}
+
+fn feature(plan: &Plan, paths: &Inputs) -> Result<FeatureCacheValue> {
+    let cache_key = feature_cache_key(plan);
     if paths.dir.join("design.patch").is_file()
         && let Some(cached) = FEATURE_CACHE.lock().unwrap().get(&cache_key).cloned()
     {
@@ -1383,6 +1981,20 @@ fn matches_diff_line(actual: &[u8], content: &[u8], has_nl: bool) -> bool {
 // before mutating disk; returns Ok(false) without touching `work` on any
 // binary patch, mode change, symlink, offset, or conflict so callers fall back
 // cleanly to `git apply`.
+fn parents_are_real_dirs(dest: &Path, rel: &str) -> bool {
+    let mut cur = dest.to_path_buf();
+    if let Some(parent) = Path::new(rel).parent() {
+        for comp in parent.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
     if patch.is_empty() {
         return Ok(false);
@@ -1392,7 +2004,6 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
     if lines.is_empty() {
         return Ok(false);
     }
-    let canon_dest = dest.canonicalize()?;
     let mut seen_paths: HashSet<String> = HashSet::new();
     enum PatchAction {
         Write(PathBuf, Vec<u8>, Option<u32>),
@@ -1468,9 +2079,9 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
         let target = dest.join(rel);
         match kind {
             FileKind::Add(mode) => {
-                let expected_new = format!("+++ b/{rel}");
                 if lines.get(i).copied() != Some(b"--- /dev/null".as_slice())
-                    || lines.get(i + 1).copied() != Some(expected_new.as_bytes())
+                    || lines.get(i + 1).and_then(|l| l.strip_prefix(b"+++ b/"))
+                        != Some(rel.as_bytes())
                 {
                     return Ok(false);
                 }
@@ -1528,21 +2139,20 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
                 actions.push(PatchAction::Write(target, out, Some(mode)));
             }
             FileKind::Delete(mode) => {
-                let expected_old = format!("--- a/{rel}");
-                if lines.get(i).copied() != Some(expected_old.as_bytes())
+                if lines.get(i).and_then(|l| l.strip_prefix(b"--- a/")) != Some(rel.as_bytes())
                     || lines.get(i + 1).copied() != Some(b"+++ /dev/null".as_slice())
                 {
                     return Ok(false);
                 }
                 i += 2;
+                if !parents_are_real_dirs(dest, rel) {
+                    return Ok(false);
+                }
                 let meta = match fs::symlink_metadata(&target) {
                     Ok(m) if m.is_file() => m,
                     _ => return Ok(false),
                 };
                 if ((meta.permissions().mode() & 0o100) != 0) != ((mode & 0o100) != 0) {
-                    return Ok(false);
-                }
-                if target.canonicalize().ok().as_deref() != Some(canon_dest.join(rel).as_path()) {
                     return Ok(false);
                 }
                 let orig = fs::read(&target)?;
@@ -1584,22 +2194,21 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
                 actions.push(PatchAction::Delete(target));
             }
             FileKind::Modify => {
-                let expected_old = format!("--- a/{rel}");
-                let expected_new = format!("+++ b/{rel}");
-                if lines.get(i).copied() != Some(expected_old.as_bytes())
-                    || lines.get(i + 1).copied() != Some(expected_new.as_bytes())
+                if lines.get(i).and_then(|l| l.strip_prefix(b"--- a/")) != Some(rel.as_bytes())
+                    || lines.get(i + 1).and_then(|l| l.strip_prefix(b"+++ b/"))
+                        != Some(rel.as_bytes())
                 {
                     return Ok(false);
                 }
                 i += 2;
+                if !parents_are_real_dirs(dest, rel) {
+                    return Ok(false);
+                }
                 let meta = match fs::symlink_metadata(&target) {
                     Ok(m) if m.is_file() => m,
                     _ => return Ok(false),
                 };
                 if meta.permissions().mode() & 0o200 == 0 {
-                    return Ok(false);
-                }
-                if target.canonicalize().ok().as_deref() != Some(canon_dest.join(rel).as_path()) {
                     return Ok(false);
                 }
                 let orig = fs::read(&target)?;
@@ -1731,14 +2340,11 @@ fn replay_work(
     plan: &Plan,
     work: &Path,
     checked_before: bool,
+    patch_bytes: &[u8],
 ) -> Result<(Tree, Result<()>)> {
     source::copy_tree(&paths.base, work)?;
     let patch_path = paths.dir.join("design.patch");
-    let applied_fast = fs::read(&patch_path)
-        .ok()
-        .map(|bytes| try_apply_simple_patch(work, &bytes))
-        .transpose()?
-        .unwrap_or(false);
+    let applied_fast = try_apply_simple_patch(work, patch_bytes)?;
     if !applied_fast {
         let result = Command::new("git")
             .current_dir(work)
@@ -1887,6 +2493,7 @@ pub(crate) fn start_verification(
             true,
             Some((&board, registry.as_ref())),
             None,
+            None,
         )?
     } else {
         let mut gaps = current.gaps();
@@ -1964,6 +2571,7 @@ impl Run {
         edit: impl FnOnce(&mut Receipt),
         finish: bool,
         validated: bool,
+        precomputed_patch: Option<&[u8]>,
     ) -> Result<Option<Value>> {
         let _guard = checkout::lock(&store.home, &self.task.checkout)?;
         self.lease.current()?;
@@ -2036,6 +2644,7 @@ impl Run {
                 validated,
                 true,
                 Some((&board, registry.as_ref())),
+                precomputed_patch,
                 None,
             )?;
             result["runId"] = json!(self.lease.id);
@@ -2092,16 +2701,19 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
     run.lease.current()?;
     let scratch = tempfile::tempdir()?;
     let work = scratch.path().join("verification");
+    let mut cached_patch_bytes: Option<Vec<u8>> = None;
     let result: Result<Tree> = (|| {
         let patch = run.paths.dir.join("design.patch");
+        let patch_bytes = fs::read(&patch)?;
         ensure!(
-            source::digest(&patch)? == run.plan.design_hash,
+            hash(&patch_bytes) == run.plan.design_hash,
             "The reviewed source, base or patch changed. Review a new revision."
         );
         let req_id = crate::logs::request_id();
         let (trees_res, scope_res, work_res) = std::thread::scope(|s| {
             let run_ref = &run;
             let work_ref = &work;
+            let patch_ref = &patch_bytes;
             let req_sc = req_id.clone();
             let req_wk = req_id;
             let t = s.spawn(move || -> Result<(Tree, Tree)> {
@@ -2140,6 +2752,7 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
                             &run_ref.plan,
                             work_ref,
                             run_ref.checked_before,
+                            patch_ref,
                         )?;
                         Ok((work_tree, Some(ignored_res)))
                     }
@@ -2157,6 +2770,7 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
             );
             ignored_res?;
         }
+        cached_patch_bytes = Some(patch_bytes);
         Ok(work_tree)
     })();
     let name = if run.destination {
@@ -2179,11 +2793,23 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
         || (run.checks.is_empty() && run.diagnostics.is_empty())
     {
         return run
-            .publish(store, |receipt| receipt.replay = Some(base), true, false)?
+            .publish(
+                store,
+                |receipt| receipt.replay = Some(base),
+                true,
+                false,
+                cached_patch_bytes.as_deref(),
+            )?
             .context("Missing verification report");
     }
     let mut pending_replay = if run.background {
-        run.publish(store, |receipt| receipt.replay = Some(base), false, false)?;
+        run.publish(
+            store,
+            |receipt| receipt.replay = Some(base),
+            false,
+            false,
+            None,
+        )?;
         None
     } else {
         if run.claim.is_some() {
@@ -2262,6 +2888,7 @@ pub(crate) fn finish_verification(store: &Store, run: Run) -> Result<Value> {
             },
             finish,
             finish,
+            finish.then_some(cached_patch_bytes.as_deref()).flatten(),
         )?;
         if let Some(report) = report {
             return Ok(report);
@@ -2436,9 +3063,9 @@ fn position(plan: &Plan) -> Result<(Position, Vec<String>)> {
             ))
         })
         .collect::<Result<_>>()?;
-    let mut hasher = Sha256::new();
-    serde_json::to_writer(&mut hasher, &files)?;
-    let current = format!("{:x}", hasher.finalize());
+    let mut buf = Vec::with_capacity(files.len() * 96);
+    serde_json::to_writer(&mut buf, &files)?;
+    let current = hash(&buf);
     let mut before = true;
     let mut after = true;
     let mut conflicts = Vec::new();
@@ -2710,7 +3337,7 @@ fn write(
 
 fn report(store: &Store, task: &Task, plan: &Plan, paths: &Inputs, private: bool) -> Result<Value> {
     report_with(
-        store, task, plan, paths, private, None, false, true, None, None,
+        store, task, plan, paths, private, None, false, true, None, None, None,
     )
 }
 
@@ -2726,14 +3353,26 @@ fn report_with(
     include_feature: bool,
     precomputed: Option<(&Task, Option<&Registry>)>,
     precomputed_patch: Option<&[u8]>,
+    precomputed_feature: Option<Result<FeatureCacheValue>>,
 ) -> Result<Value> {
-    let ((pos, drift), feature_result) = if include_feature {
-        let req_id = crate::logs::request_id();
-        std::thread::scope(|s| {
-            let feat = s.spawn(|| crate::logs::scoped(req_id, || feature(plan, paths)));
-            let pos_val = cached_position.unwrap_or_else(|| inspect_position(plan));
-            (pos_val, feat.join().unwrap())
-        })
+    let ((pos, drift), feature_result) = if let Some(feat) = precomputed_feature {
+        (
+            cached_position.unwrap_or_else(|| inspect_position(plan)),
+            feat,
+        )
+    } else if include_feature {
+        if let Some(pos_val) = cached_position {
+            (pos_val, feature(plan, paths))
+        } else if let Some(cached_feat) = feature_cached(plan, paths) {
+            (inspect_position(plan), Ok(cached_feat))
+        } else {
+            let req_id = crate::logs::request_id();
+            std::thread::scope(|s| {
+                let feat = s.spawn(|| crate::logs::scoped(req_id, || feature(plan, paths)));
+                let pos_val = inspect_position(plan);
+                (pos_val, feat.join().unwrap())
+            })
+        }
     } else {
         (
             cached_position.unwrap_or_else(|| inspect_position(plan)),
@@ -3262,7 +3901,8 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         );
         r
     } else {
-        reviewed(store, task, rid)?;
+        let mut seen_images = HashSet::new();
+        reviewed_with_seen(store, task, rid, &mut seen_images)?;
         let candidate = if input["patchId"].is_string() {
             Inputs::load(store, task, input)?.1.candidate_id
         } else {
@@ -3278,7 +3918,12 @@ fn delivery_record(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         }
         projected = implementation::target(store, task, candidate.as_deref())?;
         board = &projected;
-        reviewed(store, board, candidate.as_deref().unwrap_or(rid))?
+        reviewed_with_seen(
+            store,
+            board,
+            candidate.as_deref().unwrap_or(rid),
+            &mut seen_images,
+        )?
     };
     let attempt = r.attempt.as_ref().context("No reviewed build")?;
     let snapshot = store.root(task).join(attempt).join("snapshot");
@@ -3315,7 +3960,8 @@ pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
     let (_guard, task) = current(store, task)?;
     store.claimed(&task.id, input["claimId"].as_str(), None, |task| {
         let design = arg(input, "revisionId")?;
-        reviewed(store, task, design)?;
+        let mut seen_images = HashSet::new();
+        reviewed_with_seen(store, task, design, &mut seen_images)?;
         let candidate = input["candidateId"].as_str();
         ensure!(
             candidate.is_some() || !implementation::requires_candidate(task),
@@ -3323,15 +3969,31 @@ pub fn plan_checks(store: &Store, task: &Task, input: &Value) -> Result<Value> {
         );
         let board = implementation::target(store, task, candidate)?;
         let target = candidate.unwrap_or(design);
-        reviewed(store, &board, target)?;
+        reviewed_with_seen(store, &board, target, &mut seen_images)?;
         Registry::register(store, &board, design, target, input)
     })
 }
 
 pub fn prepare_patch(store: &Store, task: &Task, input: &Value, private: bool) -> Result<Value> {
     let (_guard, task) = current(store, task)?;
-    let (paths, plan, board, registry, already_validated, patch_bytes) =
+    let (paths, plan, board, registry, already_validated, patch_bytes, needs_save) =
         prepare(store, &task, input)?;
+    let (save_res, pos_val, feat_res) = if needs_save {
+        let req_id = crate::logs::request_id();
+        std::thread::scope(|s| {
+            let save_h = s.spawn(|| paths.save(&plan));
+            let feat_h = s.spawn(|| crate::logs::scoped(req_id, || feature(&plan, &paths)));
+            let pos = inspect_position(&plan);
+            (
+                save_h.join().unwrap(),
+                Some(pos),
+                Some(feat_h.join().unwrap()),
+            )
+        })
+    } else {
+        (Ok(()), None, None)
+    };
+    save_res?;
     let policy_ok = (plan.candidate_id.is_none()
         || crate::policy::check_delivery(store, &task, &plan.revision_id).is_ok())
         && crate::policy::check_delivery(store, &board, plan.target()).is_ok();
@@ -3342,11 +4004,12 @@ pub fn prepare_patch(store: &Store, task: &Task, input: &Value, private: bool) -
         &plan,
         &paths,
         private,
-        None,
+        pos_val,
         already_validated,
         true,
         precomputed,
         patch_bytes.as_deref(),
+        feat_res,
     )
 }
 
@@ -3431,6 +4094,7 @@ fn change_checkout(
         Some(final_pos),
         false,
         true,
+        None,
         None,
         None,
     )
@@ -4019,6 +4683,80 @@ printf 'token\0/\0'
             fs::read_to_string(bin_dest.join("src/a.js"))?,
             "one\ntwo\nthree\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn loose_ls_tree_matches_git_across_nested_trees_modes_symlinks_and_gc_fallback() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join("a/b/c"))?;
+        git(&repo, &["init", "--quiet"])?;
+        fs::write(repo.join("README.md"), "# Hello\n")?;
+        fs::write(repo.join("a/run.sh"), "#!/bin/sh\necho ok\n")?;
+        fs::set_permissions(repo.join("a/run.sh"), fs::Permissions::from_mode(0o755))?;
+        // Enough files to exercise dynamic Huffman trees in git's zlib stream.
+        for i in 0..80 {
+            fs::write(
+                repo.join(format!("a/b/c/file_{i:03}.txt")),
+                format!("content {i}\n"),
+            )?;
+        }
+        std::os::unix::fs::symlink("../run.sh", repo.join("a/b/link.sh"))?;
+        git(&repo, &["add", "."])?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=t@example.org",
+                "commit",
+                "-qm",
+                "init",
+                "--no-gpg-sign",
+            ],
+        )?;
+        let (head, _) = checkout::head_and_branch(&repo)?;
+        let git_dir = checkout::git_dir(&repo)?;
+        let (loose_files, loose_subs) =
+            try_ls_tree_loose(&git_dir, &head).expect("loose reader should succeed");
+        assert!(loose_subs.is_empty());
+
+        let git_out = git(&repo, &["ls-tree", "-r", "-z", &head])?;
+        let mut expected = HashMap::new();
+        for row in git_out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let tab = row.iter().position(|&b| b == b'\t').unwrap();
+            let path = std::str::from_utf8(&row[tab + 1..]).unwrap().to_owned();
+            let mut parts = row[..tab].split(|&b| b == b' ');
+            let mode = u32::from_str_radix(std::str::from_utf8(parts.next().unwrap()).unwrap(), 8)?;
+            let _kind = parts.next().unwrap();
+            let oid = hex_to_oid20(parts.next().unwrap()).unwrap();
+            expected.insert(path, (mode, oid));
+        }
+        assert_eq!(loose_files, expected);
+
+        // Corrupt Adler-32 trailer must be rejected cleanly.
+        let obj_path = git_dir.join("objects").join(&head[..2]).join(&head[2..]);
+        let mut bad = fs::read(&obj_path)?;
+        *bad.last_mut().unwrap() ^= 0xff;
+        assert!(inflate_zlib(&bad).is_none());
+
+        // Stored (uncompressed) zlib block test.
+        let payload = b"hello stored deflate block";
+        let mut stored = vec![0x78u8, 0x01, 0x01];
+        let len = payload.len() as u16;
+        stored.extend_from_slice(&len.to_le_bytes());
+        stored.extend_from_slice(&(!len).to_le_bytes());
+        stored.extend_from_slice(payload);
+        stored.extend_from_slice(&adler32(payload).to_be_bytes());
+        assert_eq!(inflate_zlib(&stored).as_deref(), Some(payload.as_slice()));
+
+        // After `git gc`, objects are packed; loose reader returns None so caller falls back.
+        git(&repo, &["gc", "--quiet", "--prune=now"])?;
+        assert!(try_ls_tree_loose(&git_dir, &head).is_none());
         Ok(())
     }
 }

@@ -3,15 +3,17 @@
 // the same workspace while writing each build into an isolated site directory.
 import { createInterface } from 'node:readline'
 import { drainTimings, startTimings } from './commands.ts'
-import { cleanupWarmState, installStdoutGuard, type FileChanges, type WarmState } from './vite-app-fast.ts'
+import type { FileChanges, WarmState } from './vite-app-fast.ts'
 import type { Options } from './catalog.ts'
 
 let buildModPromise: Promise<typeof import('./build.ts')> | undefined
 const loadBuild = () => (buildModPromise ??= import('./build.ts'))
 
 // Reserve stdout exclusively for NDJSON responses; route everything else to stderr.
-const sendRaw = installStdoutGuard()
-const send = (msg: object) => sendRaw(JSON.stringify(msg) + '\n')
+const origStdoutWrite = process.stdout.write.bind(process.stdout)
+process.stdout.write = ((chunk: any, encoding?: any, cb?: any) =>
+  process.stderr.write(chunk, encoding, cb)) as typeof process.stdout.write
+const send = (msg: object) => { origStdoutWrite(JSON.stringify(msg) + '\n') }
 
 process.stdout.on('error', () => void shutdown(0))
 
@@ -25,7 +27,10 @@ async function shutdown(code = 0) {
   if (closing) return
   closing = true
   if (idleTimer) clearTimeout(idleTimer)
-  await cleanupWarmState(state).catch(() => {})
+  if (state.appWorker || state.histoire || state.tempConfigDir) {
+    const { cleanupWarmState } = await import('./vite-app-fast.ts')
+    await cleanupWarmState(state).catch(() => {})
+  }
   process.exit(code)
 }
 
@@ -99,7 +104,9 @@ for await (const line of rl) {
   if (idleTimer) clearTimeout(idleTimer)
   startTimings(Boolean(req.timings))
   try {
-    if (state.vendorPending) await state.vendorPending
+    // Only wait for background vendor prebundling up front when install may mutate
+    // node_modules; otherwise runViteAppEntry awaits it after discovery/dir setup.
+    if (state.vendorPending && !req.skipInstall) await state.vendorPending
     const { build } = await loadBuild()
     const result = await build(req.source!, req.destination!, req.story!, req.options ?? {}, {
       skipInstall: req.skipInstall,

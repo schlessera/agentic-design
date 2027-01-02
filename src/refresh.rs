@@ -193,8 +193,19 @@ fn checkout_branch(root: &Path) -> Result<String> {
     crate::checkout::branch(root)
 }
 
-enum RefreshInput<'a> {
-    Prepared(&'a source::Manifest, source::PreparedRefresh),
+struct MaterializedRefresh {
+    target: Option<crate::offload::Target>,
+    dir: PathBuf,
+    source_dir: PathBuf,
+    manifest: source::Manifest,
+    observed: HashMap<PathBuf, source::FileMetaKey>,
+    scope: Option<crate::scope::Scope>,
+    branch: String,
+    changed_files: Value,
+}
+
+enum RefreshInput {
+    Materialized(Box<Result<MaterializedRefresh>>),
     Legacy,
 }
 
@@ -279,25 +290,123 @@ fn refresh(
     let mut baseline = Revision::draft("Current".into(), None);
     baseline.previous_id = Some(task.revisions[0].id.clone());
     let mut next = vec![baseline];
-    let task = store.update(id, |t| {
-        ensure!(
-            t.revisions[0].id == task.revisions[0].id && t.checkout == task.checkout,
-            "The project changed. Retry refresh."
-        );
-        t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
-        t.refresh = Flow::start(
-            RefreshStatus::Building,
-            json!({"buildingId":next[0].id, "blocked":true,
-            "stale":true, "changedFiles":changed_files}),
-        );
-        Ok(t.clone())
-    })?;
-    drop(guard);
-    let started = Instant::now();
-    let input = match (&prev_manifest, prepared) {
-        (Some(prev), Some(prep)) => RefreshInput::Prepared(prev, prep),
-        _ => RefreshInput::Legacy,
+    let prior_options = task.options.clone();
+    let prior_standalone = task.standalone;
+    let baseline_id = next[0].id.clone();
+    let req_id = crate::logs::request_id();
+    let (task_res, input) = if let (Some(prev), Some(prep)) = (&prev_manifest, prepared) {
+        let dir = store.root(&task).join(&baseline_id);
+        let source_dir = dir.join("source");
+        let prev_snapshot = store.snapshot(&task, &task.revisions[0]);
+        let (task_res, mat_res) = std::thread::scope(|s| {
+            let task_ref = &task;
+            let checkout_ref = &task.checkout;
+            let dir_ref = &dir;
+            let source_dir_ref = &source_dir;
+            let prev_snapshot_ref = &prev_snapshot;
+            let mat_handle = s.spawn(move || -> Result<MaterializedRefresh> {
+                crate::logs::scoped(req_id, || {
+                    let target = crate::offload::target(&store.home, checkout_ref)
+                        .context(InterruptedRefresh)?;
+                    fs::create_dir(dir_ref)?;
+                    let branch = prep.branch.clone();
+                    let (manifest, observed) = source::materialize_refresh_unverified(
+                        checkout_ref,
+                        prev_snapshot_ref,
+                        prev,
+                        prep,
+                        source_dir_ref,
+                    )?;
+                    let scope = if target.is_some() {
+                        let inner_req = crate::logs::request_id();
+                        let (verified, scope) = std::thread::scope(|s2| {
+                            let v = s2.spawn(|| {
+                                crate::logs::scoped(inner_req, || {
+                                    source::verify_observed(
+                                        checkout_ref,
+                                        &manifest,
+                                        Some(&observed),
+                                    )
+                                })
+                            });
+                            let scope = crate::packages::plan(task_ref, source_dir_ref);
+                            (v.join().unwrap(), scope)
+                        });
+                        verified?;
+                        scope
+                    } else {
+                        crate::packages::plan(task_ref, source_dir_ref)
+                    };
+                    ensure!(
+                        manifest != *prev || branch != task_ref.branch,
+                        "Source edit was reverted. Retry."
+                    );
+                    let changed_files = json!(prev.diff_files(&manifest));
+                    Ok(MaterializedRefresh {
+                        target,
+                        dir: dir_ref.clone(),
+                        source_dir: source_dir_ref.clone(),
+                        manifest,
+                        observed,
+                        scope,
+                        branch,
+                        changed_files,
+                    })
+                })
+            });
+            let updated = store.update(id, |t| {
+                ensure!(
+                    t.revisions[0].id == task.revisions[0].id && t.checkout == task.checkout,
+                    "The project changed. Retry refresh."
+                );
+                t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
+                t.refresh = Flow::start(
+                    RefreshStatus::Building,
+                    json!({"buildingId":baseline_id, "blocked":true,
+                    "stale":true, "changedFiles":changed_files}),
+                );
+                Ok(t.clone())
+            });
+            drop(guard);
+            (updated, mat_handle.join().unwrap())
+        });
+        (task_res, RefreshInput::Materialized(Box::new(mat_res)))
+    } else {
+        let updated = store.update(id, |t| {
+            ensure!(
+                t.revisions[0].id == task.revisions[0].id && t.checkout == task.checkout,
+                "The project changed. Retry refresh."
+            );
+            t.execution = crate::policy::execution(&t.checkout, &t.execution)?.into();
+            t.refresh = Flow::start(
+                RefreshStatus::Building,
+                json!({"buildingId":baseline_id, "blocked":true,
+                "stale":true, "changedFiles":changed_files}),
+            );
+            Ok(t.clone())
+        });
+        drop(guard);
+        (updated, RefreshInput::Legacy)
     };
+    let task = match task_res {
+        Ok(updated) => updated,
+        Err(err) => {
+            let _ = fs::remove_dir_all(store.root(&task).join(&next[0].id));
+            return Err(err);
+        }
+    };
+    let input = match input {
+        RefreshInput::Materialized(mut boxed)
+            if task.options != prior_options || task.standalone != prior_standalone =>
+        {
+            if let Ok(mat) = boxed.as_mut() {
+                mat.scope = crate::packages::plan(&task, &mat.source_dir);
+            }
+            RefreshInput::Materialized(boxed)
+        }
+        other => other,
+    };
+    let started = Instant::now();
     let result = rebuild(store, jobs, &task, &mut next, claim, input);
     if auto && result.is_ok() {
         let failed = next
@@ -401,6 +510,20 @@ fn matches_diff_line(actual: &[u8], content: &[u8], has_nl: bool) -> bool {
     }
 }
 
+fn parents_are_real_dirs(dest: &Path, rel: &str) -> bool {
+    let mut cur = dest.to_path_buf();
+    if let Some(parent) = Path::new(rel).parent() {
+        for comp in parent.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 // Fast-path exact unified-diff replay for standard text edits to existing
 // regular files. Returns Ok(false) without mutating `dest` on any binary
 // patch, mode/file lifecycle change, symlink, offset, or conflict so callers
@@ -414,7 +537,6 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
     if lines.is_empty() {
         return Ok(false);
     }
-    let canon_dest = dest.canonicalize()?;
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut updates: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut i = 0;
@@ -455,24 +577,22 @@ fn try_apply_simple_patch(dest: &Path, patch: &[u8]) -> Result<bool> {
             i += 1;
         }
 
-        let expected_old = format!("--- a/{rel}");
-        let expected_new = format!("+++ b/{rel}");
-        if lines.get(i).copied() != Some(expected_old.as_bytes())
-            || lines.get(i + 1).copied() != Some(expected_new.as_bytes())
+        if lines.get(i).and_then(|l| l.strip_prefix(b"--- a/")) != Some(rel.as_bytes())
+            || lines.get(i + 1).and_then(|l| l.strip_prefix(b"+++ b/")) != Some(rel.as_bytes())
         {
             return Ok(false);
         }
         i += 2;
 
+        if !parents_are_real_dirs(dest, rel) {
+            return Ok(false);
+        }
         let target = dest.join(rel);
         let meta = match fs::symlink_metadata(&target) {
             Ok(m) if m.is_file() => m,
             _ => return Ok(false),
         };
         if meta.permissions().mode() & 0o200 == 0 {
-            return Ok(false);
-        }
-        if target.canonicalize().ok().as_deref() != Some(canon_dest.join(rel).as_path()) {
             return Ok(false);
         }
 
@@ -664,56 +784,33 @@ fn rebuild(
     task: &Task,
     next: &mut Vec<Revision>,
     claim: Option<&str>,
-    input: RefreshInput<'_>,
+    input: RefreshInput,
 ) -> Result<Task> {
-    let target = crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
-    let dir = store.root(task).join(&next[0].id);
-    fs::create_dir(&dir)?;
-    let source_dir = dir.join("source");
-    let (manifest, scope, branch, captured_changed_files, observed) = match input {
-        RefreshInput::Prepared(prev_manifest, prepared) => {
-            let branch = prepared.branch.clone();
-            let prev_snapshot = store.snapshot(task, &task.revisions[0]);
-            let (manifest, observed) = source::materialize_refresh_unverified(
-                &task.checkout,
-                &prev_snapshot,
-                prev_manifest,
-                prepared,
-                &source_dir,
-            )?;
-            // For remote build servers, verify the checkout before uploading.
-            // For local builds, the final verify_observed under checkout::lock
-            // before publishing already rejects any concurrent capture/build edit.
-            let scope = if target.is_some() {
-                let req_id = crate::logs::request_id();
-                let (verified, scope) = std::thread::scope(|s| {
-                    let v = s.spawn(|| {
-                        crate::logs::scoped(req_id, || {
-                            source::verify_observed(&task.checkout, &manifest, Some(&observed))
-                        })
-                    });
-                    let scope = crate::packages::plan(task, &source_dir);
-                    (v.join().unwrap(), scope)
-                });
-                verified?;
-                scope
-            } else {
-                crate::packages::plan(task, &source_dir)
-            };
-            if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
+    let (target, dir, manifest, scope, branch, captured_changed_files, observed) = match input {
+        RefreshInput::Materialized(mat_res) => {
+            let mat = (*mat_res)?;
+            if mat.target.is_some() && task.input_scope.is_some() && task.input_scope != mat.scope {
                 return Err(anyhow::anyhow!(
                     "Server preview scope changed. Check dependencies or reopen with options.fullProject."
                 )
                 .context(InterruptedRefresh));
             }
-            ensure!(
-                manifest != *prev_manifest || branch != task.branch,
-                "Source edit was reverted. Retry."
-            );
-            let changed_files = json!(prev_manifest.diff_files(&manifest));
-            (manifest, scope, branch, changed_files, Some(observed))
+            (
+                mat.target,
+                mat.dir,
+                mat.manifest,
+                mat.scope,
+                mat.branch,
+                mat.changed_files,
+                Some(mat.observed),
+            )
         }
         RefreshInput::Legacy => {
+            let target =
+                crate::offload::target(&store.home, &task.checkout).context(InterruptedRefresh)?;
+            let dir = store.root(task).join(&next[0].id);
+            fs::create_dir(&dir)?;
+            let source_dir = dir.join("source");
             let manifest = source::capture(&task.checkout, &source_dir)?;
             let scope = crate::packages::plan(task, &source_dir);
             if target.is_some() && task.input_scope.is_some() && task.input_scope != scope {
@@ -729,6 +826,8 @@ fn rebuild(
                 "Source edit was reverted. Retry."
             );
             (
+                target,
+                dir,
                 manifest,
                 scope,
                 branch,
@@ -769,6 +868,33 @@ fn rebuild(
         let fatal: Mutex<Option<anyhow::Error>> = Mutex::new(None);
         let request_id = crate::logs::request_id();
         let workers = queue.lock().unwrap().len().min(4);
+        let run_worker = || {
+            loop {
+                let item = queue.lock().unwrap().pop_front();
+                let Some((idx, mut r)) = item else { break };
+                let result = if r.refreshed {
+                    match task.revision(r.previous_id.as_ref().unwrap()) {
+                        Ok(old) => replay(store, &staged, old, &r, &manifest)
+                            .and_then(|_| jobs.build_refresh(store, &staged, &mut r, None)),
+                        Err(e) => {
+                            let mut slot = fatal.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                } else if task.baseline {
+                    jobs.build_refresh(store, &staged, &mut r, None)
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = result {
+                    Jobs::record_failure(&mut r, task.execution == "container", &e);
+                }
+                results.lock().unwrap().push((idx, r));
+            }
+        };
         let manifest_write = std::thread::scope(|s| {
             let manifest_ref = &manifest;
             let manifest_tmp_ref = &manifest_tmp;
@@ -778,46 +904,14 @@ fn rebuild(
                 file.sync_all()?;
                 Ok(())
             });
-            for _ in 0..workers {
-                let queue = &queue;
-                let results = &results;
-                let fatal = &fatal;
-                let staged = &staged;
-                let manifest = &manifest;
+            for _ in 1..workers {
                 let request_id = request_id.clone();
+                let run_worker = &run_worker;
                 s.spawn(move || {
-                    crate::logs::scoped(request_id, || {
-                        loop {
-                            let item = queue.lock().unwrap().pop_front();
-                            let Some((idx, mut r)) = item else { break };
-                            let result = if r.refreshed {
-                                match task.revision(r.previous_id.as_ref().unwrap()) {
-                                    Ok(old) => {
-                                        replay(store, staged, old, &r, manifest).and_then(|_| {
-                                            jobs.build_refresh(store, staged, &mut r, None)
-                                        })
-                                    }
-                                    Err(e) => {
-                                        let mut slot = fatal.lock().unwrap();
-                                        if slot.is_none() {
-                                            *slot = Some(e);
-                                        }
-                                        return;
-                                    }
-                                }
-                            } else if task.baseline {
-                                jobs.build_refresh(store, staged, &mut r, None)
-                            } else {
-                                Ok(())
-                            };
-                            if let Err(e) = result {
-                                Jobs::record_failure(&mut r, task.execution == "container", &e);
-                            }
-                            results.lock().unwrap().push((idx, r));
-                        }
-                    });
+                    crate::logs::scoped(request_id, run_worker);
                 });
             }
+            run_worker();
             writer.join().unwrap()
         });
         if let Some(err) = fatal.into_inner().unwrap() {

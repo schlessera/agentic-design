@@ -176,7 +176,7 @@ pub fn reserve(
 }
 
 pub fn materialize(store: &Store, snapshot: &Task, ids: &[String]) -> Result<()> {
-    let mut tasks = Vec::new();
+    let mut groups: Vec<(PathBuf, Option<&crate::scope::Scope>, Vec<PathBuf>)> = Vec::new();
     for key in ids {
         let r = snapshot.revision(key)?;
         if r.status != RevisionStatus::Draft {
@@ -189,39 +189,55 @@ pub fn materialize(store: &Store, snapshot: &Task, ids: &[String]) -> Result<()>
         let base = snapshot.revision(r.parent.as_deref().context("Missing parent")?)?;
         let base_snapshot = store.snapshot(snapshot, base);
         let scope = r.working_copy.as_ref().and_then(|c| c.scope.as_ref());
-        tasks.push((dest, base_snapshot, scope));
+        if let Some((_, _, dests)) = groups
+            .iter_mut()
+            .find(|(b, s, _)| *b == base_snapshot && *s == scope)
+        {
+            dests.push(dest);
+        } else {
+            groups.push((base_snapshot, scope, vec![dest]));
+        }
     }
-    let materialize_one = |(dest, base_snapshot, scope): &(
-        PathBuf,
+    let materialize_group = |(base_snapshot, scope, dests): &(
         PathBuf,
         Option<&crate::scope::Scope>,
+        Vec<PathBuf>,
     )|
      -> Result<()> {
-        let dir = dest.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let temp = tempfile::tempdir_in(dir)?;
-        let staged = temp.path().join("source");
-        source::project(base_snapshot, &staged, *scope)?;
-        if let Err(e) = fs::rename(staged, dest)
-            && !dest.is_dir()
-        {
-            return Err(e.into());
+        let mut temps = Vec::with_capacity(dests.len());
+        let mut staged = Vec::with_capacity(dests.len());
+        for dest in dests {
+            let dir = dest.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let temp = tempfile::tempdir_in(dir)?;
+            staged.push(temp.path().join("source"));
+            temps.push(temp);
         }
+        let staged_refs: Vec<&std::path::Path> = staged.iter().map(PathBuf::as_path).collect();
+        source::project_many(base_snapshot, &staged_refs, *scope)?;
+        for (src, dest) in staged.into_iter().zip(dests.iter()) {
+            if let Err(e) = fs::rename(src, dest)
+                && !dest.is_dir()
+            {
+                return Err(e.into());
+            }
+        }
+        drop(temps);
         Ok(())
     };
-    if tasks.len() <= 1 {
-        for item in &tasks {
-            materialize_one(item)?;
+    if groups.len() <= 1 {
+        for group in &groups {
+            materialize_group(group)?;
         }
         return Ok(());
     }
     let req_id = crate::logs::request_id();
     let results: Vec<Result<()>> = std::thread::scope(|s| {
-        let handles: Vec<_> = tasks
+        let handles: Vec<_> = groups
             .iter()
-            .map(|item| {
+            .map(|group| {
                 let req = req_id.clone();
-                s.spawn(move || crate::logs::scoped(req, || materialize_one(item)))
+                s.spawn(move || crate::logs::scoped(req, || materialize_group(group)))
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()

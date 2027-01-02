@@ -84,6 +84,7 @@ export type StorybookDirectState = {
   storyIndexGeneratorCtor?: any
   builderCache: Map<string, any>
   frameworkPresetCache: Map<string, any>
+  builderPresetSkippable?: Map<string, boolean>
 }
 
 export type WarmState = {
@@ -327,6 +328,7 @@ const SB_INTERNAL_DROP_PLUGINS = new Set([
   'storybook:optimize-deps-plugin',
   'design-vendor-observe',
   'design-vendor-external',
+  'design-sb-prebuilt-runtime',
   'design-sb-outdir',
   'design-sb-preload',
 ])
@@ -725,6 +727,7 @@ async function emptyDir(dir: string): Promise<void> {
 function extractVendorStaticGraph(
   outputs: any[],
   files: string[],
+  preloadDynamicMatch?: RegExp,
 ): { preloadFiles: string[]; staticDeps: Record<string, string[]> } {
   const fileSet = new Set(files)
   const chunkByFile = new Map<string, { isEntry: boolean; imports: string[]; dynamicImports: string[] }>()
@@ -763,7 +766,7 @@ function extractVendorStaticGraph(
   const stack: string[] = []
   for (const [fileName, info] of chunkByFile) {
     if (info.imports.length) staticDeps[fileName] = info.imports
-    if (info.isEntry) stack.push(fileName)
+    if (info.isEntry || (preloadDynamicMatch && preloadDynamicMatch.test(fileName))) stack.push(fileName)
   }
 
   // Only include chunks reachable via static imports from entry chunks;
@@ -930,7 +933,7 @@ export function createGraphVendorObservePlugin(
     return ok
   }
   const isBuiltinViteHelper = (id: string) =>
-    id === '\0vite/preload-helper.js' || id === '\0commonjsHelpers.js'
+    id === '\0vite/preload-helper.js' || id === '\0commonjsHelpers.js' || id.startsWith(SB_RUNTIME_PREFIX)
 
   const resolveHandler = async function (this: any, source: string, importer?: string, options?: any) {
     if (!importer || source.startsWith('\0') || source.includes('?') || NON_JS_ASSET_EXT.test(source)) return null
@@ -1204,6 +1207,7 @@ export async function prebundleGraphVendor(
     resolve?: Record<string, any>
     extraPlugins?: any[]
     staticCssFiles?: string[]
+    preloadDynamicMatch?: RegExp
     vendorRoot: string
     key: string
     frontier: ObservedGraphEntry[]
@@ -1318,7 +1322,7 @@ export async function prebundleGraphVendor(
       opts.onDisable(opts.key)
       return
     }
-    const { preloadFiles, staticDeps } = extractVendorStaticGraph(outputs, files)
+    const { preloadFiles, staticDeps } = extractVendorStaticGraph(outputs, files, opts.preloadDynamicMatch)
     let cssFile: string | undefined
     let assetFiles: string[] | undefined
     if (opts.staticCssFiles?.length && opts.staticCssFiles.every(f => existsSync(f))) {
@@ -1709,44 +1713,926 @@ const SILENT_VITE_LOGGER = {
   hasWarned: false,
 }
 
-function createStorybookPreloadPlugin() {
+const SB_RUNTIME_PREFIX = '/__vendor/sb-runtime/'
+const SB_RUNTIME_CACHE_VERSION = 'sb-runtime-v4-'
+
+type PrebuiltStorybookRuntimeInfo = {
+  previewDir: string
+  runtimeAbs: string
+  runtimeAbsNorm: string
+  runtimeReal: string
+  runtimeRealNorm: string
+  relFiles: string[]
+  fingerprint: string
+  lazyTestChunks?: Map<string, string>
+}
+
+type ActiveStorybookRuntime = {
+  info: PrebuiltStorybookRuntimeInfo
+  mode: 'optimized' | 'prebuilt'
+  srcDir: string
+  relFiles: string[]
+}
+
+const prebuiltStorybookRuntimeCache = new Map<string, PrebuiltStorybookRuntimeInfo | false>()
+const optimizedStorybookRuntimeCache = new Map<string, { dir: string; files: string[] }>()
+const sbRuntimePrebundleInflight = new Map<string, Promise<void>>()
+
+const REGEX_PREV_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'in', 'of', 'typeof', 'void', 'delete',
+  'else', 'do', 'yield', 'await', 'new', 'instanceof', 'export', 'default',
+])
+
+function isIdentStartCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36
+}
+
+function isIdentPartCode(c: number): boolean {
+  return isIdentStartCode(c) || (c >= 48 && c <= 57)
+}
+
+function readQuotedString(code: string, start: number): { value: string; end: number } | undefined {
+  const quote = code.charCodeAt(start)
+  if (quote !== 34 && quote !== 39) return undefined
+  let i = start + 1
+  const len = code.length
+  let hasEscape = false
+  while (i < len) {
+    const c = code.charCodeAt(i)
+    if (c === 92) {
+      if (i + 1 >= len) return undefined
+      hasEscape = true
+      i += 2
+      continue
+    }
+    if (c === quote) {
+      if (!hasEscape) return { value: code.slice(start + 1, i), end: i + 1 }
+      let out = ''
+      let j = start + 1
+      while (j < i) {
+        if (code.charCodeAt(j) === 92) { out += code[j + 1]; j += 2 }
+        else { out += code[j]; j++ }
+      }
+      return { value: out, end: i + 1 }
+    }
+    if (c === 10 || c === 13) return undefined
+    i++
+  }
+  return undefined
+}
+
+function skipWsAndComments(code: string, i: number): number {
+  const len = code.length
+  while (i < len) {
+    const c = code.charCodeAt(i)
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 0xfeff) {
+      i++
+      continue
+    }
+    if (c === 47) {
+      const next = code.charCodeAt(i + 1)
+      if (next === 47) {
+        const nl = code.indexOf('\n', i + 2)
+        i = nl === -1 ? len : nl + 1
+        continue
+      }
+      if (next === 42) {
+        const end = code.indexOf('*/', i + 2)
+        i = end === -1 ? len : end + 2
+        continue
+      }
+    }
+    break
+  }
+  return i
+}
+
+function scanModuleSpecifiers(code: string): { staticSpecs: string[]; dynamicSpecs: string[] } | undefined {
+  const staticSpecs: string[] = []
+  const dynamicSpecs: string[] = []
+  const templateBraceDepths: number[] = []
+  let braceDepth = 0
+  let prevCanStartRegex = true
+  let prevWasDot = false
+  let i = 0
+  const len = code.length
+
+  while (i < len) {
+    const c = code.charCodeAt(i)
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 0xfeff) {
+      i++
+      continue
+    }
+    if (c === 47) {
+      const next = code.charCodeAt(i + 1)
+      if (next === 47) {
+        const nl = code.indexOf('\n', i + 2)
+        i = nl === -1 ? len : nl + 1
+        continue
+      }
+      if (next === 42) {
+        const end = code.indexOf('*/', i + 2)
+        i = end === -1 ? len : end + 2
+        continue
+      }
+      if (prevCanStartRegex) {
+        i++
+        let inClass = false
+        while (i < len) {
+          const rc = code.charCodeAt(i)
+          if (rc === 92) { i += 2; continue }
+          if (rc === 91) { inClass = true; i++; continue }
+          if (rc === 93) { inClass = false; i++; continue }
+          if (rc === 47 && !inClass) { i++; break }
+          if (rc === 10 || rc === 13) break
+          i++
+        }
+        while (i < len && isIdentPartCode(code.charCodeAt(i))) i++
+        prevCanStartRegex = false
+        prevWasDot = false
+        continue
+      }
+      prevCanStartRegex = true
+      prevWasDot = false
+      i++
+      continue
+    }
+    if (c === 34 || c === 39) {
+      const str = readQuotedString(code, i)
+      if (!str) return undefined
+      i = str.end
+      prevCanStartRegex = false
+      prevWasDot = false
+      continue
+    }
+    if (c === 96) {
+      i++
+      let enteredExpr = false
+      while (i < len) {
+        const tc = code.charCodeAt(i)
+        if (tc === 92) { i += 2; continue }
+        if (tc === 96) { i++; break }
+        if (tc === 36 && code.charCodeAt(i + 1) === 123) {
+          templateBraceDepths.push(braceDepth)
+          braceDepth++
+          i += 2
+          enteredExpr = true
+          break
+        }
+        i++
+      }
+      prevCanStartRegex = enteredExpr
+      prevWasDot = false
+      continue
+    }
+    if (c === 123) {
+      braceDepth++
+      prevCanStartRegex = true
+      prevWasDot = false
+      i++
+      continue
+    }
+    if (c === 125) {
+      braceDepth = Math.max(0, braceDepth - 1)
+      i++
+      if (templateBraceDepths.length && templateBraceDepths[templateBraceDepths.length - 1] === braceDepth) {
+        templateBraceDepths.pop()
+        let enteredExpr = false
+        while (i < len) {
+          const tc = code.charCodeAt(i)
+          if (tc === 92) { i += 2; continue }
+          if (tc === 96) { i++; break }
+          if (tc === 36 && code.charCodeAt(i + 1) === 123) {
+            templateBraceDepths.push(braceDepth)
+            braceDepth++
+            i += 2
+            enteredExpr = true
+            break
+          }
+          i++
+        }
+        prevCanStartRegex = enteredExpr
+        prevWasDot = false
+        continue
+      }
+      prevCanStartRegex = false
+      prevWasDot = false
+      continue
+    }
+    if (isIdentStartCode(c)) {
+      const start = i
+      i++
+      while (i < len && isIdentPartCode(code.charCodeAt(i))) i++
+      const wordLen = i - start
+      // Fast filter: only slice when length/first-char can match import, export, or a regex-prefix keyword.
+      if (!prevWasDot && wordLen === 6 && c === 105 && code.startsWith('import', start)) {
+        const next = skipWsAndComments(code, i)
+        const nc = code.charCodeAt(next)
+        if (nc === 40) {
+          const argPos = skipWsAndComments(code, next + 1)
+          const dynStr = readQuotedString(code, argPos)
+          if (dynStr) dynamicSpecs.push(dynStr.value)
+        } else if (braceDepth === 0 && nc !== 46) {
+          const directStr = readQuotedString(code, next)
+          if (directStr) {
+            staticSpecs.push(directStr.value)
+            i = directStr.end
+            prevCanStartRegex = false
+            prevWasDot = false
+            continue
+          }
+          let j = next
+          let clauseDepth = 0
+          let found = false
+          while (j < len) {
+            j = skipWsAndComments(code, j)
+            if (j >= len) break
+            const jc = code.charCodeAt(j)
+            if (jc === 59) break
+            if (jc === 123) { clauseDepth++; j++; continue }
+            if (jc === 125) { clauseDepth = Math.max(0, clauseDepth - 1); j++; continue }
+            if (clauseDepth === 0 && isIdentStartCode(jc)) {
+              const ws = j
+              j++
+              while (j < len && isIdentPartCode(code.charCodeAt(j))) j++
+              if (j - ws === 4 && jc === 102 && code.startsWith('from', ws)) {
+                const sp = skipWsAndComments(code, j)
+                const spec = readQuotedString(code, sp)
+                if (spec) {
+                  staticSpecs.push(spec.value)
+                  i = spec.end
+                  found = true
+                }
+                break
+              }
+              continue
+            }
+            j++
+          }
+          if (found) {
+            prevCanStartRegex = false
+            prevWasDot = false
+            continue
+          }
+        }
+        prevCanStartRegex = false
+        prevWasDot = false
+        continue
+      }
+      if (!prevWasDot && braceDepth === 0 && wordLen === 6 && c === 101 && code.startsWith('export', start)) {
+        const next = skipWsAndComments(code, i)
+        const nc = code.charCodeAt(next)
+        if (nc === 42 || nc === 123) {
+          let j = next
+          if (nc === 123) {
+            j++
+            while (j < len) {
+              j = skipWsAndComments(code, j)
+              if (j >= len) break
+              const jc = code.charCodeAt(j)
+              if (jc === 34 || jc === 39) {
+                const s = readQuotedString(code, j)
+                if (!s) break
+                j = s.end
+                continue
+              }
+              if (jc === 125) { j++; break }
+              j++
+            }
+          } else {
+            j++
+            const afterStar = skipWsAndComments(code, j)
+            if (code.startsWith('as', afterStar) && !isIdentPartCode(code.charCodeAt(afterStar + 2))) {
+              j = skipWsAndComments(code, afterStar + 2)
+              const jc = code.charCodeAt(j)
+              if (jc === 34 || jc === 39) {
+                const s = readQuotedString(code, j)
+                if (s) j = s.end
+              } else {
+                while (j < len && isIdentPartCode(code.charCodeAt(j))) j++
+              }
+            }
+          }
+          j = skipWsAndComments(code, j)
+          if (code.startsWith('from', j) && !isIdentPartCode(code.charCodeAt(j + 4))) {
+            const sp = skipWsAndComments(code, j + 4)
+            const spec = readQuotedString(code, sp)
+            if (spec) {
+              staticSpecs.push(spec.value)
+              i = spec.end
+              prevCanStartRegex = false
+              prevWasDot = false
+              continue
+            }
+          }
+        }
+        prevCanStartRegex = true
+        prevWasDot = false
+        continue
+      }
+      prevCanStartRegex = wordLen >= 2 && wordLen <= 10 && REGEX_PREV_KEYWORDS.has(code.slice(start, i))
+      prevWasDot = false
+      continue
+    }
+    prevWasDot = c === 46
+    // Punctuators after which `/` begins a regex literal: ( [ { : ; , = ! ? & | + - * % ~ ^ < >
+    prevCanStartRegex =
+      c === 40 || c === 91 || c === 58 || c === 59 || c === 44 || c === 61 ||
+      c === 33 || c === 63 || c === 38 || c === 124 || c === 43 || c === 45 ||
+      c === 42 || c === 37 || c === 126 || c === 94 || c === 60 || c === 62
+    i++
+  }
+  return { staticSpecs, dynamicSpecs }
+}
+
+function replaceExactOnce(src: string, target: string, replacement: string): string | undefined {
+  const idx = src.indexOf(target)
+  if (idx === -1 || src.indexOf(target, idx + 1) !== -1) return undefined
+  return src.slice(0, idx) + replacement + src.slice(idx + target.length)
+}
+
+// Defer Storybook 11's eager `init_test()` (testing-library/dom, aria-query,
+// html-entities, user-event, vitest/expect, chai — ~900 KB unminified) until a
+// story actually runs a `play` function, wraps an action spy, or accesses
+// `storybook/test` / `context.canvas` / `context.userEvent`.
+// Strictly verified: every anchor must match exactly once across the inspected
+// chunks, otherwise falls back to the unmodified runtime with zero changes.
+function detectLazyTestPatches(fileContents: Map<string, string>): Map<string, string> | undefined {
+  let mainRel: string | undefined
+  let loadersRel: string | undefined
+  let testRel: string | undefined
+
+  for (const [rel, code] of fileContents) {
+    if (!mainRel && code.includes('globalsNameReferenceMap = {') && code.includes('"storybook/test": test_exports,')) {
+      mainRel = rel
+    }
+    if (!loadersRel && code.includes('var init_loaders = __esmMin((() => {\n\tinit_test();')) {
+      loadersRel = rel
+    }
+    if (!testRel && code.includes('var init_preview = __esmMin((() => {\n\tinit_csf();\n\tinit_instrumenter();\n\tinit_test();')) {
+      testRel = rel
+    }
+  }
+  if (!mainRel || !loadersRel || !testRel) return undefined
+
+  let mainCode: string | undefined = fileContents.get(mainRel)!
+  mainCode = replaceExactOnce(mainCode, '\tinit_test();\n\tglobalsNameValueMap = {', '\tglobalsNameValueMap = {')
+  if (!mainCode) return undefined
+  mainCode = replaceExactOnce(mainCode, '"storybook/test": test_exports,', '"storybook/test": null,')
+  if (!mainCode) return undefined
+  mainCode = replaceExactOnce(
+    mainCode,
+    'globalThis[globalsNameReferenceMap[key]] = globalsNameValueMap[key];',
+    `if (key === "storybook/test") {\n` +
+    `\t\t\tlet __resolvedTest = false;\n` +
+    `\t\t\tconst __resolveTest = () => {\n` +
+    `\t\t\t\tif (!__resolvedTest) {\n` +
+    `\t\t\t\t\t__resolvedTest = true;\n` +
+    `\t\t\t\t\tinit_test();\n` +
+    `\t\t\t\t\tObject.defineProperty(globalThis, globalsNameReferenceMap[key], { value: test_exports, writable: true, configurable: true, enumerable: true });\n` +
+    `\t\t\t\t}\n` +
+    `\t\t\t\treturn test_exports;\n` +
+    `\t\t\t};\n` +
+    `\t\t\tconst __lazyConfigure = (...args) => {\n` +
+    `\t\t\t\tif (__resolvedTest || globalThis.__sbTestReady) return __resolveTest().configure(...args);\n` +
+    `\t\t\t\t(globalThis.__sbPendingTestCfg ??= []).push(args);\n` +
+    `\t\t\t};\n` +
+    `\t\t\tglobalThis[globalsNameReferenceMap[key]] = new Proxy({}, {\n` +
+    `\t\t\t\tget(_t, prop) {\n` +
+    `\t\t\t\t\tif (prop === "configure" && !__resolvedTest && !globalThis.__sbTestReady) return __lazyConfigure;\n` +
+    `\t\t\t\t\treturn Reflect.get(__resolveTest(), prop);\n` +
+    `\t\t\t\t},\n` +
+    `\t\t\t\thas(_t, prop) { return prop === "configure" ? true : Reflect.has(__resolveTest(), prop); },\n` +
+    `\t\t\t\townKeys() { return Reflect.ownKeys(__resolveTest()); },\n` +
+    `\t\t\t\tgetOwnPropertyDescriptor(_t, prop) { return Reflect.getOwnPropertyDescriptor(__resolveTest(), prop); },\n` +
+    `\t\t\t});\n` +
+    `\t\t\tif (!("__STORYBOOK_CREATE_MOCK_INSTANCE__" in globalThis)) {\n` +
+    `\t\t\t\tObject.defineProperty(globalThis, "__STORYBOOK_CREATE_MOCK_INSTANCE__", {\n` +
+    `\t\t\t\t\tconfigurable: true, enumerable: true,\n` +
+    `\t\t\t\t\tget() { delete globalThis.__STORYBOOK_CREATE_MOCK_INSTANCE__; init_test(); return globalThis.__STORYBOOK_CREATE_MOCK_INSTANCE__; },\n` +
+    `\t\t\t\t\tset(v) { Object.defineProperty(globalThis, "__STORYBOOK_CREATE_MOCK_INSTANCE__", { value: v, writable: true, configurable: true, enumerable: true }); }\n` +
+    `\t\t\t\t});\n` +
+    `\t\t\t}\n` +
+    `\t\t} else { globalThis[globalsNameReferenceMap[key]] = globalsNameValueMap[key]; }`,
+  )
+  if (!mainCode) return undefined
+
+  const loadersCode = replaceExactOnce(
+    fileContents.get(loadersRel)!,
+    'var init_loaders = __esmMin((() => {\n\tinit_test();',
+    'var init_loaders = __esmMin((() => {',
+  )
+  if (!loadersCode) return undefined
+
+  let testCode: string | undefined = fileContents.get(testRel)!
+  testCode = replaceExactOnce(
+    testCode,
+    'function onMockCall(callback) {\n\tlisteners.add(callback);\n\treturn () => void listeners.delete(callback);\n}',
+    `var __pendingMockListeners = new Set();\n` +
+    `function onMockCall(callback) {\n` +
+    `\tif (!listeners) { __pendingMockListeners.add(callback); return () => void __pendingMockListeners.delete(callback); }\n` +
+    `\tlisteners.add(callback);\n` +
+    `\treturn () => void listeners.delete(callback);\n` +
+    `}`,
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'listeners = /* @__PURE__ */ new Set();',
+    'listeners = /* @__PURE__ */ new Set(__pendingMockListeners); __pendingMockListeners.clear();',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'var init_test = __esmMin((() => {',
+    'var __testInited = false;\nvar init_test = __esmMin((() => {\n\t__testInited = true;',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    '\tsb = { mock: () => {} };\n}));',
+    '\tsb = { mock: () => {} };\n\tglobalThis.__sbTestReady = true;\n\tif (globalThis.__sbPendingTestCfg?.length) {\n\t\tfor (const a of globalThis.__sbPendingTestCfg.splice(0)) configure(...a);\n\t}\n}));',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'var init_preview = __esmMin((() => {\n\tinit_csf();\n\tinit_instrumenter();\n\tinit_test();',
+    'var init_preview = __esmMin((() => {\n\tinit_csf();\n\tinit_instrumenter();',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'resetAllMocksLoader = ({ parameters }) => {',
+    'resetAllMocksLoader = ({ parameters }) => {\n\t\tif (!__testInited) return;',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'if (isMockFunction(value)) {',
+    'if (__testInited && isMockFunction(value)) {',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'const mock = fn(value);',
+    'init_test(); const mock = fn(value);',
+  )
+  if (!testCode) return undefined
+  testCode = replaceExactOnce(
+    testCode,
+    'enhanceContext = async (context) => {',
+    `enhanceContext = async (context) => {\n` +
+    `\t\tif (!context.playFunction && !__testInited) {\n` +
+    `\t\t\tif (globalThis.HTMLElement && context.canvasElement instanceof globalThis.HTMLElement) {\n` +
+    `\t\t\t\tlet __c;\n` +
+    `\t\t\t\tconst __getC = () => (__c ?? (init_test(), __c = within(context.canvasElement)));\n` +
+    `\t\t\t\tcontext.canvas = new Proxy({}, {\n` +
+    `\t\t\t\t\tget(_t, p) { const r = __getC(); const v = Reflect.get(r, p, r); return typeof v === "function" ? v.bind(r) : v; },\n` +
+    `\t\t\t\t\thas(_t, p) { return Reflect.has(__getC(), p); },\n` +
+    `\t\t\t\t\townKeys() { return Reflect.ownKeys(__getC()); },\n` +
+    `\t\t\t\t\tgetOwnPropertyDescriptor(_t, p) { return Reflect.getOwnPropertyDescriptor(__getC(), p); },\n` +
+    `\t\t\t\t});\n` +
+    `\t\t\t}\n` +
+    `\t\t\tlet __u;\n` +
+    `\t\t\tconst __getU = () => (__u ?? (init_test(), __u = instrument({ userEvent: uninstrumentedUserEvent.setup() }, { intercept: true, getKeys: (obj) => Object.keys(obj).filter((key) => key !== "eventWrapper") }).userEvent));\n` +
+    `\t\t\tcontext.userEvent = new Proxy({}, {\n` +
+    `\t\t\t\tget(_t, p) { const r = __getU(); const v = Reflect.get(r, p, r); return typeof v === "function" ? v.bind(r) : v; },\n` +
+    `\t\t\t\thas(_t, p) { return Reflect.has(__getU(), p); },\n` +
+    `\t\t\t\townKeys() { return Reflect.ownKeys(__getU()); },\n` +
+    `\t\t\t\tgetOwnPropertyDescriptor(_t, p) { return Reflect.getOwnPropertyDescriptor(__getU(), p); },\n` +
+    `\t\t\t});\n` +
+    `\t\t\treturn;\n` +
+    `\t\t}\n` +
+    `\t\tinit_test();`,
+  )
+  if (!testCode) return undefined
+
+  return new Map<string, string>([
+    [mainRel, mainCode],
+    [loadersRel, loadersCode],
+    [testRel, testCode],
+  ])
+}
+
+function inspectPrebuiltStorybookRuntime(previewDir: string): PrebuiltStorybookRuntimeInfo | undefined {
+  const resolvedDir = resolvePath(previewDir)
+  const cached = prebuiltStorybookRuntimeCache.get(resolvedDir)
+  if (cached !== undefined) return cached || undefined
+
+  try {
+    const runtimeAbs = join(resolvedDir, 'runtime.js')
+    if (!existsSync(runtimeAbs) || !statSync(runtimeAbs).isFile()) {
+      prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+      return undefined
+    }
+    const runtimeReal = realpathSync(runtimeAbs)
+    const dirPrefix = resolvedDir.replaceAll('\\', '/') + '/'
+    const visited = new Set<string>()
+    const fileContents = new Map<string, string>()
+    const queue = ['runtime.js']
+
+    while (queue.length) {
+      const rel = queue.pop()!
+      if (visited.has(rel)) continue
+      const full = resolvePath(resolvedDir, rel)
+      const fullNorm = full.replaceAll('\\', '/')
+      if (!fullNorm.startsWith(dirPrefix) || !existsSync(full) || !statSync(full).isFile()) {
+        prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+        return undefined
+      }
+      visited.add(rel)
+      const code = readFileSync(full, 'utf8')
+      if (/\bprocess\.env\.NODE_ENV\b/.test(code)) {
+        prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+        return undefined
+      }
+      const scanned = scanModuleSpecifiers(code)
+      if (!scanned) {
+        prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+        return undefined
+      }
+      for (const spec of scanned.dynamicSpecs) {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) {
+          prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+          return undefined
+        }
+      }
+      for (const spec of scanned.staticSpecs) {
+        if (!spec.startsWith('./') && !spec.startsWith('../')) {
+          prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+          return undefined
+        }
+        const targetAbs = resolvePath(dirname(full), spec)
+        const targetNorm = targetAbs.replaceAll('\\', '/')
+        if (!targetNorm.startsWith(dirPrefix)) {
+          prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+          return undefined
+        }
+        const targetRel = relative(resolvedDir, targetAbs).replaceAll('\\', '/')
+        if (!visited.has(targetRel)) queue.push(targetRel)
+      }
+      fileContents.set(rel, code)
+    }
+
+    const relFiles = ['runtime.js', ...[...visited].filter(f => f !== 'runtime.js').sort()]
+    const lazyTestChunks = detectLazyTestPatches(fileContents)
+    const hash = createHash('sha256')
+    hash.update(SB_RUNTIME_CACHE_VERSION + (lazyTestChunks ? 'lazy1' : 'raw') + '\0')
+    for (const rel of relFiles) {
+      hash.update(rel + '\0')
+      hash.update(fileContents.get(rel)!)
+      hash.update('\0')
+    }
+    const info: PrebuiltStorybookRuntimeInfo = {
+      previewDir: resolvedDir,
+      runtimeAbs,
+      runtimeAbsNorm: runtimeAbs.replaceAll('\\', '/'),
+      runtimeReal,
+      runtimeRealNorm: runtimeReal.replaceAll('\\', '/'),
+      relFiles,
+      fingerprint: hash.digest('hex').slice(0, 20),
+      ...(lazyTestChunks ? { lazyTestChunks } : {}),
+    }
+    prebuiltStorybookRuntimeCache.set(resolvedDir, info)
+    return info
+  } catch {
+    prebuiltStorybookRuntimeCache.set(resolvedDir, false)
+    return undefined
+  }
+}
+
+function loadOptimizedStorybookRuntimeFromDisk(
+  vendorRoot: string,
+  fingerprint: string,
+): { dir: string; files: string[] } | undefined {
+  const cacheId = vendorRoot + '\0' + fingerprint
+  const mem = optimizedStorybookRuntimeCache.get(cacheId)
+  if (mem) {
+    if (existsSync(join(mem.dir, '.ready'))) return mem
+    optimizedStorybookRuntimeCache.delete(cacheId)
+  }
+  const dir = join(vendorRoot, SB_RUNTIME_CACHE_VERSION + fingerprint)
+  const ready = join(dir, '.ready')
+  const manifestPath = join(dir, 'manifest.json')
+  if (!existsSync(ready) || !existsSync(manifestPath)) return undefined
+  try {
+    const parsed = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    if (!parsed || !Array.isArray(parsed.files) || !parsed.files.includes('runtime.js')) return undefined
+    for (const f of parsed.files) {
+      if (typeof f !== 'string' || !existsSync(join(dir, f))) return undefined
+    }
+    const now = new Date()
+    void utimes(dir, now, now).catch(() => {})
+    const entry = { dir, files: parsed.files }
+    optimizedStorybookRuntimeCache.set(cacheId, entry)
+    return entry
+  } catch {
+    return undefined
+  }
+}
+
+function resolveActiveStorybookRuntime(
+  coreLoc: StorybookCoreLoc,
+  vendorRoot?: string,
+): ActiveStorybookRuntime | undefined {
+  const info = inspectPrebuiltStorybookRuntime(join(coreLoc.pkgDir, 'dist/preview'))
+  if (!info) return undefined
+  if (vendorRoot) {
+    const optimized = loadOptimizedStorybookRuntimeFromDisk(vendorRoot, info.fingerprint)
+    if (optimized) {
+      return { info, mode: 'optimized', srcDir: optimized.dir, relFiles: optimized.files }
+    }
+  }
+  return { info, mode: 'prebuilt', srcDir: info.previewDir, relFiles: info.relFiles }
+}
+
+async function copyPrebuiltStorybookRuntime(
+  runtime: ActiveStorybookRuntime,
+  output: string,
+): Promise<void> {
+  const dstDir = join(output, '__vendor', 'sb-runtime')
+  if (runtime.mode === 'optimized' || !runtime.info.lazyTestChunks?.size) {
+    await linkOrCopyFiles(runtime.srcDir, dstDir, runtime.relFiles)
+    return
+  }
+  const patched = runtime.info.lazyTestChunks
+  const dirs = new Set<string>([dstDir])
+  for (const rel of runtime.relFiles) dirs.add(dirname(join(dstDir, rel)))
+  await Promise.all([...dirs].map(dir => mkdir(dir, { recursive: true })))
+  await Promise.all(runtime.relFiles.map(async rel => {
+    const dst = join(dstDir, rel)
+    const patchedCode = patched.get(rel)
+    if (patchedCode !== undefined) {
+      await writeFile(dst, patchedCode)
+      return
+    }
+    const src = join(runtime.srcDir, rel)
+    try { await link(src, dst) }
+    catch (err: any) {
+      if (err?.code === 'EEXIST') return
+      await copyFile(src, dst)
+    }
+  }))
+}
+
+function createStorybookPrebuiltRuntimePlugin(runtime: ActiveStorybookRuntime, useHookFilter: boolean) {
+  const { info } = runtime
+  const target = { id: SB_RUNTIME_PREFIX + 'runtime.js', external: true as const }
+  const handler = (source: string) => {
+    if (
+      source === 'storybook/internal/preview/runtime' ||
+      source === info.runtimeAbs ||
+      source === info.runtimeReal
+    ) {
+      return target
+    }
+    const norm = source.includes('\\') ? source.replaceAll('\\', '/') : source
+    if (norm === info.runtimeAbsNorm || norm === info.runtimeRealNorm) {
+      return target
+    }
+    if (norm.endsWith('/storybook/dist/preview/runtime.js')) {
+      try {
+        if (realpathSync(source) === info.runtimeReal) return target
+      } catch {}
+    }
+    return null
+  }
+  return {
+    name: 'design-sb-prebuilt-runtime',
+    enforce: 'pre' as const,
+    resolveId: useHookFilter
+      ? { filter: { id: /preview[/\\]runtime(?:\.js)?$/ }, handler }
+      : handler,
+  }
+}
+
+function scheduleOptimizedStorybookRuntime(
+  viteMod: any,
+  info: PrebuiltStorybookRuntimeInfo,
+  vendorRoot: string,
+): void {
+  const cacheKey = SB_RUNTIME_CACHE_VERSION + info.fingerprint
+  if (loadOptimizedStorybookRuntimeFromDisk(vendorRoot, info.fingerprint)) return
+  const inflightKey = vendorRoot + '\0' + cacheKey
+  if (sbRuntimePrebundleInflight.has(inflightKey)) return
+
+  const task = (async () => {
+    await mkdir(vendorRoot, { recursive: true, mode: 0o700 })
+    const tmpDir = join(vendorRoot, '.tmp-sbrt-' + randomBytes(6).toString('hex'))
+    const finalDir = join(vendorRoot, cacheKey)
+    try {
+      // Fast path (Vite 8 / OXC): minify each prebuilt chunk in parallel in Rust
+      // (~50ms total, zero re-bundling!). Keeping the chunk split lets Chromium's V8
+      // script streamer parse all chunks in parallel across background threads.
+      if (typeof viteMod.minify === 'function') {
+        const dirs = new Set<string>([tmpDir])
+        for (const rel of info.relFiles) dirs.add(dirname(join(tmpDir, rel)))
+        await Promise.all([...dirs].map(dir => mkdir(dir, { recursive: true })))
+        let ok = true
+        await Promise.all(info.relFiles.map(async rel => {
+          const raw = info.lazyTestChunks?.get(rel) ?? await readFile(join(info.previewDir, rel), 'utf8')
+          const res = await viteMod.minify(rel, raw, { compress: true, mangle: true })
+          if (!res || typeof res.code !== 'string' || (Array.isArray(res.errors) && res.errors.length > 0)) {
+            ok = false
+            return
+          }
+          await writeFile(join(tmpDir, rel), res.code)
+        }))
+        if (!ok) {
+          await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+          return
+        }
+        await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({ files: info.relFiles }))
+        await writeFile(join(tmpDir, '.ready'), 'ok')
+        try {
+          await rename(tmpDir, finalDir)
+        } catch {
+          await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+        }
+        void evictVendorCache(vendorRoot, cacheKey)
+        return
+      }
+
+      const bundlerKey = viteMod.rolldownVersion ? 'rolldownOptions' : 'rollupOptions'
+      const patchedByAbs = new Map<string, string>()
+      if (info.lazyTestChunks) {
+        for (const [rel, code] of info.lazyTestChunks) {
+          const abs = resolvePath(info.previewDir, rel)
+          patchedByAbs.set(abs, code)
+          patchedByAbs.set(abs.replaceAll('\\', '/'), code)
+          try {
+            const real = realpathSync(abs)
+            patchedByAbs.set(real, code)
+            patchedByAbs.set(real.replaceAll('\\', '/'), code)
+          } catch {}
+        }
+      }
+      const plugins = patchedByAbs.size
+        ? [{
+            name: 'design-sb-runtime-lazy-test',
+            enforce: 'pre' as const,
+            load(id: string) {
+              return patchedByAbs.get(id) ?? patchedByAbs.get(id.replaceAll('\\', '/')) ?? null
+            },
+          }]
+        : []
+      await viteMod.build({
+        configFile: false,
+        root: info.previewDir,
+        base: './',
+        mode: 'production',
+        logLevel: 'silent',
+        publicDir: false,
+        plugins,
+        build: {
+          outDir: tmpDir,
+          emptyOutDir: true,
+          minify: true,
+          cssMinify: false,
+          sourcemap: false,
+          reportCompressedSize: false,
+          modulePreload: false,
+          cssCodeSplit: false,
+          [bundlerKey]: {
+            input: { runtime: info.runtimeAbs },
+            preserveEntrySignatures: 'allow-extension',
+            treeshake: true,
+            output: {
+              format: 'es',
+              entryFileNames: '[name].js',
+              chunkFileNames: '[name]-[hash].js',
+            },
+          },
+        },
+      })
+      const files = (await readdir(tmpDir)).filter(f => f.endsWith('.js')).sort()
+      if (!files.includes('runtime.js')) {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+        return
+      }
+      const ordered = ['runtime.js', ...files.filter(f => f !== 'runtime.js')]
+      await writeFile(join(tmpDir, 'manifest.json'), JSON.stringify({ files: ordered }))
+      await writeFile(join(tmpDir, '.ready'), 'ok')
+      try {
+        await rename(tmpDir, finalDir)
+      } catch {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+      }
+      void evictVendorCache(vendorRoot, cacheKey)
+    } catch {
+      await rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    }
+  })().finally(() => {
+    if (sbRuntimePrebundleInflight.get(inflightKey) === task) {
+      sbRuntimePrebundleInflight.delete(inflightKey)
+    }
+  })
+  sbRuntimePrebundleInflight.set(inflightKey, task)
+}
+
+function createStorybookPreloadPlugin(prebuiltRuntime?: ActiveStorybookRuntime) {
   return {
     name: 'design-sb-preload',
     enforce: 'post' as const,
     transformIndexHtml(_html: string, ctx?: { bundle?: Record<string, any> }) {
+      const tags: Array<{ tag: string; attrs: Record<string, string>; injectTo: 'head' | 'head-prepend' }> = [
+        // Start fetching ./index.json in parallel with JS module evaluation so
+        // PreviewWeb.getStoryIndexFromServer() resolves from cache immediately.
+        {
+          tag: 'link',
+          attrs: { rel: 'preload', href: './index.json', as: 'fetch', crossorigin: '' },
+          injectTo: 'head-prepend',
+        },
+      ]
+      if (prebuiltRuntime) {
+        for (const rel of prebuiltRuntime.relFiles) {
+          tags.push({
+            tag: 'link',
+            attrs: { rel: 'modulepreload', crossorigin: '', href: SB_RUNTIME_PREFIX + rel },
+            injectTo: 'head-prepend',
+          })
+        }
+      }
       const bundle = ctx?.bundle
-      if (!bundle) return []
-      const chunks: Array<{ fileName: string; isEntry: boolean; imports: string[]; size: number }> = []
-      const chunkMap = new Map<string, { fileName: string; isEntry: boolean; imports: string[]; size: number }>()
+      if (!bundle) return tags
+      type ChunkMeta = { fileName: string; isEntry: boolean; imports: string[]; dynamicImports: string[]; size: number }
+      const chunks: ChunkMeta[] = []
+      const chunkMap = new Map<string, ChunkMeta>()
       for (const item of Object.values(bundle)) {
         if (!item || item.type !== 'chunk' || typeof item.fileName !== 'string') continue
-        const entry = {
+        const entry: ChunkMeta = {
           fileName: item.fileName.replace(/^\.\//, ''),
           isEntry: Boolean(item.isEntry),
-          imports: Array.isArray(item.imports) ? item.imports : [],
+          imports: Array.isArray(item.imports) ? item.imports.map((i: string) => i.replace(/^\.\//, '')) : [],
+          dynamicImports: Array.isArray(item.dynamicImports) ? item.dynamicImports.map((i: string) => i.replace(/^\.\//, '')) : [],
           size: typeof item.code === 'string' ? item.code.length : 0,
         }
         chunks.push(entry)
         chunkMap.set(entry.fileName, entry)
       }
       const preload = new Set<string>()
-      for (const c of chunks) {
-        if (!c.isEntry) continue
-        for (const imp of c.imports) {
-          const norm = typeof imp === 'string' ? imp.replace(/^\.\//, '') : ''
-          if (norm && chunkMap.has(norm)) preload.add(norm)
+      const addStaticClosure = (rootName: string, target: Set<string>) => {
+        const stack = [rootName]
+        while (stack.length) {
+          const name = stack.pop()!
+          if (target.has(name)) continue
+          const meta = chunkMap.get(name)
+          if (!meta) continue
+          if (!meta.isEntry) target.add(name)
+          for (const imp of meta.imports) {
+            if (!target.has(imp) && chunkMap.has(imp)) stack.push(imp)
+          }
         }
       }
-      const nonEntry = chunks.filter(c => !c.isEntry && !preload.has(c.fileName))
-      const totalNonEntryBytes = nonEntry.reduce((sum, c) => sum + c.size, 0)
-      if (nonEntry.length <= 12 && totalNonEntryBytes <= 256 * 1024) {
-        for (const c of nonEntry) preload.add(c.fileName)
+      const entryAndStatic = new Set<string>()
+      const directDynamicRoots = new Set<string>()
+      for (const c of chunks) {
+        if (!c.isEntry) continue
+        entryAndStatic.add(c.fileName)
+        addStaticClosure(c.fileName, preload)
       }
-      return [...preload].sort().map(fileName => ({
-        tag: 'link',
-        attrs: { rel: 'modulepreload', crossorigin: '', href: './' + fileName },
-        injectTo: 'head' as const,
-      }))
+      for (const name of preload) entryAndStatic.add(name)
+      for (const name of entryAndStatic) {
+        const meta = chunkMap.get(name)
+        if (!meta) continue
+        for (const dyn of meta.dynamicImports) {
+          if (chunkMap.has(dyn) && !preload.has(dyn)) directDynamicRoots.add(dyn)
+        }
+      }
+      // React Storybook always dynamically imports `react-dom/client` via react-dom-shim;
+      // always preload react-dom chunks even on large catalogs.
+      for (const c of chunks) {
+        if (!c.isEntry && /(?:^|\/)react-dom/i.test(c.fileName)) {
+          addStaticClosure(c.fileName, preload)
+        }
+      }
+      // On small/medium catalogs, preload direct dynamic story chunks + their static deps
+      // (while leaving nested dynamic chunks such as sheet-presentation lazy).
+      if (directDynamicRoots.size > 0 && directDynamicRoots.size <= 8) {
+        const candidate = new Set<string>()
+        for (const rootName of directDynamicRoots) addStaticClosure(rootName, candidate)
+        let bytes = 0
+        for (const name of candidate) {
+          if (!preload.has(name)) bytes += chunkMap.get(name)?.size ?? 0
+        }
+        if (bytes <= 1_536 * 1024) {
+          for (const name of candidate) preload.add(name)
+        }
+      } else {
+        const nonEntry = chunks.filter(c => !c.isEntry && !preload.has(c.fileName))
+        const totalNonEntryBytes = nonEntry.reduce((sum, c) => sum + c.size, 0)
+        if (nonEntry.length <= 12 && totalNonEntryBytes <= 256 * 1024) {
+          for (const c of nonEntry) preload.add(c.fileName)
+        }
+      }
+      for (const fileName of [...preload].sort()) {
+        tags.push({
+          tag: 'link',
+          attrs: { rel: 'modulepreload', crossorigin: '', href: './' + fileName },
+          injectTo: 'head',
+        })
+      }
+      return tags
     },
   }
 }
@@ -1754,14 +2640,17 @@ function createStorybookPreloadPlugin() {
 type PreviewPresetRun = {
   root: string
   base: string
+  configDir?: string
   changes?: FileChanges
   stories?: string[]
   argTypes?: string
   webpack: boolean
   captureOnly?: boolean
+  prebuiltRuntime?: ActiveStorybookRuntime
   vendorEntry?: VendorCacheEntry
   observeState?: GraphObserveState
   capturedConfig?: Record<string, any>
+  onVitePublicDir?: (dir: string | undefined) => void
 }
 
 class CaptureConfigSentinel extends Error {
@@ -1832,6 +2721,15 @@ function previewPreset(run: PreviewPresetRun) {
           'process.env.NODE_ENV': JSON.stringify('production'),
         }
       }
+      if (run.onVitePublicDir && run.configDir) {
+        if (config.publicDir !== false && config.publicDir !== '') {
+          const projectRoot = resolvePath(run.configDir, '..')
+          const candidate = resolvePath(projectRoot, typeof config.publicDir === 'string' ? config.publicDir : 'public')
+          run.onVitePublicDir(existsSync(candidate) ? candidate : undefined)
+        } else {
+          run.onVitePublicDir(undefined)
+        }
+      }
       // Snapshot the clean Storybook Vite config before our per-build vendor plugins
       // or Storybook's post-viteFinal `enforce-build-options` plugin are attached.
       const cleanPlugins = filterPlugins(config.plugins, SB_INTERNAL_DROP_PLUGINS)
@@ -1846,18 +2744,21 @@ function previewPreset(run: PreviewPresetRun) {
       if (run.captureOnly) {
         throw new CaptureConfigSentinel()
       }
-      const preloadPlugin = createStorybookPreloadPlugin()
+      const runtimePlugins = run.prebuiltRuntime
+        ? [createStorybookPrebuiltRuntimePlugin(run.prebuiltRuntime, isRolldown)]
+        : []
+      const preloadPlugin = createStorybookPreloadPlugin(run.prebuiltRuntime)
       if (run.vendorEntry) {
         const externalPlugin = createVendorExternalPlugin(run.vendorEntry, '/__vendor/', run.root, run.base, {
           allowVirtualImporters: true,
           injectModulePreload: true,
         })
-        config.plugins = [externalPlugin, ...cleanPlugins, preloadPlugin]
+        config.plugins = [...runtimePlugins, externalPlugin, ...cleanPlugins, preloadPlugin]
       } else if (run.observeState) {
         const observePlugin = createGraphVendorObservePlugin(run.root, run.base, run.observeState, isRolldown)
-        config.plugins = [observePlugin, ...cleanPlugins, preloadPlugin]
+        config.plugins = [...runtimePlugins, observePlugin, ...cleanPlugins, preloadPlugin]
       } else {
-        config.plugins = [...cleanPlugins, preloadPlugin]
+        config.plugins = [...runtimePlugins, ...cleanPlugins, preloadPlugin]
       }
       return config
     },
@@ -2083,11 +2984,38 @@ async function copyStaticDirsDirect(
   }
 }
 
+const BUILDER_VITE_PRESET_ALLOWED_KEYS = new Set(['optimizeViteDeps', 'staticDirs', 'viteCorePlugins', 'default'])
+
+async function canSkipBuilderViteCorePreset(
+  direct: StorybookDirectState,
+  corePresets: any[] | undefined,
+): Promise<boolean> {
+  if (!Array.isArray(corePresets) || corePresets.length !== 1 || typeof corePresets[0] !== 'string') {
+    return false
+  }
+  const ref = corePresets[0]
+  const norm = normalizeFileOrPath(ref)
+  if (!/(?:^|[/\\])@storybook[/\\]builder-vite[/\\]dist[/\\]preset\.js$/.test(norm)) return false
+  direct.builderPresetSkippable ??= new Map()
+  const cached = direct.builderPresetSkippable.get(norm)
+  if (cached !== undefined) return cached
+  try {
+    const mod = await import(ref.startsWith('file://') ? ref : pathToFileURL(norm).href)
+    const keys = Object.keys(mod)
+    const ok = keys.length > 0 && keys.every(k => BUILDER_VITE_PRESET_ALLOWED_KEYS.has(k))
+    direct.builderPresetSkippable.set(norm, ok)
+    return ok
+  } catch {
+    direct.builderPresetSkippable.set(norm, false)
+    return false
+  }
+}
+
 // Fast direct Vite preview-only build that bypasses `buildStaticStandalone`:
 // - Never loads `@storybook/builder-manager` (saves ~98 ms!)
 // - Never loads the full `core-server/index.js` barrel or `common-preset.js`
-// - Avoids double `loadAllPresets`, open services, and duplicate root font copies
-// - Runs `previewBuilder.build`, `writeIndexJson`, `staticDirs`, and vendor hardlinks in parallel
+// - Avoids double `loadAllPresets`, duplicate `loadConfigFromFile`, open services, and duplicate root font copies
+// - Runs `previewBuilder.build`, `writeIndexJson`, `staticDirs`, runtime hardlinks, and vendor hardlinks in parallel
 // Returns `'ok'` when handled, `'fallback'` when an incompatible/non-Vite config should use `buildStaticStandalone`.
 async function buildStorybookPreviewDirect(opts: {
   coreLoc: StorybookCoreLoc
@@ -2101,12 +3029,13 @@ async function buildStorybookPreviewDirect(opts: {
   state?: WarmState
   useTempCore: boolean
   configOrDepsChanged: boolean
+  prebuiltRuntime?: ActiveStorybookRuntime
   vendorEntry?: VendorCacheEntry
   cachedIndex?: any
 }): Promise<'ok' | 'fallback'> {
   const {
     coreLoc, root, base, configDir, output, storiesKey, preset, sbPkg,
-    state, useTempCore, configOrDepsChanged, vendorEntry, cachedIndex,
+    state, useTempCore, configOrDepsChanged, prebuiltRuntime, vendorEntry, cachedIndex,
   } = opts
   const needIndexer = !preset.captureOnly || !cachedIndex
   const direct = await ensureStorybookDirectState(coreLoc, base, root, state, useTempCore, needIndexer)
@@ -2352,6 +3281,15 @@ async function buildStorybookPreviewDirect(opts: {
 
   const resolvedConfigDir = resolvePath(configDir)
   const resolvedOutputDir = resolvePath(output)
+  const skipBuilderCorePreset = await canSkipBuilderViteCorePreset(direct, previewBuilder.corePresets)
+  let resolveVitePublicDir!: (dir: string | undefined) => void
+  const vitePublicDirPromise = skipBuilderCorePreset && !preset.captureOnly
+    ? new Promise<string | undefined>(resolve => { resolveVitePublicDir = resolve })
+    : undefined
+  if (vitePublicDirPromise) {
+    preset.configDir = resolvedConfigDir
+    preset.onVitePublicDir = resolveVitePublicDir
+  }
   const channel = createNoopChannel()
   const baseOptions = {
     configDir: resolvedConfigDir,
@@ -2375,7 +3313,7 @@ async function buildStorybookPreviewDirect(opts: {
     presets = await common.loadAllPresets({
       corePresets: [
         previewCommonPreset,
-        ...(previewBuilder.corePresets || []),
+        ...(skipBuilderCorePreset ? [] : (previewBuilder.corePresets || [])),
         ...(resolvedRenderer ? [resolvedRenderer] : []),
         ...(frameworkPresetPath ? [frameworkPresetPath] : []),
       ],
@@ -2431,13 +3369,22 @@ async function buildStorybookPreviewDirect(opts: {
     if (appliedStaticDirs?.length) {
       await copyStaticDirsDirect(appliedStaticDirs, resolvedOutputDir, resolvedConfigDir, coreLoc.assetsBrowser, common)
     }
+    if (vitePublicDirPromise) {
+      const vitePublicDir = await vitePublicDirPromise
+      if (vitePublicDir) {
+        await copyStaticDirsDirect([{ from: vitePublicDir, to: '/' }], resolvedOutputDir, resolvedConfigDir, coreLoc.assetsBrowser, common)
+      }
+    }
   })()
   const vendorTask = vendorEntry ? copyVendorFiles(vendorEntry, resolvedOutputDir) : Promise.resolve()
+  const runtimeTask = prebuiltRuntime ? copyPrebuiltStorybookRuntime(prebuiltRuntime, resolvedOutputDir) : Promise.resolve()
   const previewTask = previewBuilder.build({
     startTime: process.hrtime(),
     options: fullOptions,
+  }).finally(() => {
+    if (vitePublicDirPromise) resolveVitePublicDir(undefined)
   })
-  await Promise.all([previewTask, writeIndexTask, staticTask, vendorTask])
+  await Promise.all([previewTask, writeIndexTask, staticTask, vendorTask, runtimeTask])
   return 'ok'
 }
 
@@ -2550,7 +3497,7 @@ function computeStorybookVendorKey(
     ...listConfigFiles(configDir).map(p => ({ path: p, label: 'CFG:' + basename(p) })),
   ]
   const extraTag = useTempCore ? 'temp' : relative(base, configDir).replaceAll('\\', '/')
-  return computeVendorKey('sb-vendor-v5', root, base, viteVersion, extraFiles, extraTag)
+  return computeVendorKey('sb-vendor-v6', root, base, viteVersion, extraFiles, extraTag)
 }
 
 export async function buildStorybookFast(
@@ -2598,7 +3545,10 @@ export async function buildStorybookFast(
   }
 
   const allowVendor = Boolean(state && viteEntry)
+  const hasPersistentCache = Boolean(opts.cacheDir) || (basename(root) === 'src' && /^slot-\d+$/.test(basename(dirname(root))))
+  const runtimeCacheRoot = hasPersistentCache ? sharedWorkspaceVendorDir(root, opts.cacheDir) : undefined
   const vendorRoot = allowVendor ? sharedWorkspaceVendorDir(root, opts.cacheDir) : undefined
+  const activeRuntime = resolveActiveStorybookRuntime(coreLoc, runtimeCacheRoot)
   const viteVersion = allowVendor ? viteVersionFromEntry(viteEntry, state && state.viteEntry === viteEntry ? state.viteMod : undefined) : ''
   const vendorKey = allowVendor
     ? (!configOrDepsChanged && state!.sbVendor
@@ -2645,6 +3595,7 @@ export async function buildStorybookFast(
           state.viteMod = viteMod
           state.viteEntry = sbWarm.viteEntry
         }
+        const isRolldown = Boolean(viteMod.rolldownVersion)
         const cleanPlugins = filterPlugins(sbWarm.viteConfig.plugins, SB_INTERNAL_DROP_PLUGINS)
         const outDirPlugin = {
           name: 'design-sb-outdir',
@@ -2653,24 +3604,28 @@ export async function buildStorybookFast(
           configEnvironment: (name: string) => name === 'client' ? { build: { outDir: output, emptyOutDir: false } } : null,
         }
         const warmPlugins: any[] = []
+        if (activeRuntime) {
+          warmPlugins.push(createStorybookPrebuiltRuntimePlugin(activeRuntime, isRolldown))
+        }
         if (vendorEntry) {
           warmPlugins.push(createVendorExternalPlugin(vendorEntry, '/__vendor/', root, base, {
             allowVirtualImporters: true,
             injectModulePreload: true,
           }))
         }
-        warmPlugins.push(...cleanPlugins, outDirPlugin, createStorybookPreloadPlugin())
+        warmPlugins.push(...cleanPlugins, outDirPlugin, createStorybookPreloadPlugin(activeRuntime))
 
         const prevCwd = process.cwd()
         process.env.STORYBOOK_PROJECT_ROOT = root
         process.env.STORYBOOK_DISABLE_TELEMETRY = '1'
         if (prevCwd !== base) process.chdir(base)
-        // Overlap static/vendor hard-linking with Vite bundling; `emptyOutDir: false`
+        // Overlap static/vendor/runtime hard-linking with Vite bundling; `emptyOutDir: false`
         // and `publicDir: false` keep their output paths disjoint (`iframe.html` + `assets/*`
         // vs static assets + `__vendor/*`).
         const ioTask = Promise.all([
           linkOrCopyFiles(sbWarm.staticSourceDir, output, sbWarm.staticFiles),
           vendorEntry ? copyVendorFiles(vendorEntry, output) : Promise.resolve(),
+          activeRuntime ? copyPrebuiltStorybookRuntime(activeRuntime, output) : Promise.resolve(),
         ])
         try {
           await Promise.all([
@@ -2698,6 +3653,9 @@ export async function buildStorybookFast(
         if (!existsSync(join(output, 'iframe.html')) || !existsSync(join(output, 'index.json'))) {
           throw new Error('Warm Storybook bypass produced incomplete output')
         }
+        if (activeRuntime?.mode === 'prebuilt' && runtimeCacheRoot) {
+          scheduleOptimizedStorybookRuntime(viteMod, activeRuntime.info, runtimeCacheRoot)
+        }
         bypassed = true
       })
     } catch {
@@ -2711,15 +3669,19 @@ export async function buildStorybookFast(
   }
 
   const argTypes = await writeArgTypes(dirname(output), opts.args)
-  const shouldObserve = Boolean(allowVendor && !vendorEntry && vendorRoot && vendorKey && state!.sbVendorDisabledKey !== vendorKey)
+  const shouldObserve = Boolean(
+    allowVendor && !vendorEntry && !opts.stories && vendorRoot && vendorKey && state!.sbVendorDisabledKey !== vendorKey,
+  )
   const observeState: GraphObserveState | undefined = shouldObserve ? { frontier: [] } : undefined
   const preset: PreviewPresetRun = {
     root,
     base,
+    configDir: resolvedConfigDir,
     changes: opts.changes,
     stories: opts.stories,
     argTypes,
     webpack: false,
+    prebuiltRuntime: activeRuntime,
     vendorEntry,
     observeState,
   }
@@ -2741,6 +3703,7 @@ export async function buildStorybookFast(
       process.env.STORYBOOK_DISABLE_TELEMETRY = '1'
       if (prevCwd !== base) process.chdir(base)
       let vendorCopied = false
+      let runtimeCopied = false
       try {
         const directStatus = await buildStorybookPreviewDirect({
           coreLoc,
@@ -2754,10 +3717,12 @@ export async function buildStorybookFast(
           state,
           useTempCore: Boolean(opts.useTempCore),
           configOrDepsChanged,
+          prebuiltRuntime: activeRuntime,
           vendorEntry,
         })
         if (directStatus === 'ok') {
           vendorCopied = Boolean(vendorEntry)
+          runtimeCopied = Boolean(activeRuntime)
         } else {
           let sbCore = opts.useTempCore ? state?.tempSbCore : state?.sbCore
           if (!sbCore) {
@@ -2791,8 +3756,9 @@ export async function buildStorybookFast(
       const canCaptureWarm = Boolean(
         state && !opts.useTempCore && !hasArgs && preset.capturedConfig && viteEntry && existsSync(join(output, 'index.json')),
       )
-      const [, staticFiles] = await Promise.all([
+      const [, , staticFiles] = await Promise.all([
         vendorEntry && !vendorCopied ? copyVendorFiles(vendorEntry, output) : Promise.resolve(),
+        activeRuntime && !runtimeCopied ? copyPrebuiltStorybookRuntime(activeRuntime, output) : Promise.resolve(),
         canCaptureWarm ? listStaticFiles(output) : Promise.resolve(undefined),
       ])
       if (canCaptureWarm && staticFiles && state && preset.capturedConfig && viteEntry) {
@@ -2813,11 +3779,13 @@ export async function buildStorybookFast(
           staticFiles,
         }
       }
+      const needRuntimeOptimize = Boolean(activeRuntime?.mode === 'prebuilt' && runtimeCacheRoot && viteEntry && state)
       if (shouldObserve && observeState && observeState.frontier.length > 0 && state && vendorRoot && vendorKey && viteEntry) {
-        const extraPlugins = pickNamedPlugins(
+        const baseExtraPlugins = pickNamedPlugins(
           preset.capturedConfig?.plugins,
           new Set(['storybook:external-globals-plugin', 'storybook:react-dedupe']),
         )
+        let loadedViteMod: any
         const pending = (async () => {
           let viteMod = state.viteEntry === viteEntry ? state.viteMod : undefined
           if (!viteMod) {
@@ -2825,11 +3793,17 @@ export async function buildStorybookFast(
             state.viteMod = viteMod
             state.viteEntry = viteEntry
           }
+          loadedViteMod = viteMod
+          const vendorPlugins = [
+            ...(activeRuntime ? [createStorybookPrebuiltRuntimePlugin(activeRuntime, Boolean(viteMod.rolldownVersion))] : []),
+            ...baseExtraPlugins,
+          ]
           await prebundleGraphVendor(viteMod, base, {
             mode: observeState.capturedMode || 'production',
             define: observeState.capturedDefine,
             resolve: preset.capturedConfig?.resolve,
-            extraPlugins,
+            extraPlugins: vendorPlugins,
+            preloadDynamicMatch: /(?:^|\/)(?:chunk-)?react-dom/i,
             vendorRoot,
             key: vendorKey,
             frontier: observeState.frontier,
@@ -2838,8 +3812,25 @@ export async function buildStorybookFast(
           })
         })().catch(() => {}).finally(() => {
           if (state.sbVendorPending === pending) state.sbVendorPending = undefined
+          // After per-project vendor finishes (fast ~100ms, never blocking warm1),
+          // build the shared minified runtime in the background for
+          // subsequent warm and parallel builds.
+          if (needRuntimeOptimize && loadedViteMod && activeRuntime && runtimeCacheRoot) {
+            scheduleOptimizedStorybookRuntime(loadedViteMod, activeRuntime.info, runtimeCacheRoot)
+          }
         })
         state.sbVendorPending = pending
+      } else if (needRuntimeOptimize && activeRuntime && runtimeCacheRoot && viteEntry && state) {
+        const existingVite = state.viteEntry === viteEntry ? state.viteMod : undefined
+        if (existingVite) {
+          scheduleOptimizedStorybookRuntime(existingVite, activeRuntime.info, runtimeCacheRoot)
+        } else {
+          void import(pathToFileURL(viteEntry).href).then(mod => {
+            state.viteMod = mod
+            state.viteEntry = viteEntry
+            scheduleOptimizedStorybookRuntime(mod, activeRuntime.info, runtimeCacheRoot)
+          }).catch(() => {})
+        }
       }
     })
   } catch (error) {
@@ -3047,6 +4038,7 @@ export async function preloadExplorer(
         tasks.push((async () => {
           const coreLoc = findStorybookCore([base, root])
           if (!coreLoc) return
+          inspectPrebuiltStorybookRuntime(join(coreLoc.pkgDir, 'dist/preview'))
           if (!state.sbPkg) {
             state.sbPkg = JSON.parse(await readFile(coreLoc.pkgPath, 'utf8'))
           }
